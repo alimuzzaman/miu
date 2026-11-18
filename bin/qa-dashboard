@@ -807,17 +807,41 @@ function sweepCrashed() {
 setInterval(() => { try { sweepCrashed(); } catch (e) { console.error('crash sweep:', e.message); } }, 5 * 60 * 1000);
 setTimeout(() => { try { sweepCrashed(); } catch (e) { console.error('crash sweep:', e.message); } }, 30 * 1000);
 
+// The agent makes its own folders in a run (copied plugins with node_modules,
+// downloaded ffmpeg, npm caches, probes), under names no list here can
+// predict: a named list let 6 GB through. So a finished run keeps only what
+// the dashboard and a re-test read: its top-level reports and logs, context/
+// and evidence/. Every other folder goes, and any big top-level file.
+const KEEP_DIRS = new Set(['evidence', 'context']);
+const KEEP_BIG_FILES = new Set(['agent-transcript.jsonl', 'agent-codex.jsonl']);
+const BIG_FILE = 5 * 1024 * 1024;
+// Hub teardown after a stop runs detached and reads hub/ from the run folder.
+const PRUNE_AFTER_MS = 60 * 60 * 1000;
+
 function pruneRuns() {
   let freed = 0;
   const size = (p) => { try { return Number(spawnSync('du', ['-sk', p], { encoding: 'utf8' }).stdout.split('\t')[0]) * 1024 || 0; } catch { return 0; } };
-  for (const r of listRuns()) {
+  const runs = listRuns();
+  // A re-test copies the evidence of the newest finished run of its PR.
+  const newest = new Map();
+  for (const r of runs) {
+    const key = `${r.repo}#${r.number}`;
+    if (r.repo && fs.existsSync(path.join(RUNS, r.name, 'results.json')) && !(newest.get(key)?.mtime >= r.mtime)) newest.set(key, r);
+  }
+  const open = prCache.list.length ? new Set(prCache.list.map((p) => `${p.repo}#${p.number}`)) : null;
+  for (const r of runs) {
     if (r.state === 'running') continue;
     const dir = path.join(RUNS, r.name);
-    for (const d of WORK_DIRS) {
-      const p = path.join(dir, d);
-      if (!fs.existsSync(p)) continue;
-      freed += size(p);
-      rmAny(p);
+    const age = Date.now() - r.mtime;
+    if (age > PRUNE_AFTER_MS && !(r.crashed && !fs.existsSync(path.join(dir, 'cleanup.json')))) {
+      let entries = []; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { /* gone */ }
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory() && !KEEP_DIRS.has(e.name)) { freed += size(p); rmAny(p); continue; }
+        if (e.isFile() && !KEEP_BIG_FILES.has(e.name)) {
+          try { const s = fs.statSync(p).size; if (s > BIG_FILE) { freed += s; rmAny(p); } } catch { /* gone */ }
+        }
+      }
     }
     for (const p of depDirs(dir)) { freed += size(p); rmAny(p); }
     // A screenshot already on Cloudinary leaves this disk after SHOT_DAYS;
@@ -827,9 +851,24 @@ function pruneRuns() {
       const p = path.join(dir, 'evidence', file);
       try { if (typeof url === 'string' && url.startsWith('https://') && Date.now() - fs.statSync(p).mtimeMs > SHOT_DAYS * 86400000) { freed += fs.statSync(p).size; fs.rmSync(p); } } catch { /* already gone */ }
     }
+    // Everything else in evidence/ (clips, probe output, a dry run's shots)
+    // goes once nothing reads it: an older run of a PR after SHOT_DAYS, the
+    // newest one after its PR has been closed for CLOSED_DAYS.
+    const key = `${r.repo}#${r.number}`;
+    const superseded = newest.get(key) && newest.get(key).name !== r.name;
+    const closed = open && r.repo && !open.has(key);
+    if ((superseded && age > SHOT_DAYS * 86400000) || (closed && age > CLOSED_DAYS * 86400000)) {
+      let files = []; try { files = fs.readdirSync(path.join(dir, 'evidence'), { withFileTypes: true }); } catch { /* none */ }
+      for (const f of files) {
+        if (f.name === 'index.jsonl') continue;
+        const p = path.join(dir, 'evidence', f.name);
+        freed += f.isDirectory() ? size(p) : (() => { try { return fs.statSync(p).size; } catch { return 0; } })();
+        rmAny(p);
+      }
+    }
     const t = path.join(dir, 'agent-transcript.jsonl');
-    let age; try { age = Date.now() - fs.statSync(t).mtimeMs; } catch { continue; }
-    if (age < TRANSCRIPT_DAYS * 86400000) continue;
+    let tAge; try { tAge = Date.now() - fs.statSync(t).mtimeMs; } catch { continue; }
+    if (tAge < TRANSCRIPT_DAYS * 86400000) continue;
     const u = readUsage(dir);
     if (u) fs.writeFileSync(path.join(dir, 'usage.json'), JSON.stringify(u));
     for (const f of ['agent-transcript.jsonl', 'agent-codex.jsonl']) { const fp = path.join(dir, f); if (fs.existsSync(fp)) { freed += fs.statSync(fp).size; fs.rmSync(fp); } }
