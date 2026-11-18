@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# A writable copy of one worktree, for a test suite that writes into its tree.
+#   qa-copy <label> [dest]      label: free-pr, free-dev, pro-pr, hub-dev, ...
+# Copies src/<label> to dest (default work/<label>) without .git, and links
+# node_modules back to the worktree: a full cp -a took ~200 MB per copy and
+# four copies a run. vendor/ is copied, since Composer's autoloader resolves
+# its paths through a link and would load the worktree's code instead.
+set -euo pipefail
+label="${1:-}"
+if [[ ! "$label" =~ ^[a-z0-9-]+$ ]] || [[ ! -d "src/$label" ]]; then
+  echo "usage: qa-copy <label> [dest]; labels here: $(ls src 2>/dev/null | tr '\n' ' ')" >&2
+  exit 2
+fi
+dest="${2:-work/$label}"
+case "$dest" in /*|*..*) echo "qa-copy: dest must be a path inside the run folder" >&2; exit 2 ;; esac
+src="$(cd "src/$label" && pwd -P)"
+mkdir -p "$dest"
+rsync -a --delete --exclude=/.git --exclude=/node_modules "$src/" "$dest/"
+# Each package is linked, not node_modules itself: tools write caches into
+# node_modules/.vite and the like, and those must land in the copy.
+if [[ -d "$src/node_modules" ]]; then
+  rm -rf "$dest/node_modules"
+  mkdir "$dest/node_modules"
+  for p in "$src"/node_modules/* "$src"/node_modules/.bin; do
+    [[ -e "$p" ]] || continue
+    case "$(basename "$p")" in .cache|.vite|.vitest) continue ;; esac
+    ln -s "$p" "$dest/node_modules/$(basename "$p")"
+  done
+fi
+echo "$dest"

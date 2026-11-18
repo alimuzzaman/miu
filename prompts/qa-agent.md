@@ -16,7 +16,7 @@ Everything you need is in the run directory `$QA_RUN_DIR`:
 | `context/fast-checks.md` | Results of the repo's own test suites on the PR head. They run while you work, so the file may say "still running"; read it again before you write results |
 | `context/builds/*.json` | Each checkout: label, repo, ref, commit, version, and its worktree folder |
 | `context/sites.json` | The two ready QA sites: id, URL, and which worktree each plugin folder points at |
-| `src/<label>/` | The worktrees: `free-pr`, `free-dev`, `pro-pr`, `pro-dev`, `hub-pr`, `hub-dev`, whichever apply. **Read only:** the QA sites run this code, so never edit, build or `git` in them |
+| `src/<label>/` | The worktrees: `free-pr`, `free-dev`, `pro-pr`, `pro-dev`, `hub-pr`, `hub-dev`, whichever apply. **Read only:** the QA sites run this code, so never edit, build or `git` in them. A suite that only reads (PHPUnit with `--do-not-cache-result`) runs in place. One that writes into its tree gets a copy from `qa-copy <label>` (prints `work/<label>`; dependencies come along). Never `cp -a` a worktree or `npm install` / `npm ci` in a copy, and never download ffmpeg or other tools: they are installed |
 | `docs/methodology.md` | The team's QA method and report format. Read it first. It is the standard you are held to |
 
 Tools on your PATH:

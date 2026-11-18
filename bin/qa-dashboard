@@ -26,7 +26,7 @@ import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
 import * as users from '../lib/users.mjs';
-import { cloudinaryUrl, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
+import { cloudinaryUrl, setLabelNames as setPublishLabels, reportRef, readReport, writeReport } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
 import * as gh from '../lib/github.mjs';
 import * as fixLib from '../lib/fix.mjs';
@@ -705,6 +705,7 @@ async function autoScan() {
       // last 30 minutes means the label did not come off, so no loop.
       const asks = [...L().request, L().retest];
       if (p.isDraft || p.labels.includes(L().skip) || p.labels.includes('qa:skip')) continue;
+      if (prRules.hardSkip(cfg.rules ?? [], p)) continue;
       if (p.labels.some((l) => asks.includes(l))) {
         const recent = (runs.get(`${p.repo}#${p.number}`) ?? []).some((r) => Date.now() - (Date.parse(r.startedAt ?? 0) || r.mtime) < 30 * 60 * 1000);
         const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`);
@@ -1149,6 +1150,14 @@ async function scanCommands() {
       st.done.push(c.id);
       if (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association)) continue;
       const pr = Number(c.html_url.match(/\/pull\/(\d+)/)[1]);
+      // An Author or Repo skip rule holds here too; a thumbs-down says so.
+      const open = prCache.list.find((p) => p.repo === repo && p.number === pr);
+      const hard = open && prRules.hardSkip(getConfig().rules ?? [], open);
+      if (hard) {
+        await gh.rest('POST', `repos/${repo}/issues/comments/${c.id}/reactions`, { body: { content: '-1' } }).catch(() => {});
+        console.log(`not queued ${repo}#${pr} from /miu by ${c.user.login}: rule ${hard.index + 1}, ${prRules.describe(hard.rule)}`);
+        continue;
+      }
       const rest = m[2].trim();
       const full = /^full\b/i.test(rest);
       const note = (full ? rest.replace(/^full\b/i, '') : rest).trim();
@@ -1176,19 +1185,24 @@ async function setReview(name, { key, state, title }, reviewer = localName) {
   const posted = readJson(path.join(dir, 'posted.json'));
   let pr = null;
   if (posted?.url) {
-    const repo = posted.url.split('/').slice(3, 5).join('/');
-    const id = posted.url.match(/issuecomment-(\d+)/)?.[1];
-    if (id) {
-      // The comment can only be edited by whoever wrote it: the App, or the
-      // account that posted before the App was installed.
+    const ref = reportRef(posted.url);
+    if (ref) {
+      // A report can only be edited by whoever wrote it: the collaborator
+      // when one is connected (new reports go out as them), else the App, or
+      // the account that posted before the App was installed.
       const fallback = posted.as !== 'Miu App';
+      const collab = ghuser.collaborator();
+      const writer = async (fn) => {
+        if (collab) { try { return await fn({ token: collab.token }); } catch { /* written by the App */ } }
+        return fn({ fallback });
+      };
       const edit = async () => {
-        const r = { stdout: (await gh.rest('GET', `repos/${repo}/issues/comments/${id}`, { fallback })).body ?? '' };
+        const r = { stdout: await writer((as) => readReport(ref, as)) };
         const lines = Object.values(reviews).map((v) => `- ${v.state === 'confirmed' ? 'Confirmed' : 'Not a bug'} by ${v.by}: ${v.title}`);
         const block = lines.length ? `<!-- miu-reviews -->\n**Checked by people**\n${lines.join('\n')}\n<!-- /miu-reviews -->` : '';
         const old = r.stdout.replace(/\n$/, '');
         const body = /<!-- miu-reviews -->[\s\S]*?<!-- \/miu-reviews -->/.test(old) ? old.replace(/<!-- miu-reviews -->[\s\S]*?<!-- \/miu-reviews -->/, block) : old.replace(/(\n<sub>Tested by Miu)/, `\n${block}\n$1`);
-        await gh.rest('PATCH', `repos/${repo}/issues/comments/${id}`, { body: { body }, fallback });
+        await writer((as) => writeReport(ref, body, as));
       };
       try { await edit(); pr = 'updated'; } catch (e) { pr = `not updated: ${e.message.split('\n')[0]}`; }
     }
