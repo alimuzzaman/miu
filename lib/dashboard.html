@@ -1227,14 +1227,15 @@ function renderSettings(force) {
       const tab = aiTab();
       const pane = {
         model: () =>
-    '<p class="ssub">Which model runs a test, and how hard it thinks.</p><div class="settings one"><div class="sgroup">' +
+    '<p class="ssub">Which model runs a test, how hard it thinks, and how many run at once.</p><div class="settings one"><div class="sgroup">' +
     '<div class="srow"><span class="st"><b>Model</b><small>' + (cfg.model === 'auto' ? 'Auto: picked per pull request after triage, the fast model for a small one and the strongest for a large or risky one. The run log says which and why.' : 'For new runs. A live run can switch from its own page.') + '</small></span>' + customSelect({ attrs: 'data-cfg="model"', value: cfg.model, options: ui.models, label: 'Model for new runs' }) + '</div>' +
     '<div class="srow"><span class="st"><b>Effort</b><small>' + (cfg.effort === 'auto' ? 'Auto: low for a small pull request, high for a large one, extra high when it touches security; the passes after the main one run a level lower.' : 'How hard the model thinks on each step. Higher finds more, and takes longer and more of the plan.') + '</small></span>' + customSelect({ attrs: 'data-cfg="effort"', value: cfg.effort || 'default', options: ui.efforts, label: 'Effort for new runs' }) + '</div>' +
+    '<div class="srow"><span class="st"><b>Tests at once</b><small>' + ((cfg.parallel || 1) === 1 ? 'One pull request at a time. More test side by side, each on its own pair of QA sites, and use the plan that much faster.' : (cfg.parallel) + ' pull requests side by side, each on its own pair of QA sites (qa-pr-2.rex and up). Each uses the plan, and the server waits for free memory before starting the next.') + '</small></span>' + customSelect({ attrs: 'data-cfg="parallel"', value: String(cfg.parallel || 1), options: Array.from({ length: ui.prs?.maxSlots || 3 }, (_, i) => ({ id: String(i + 1), label: i ? (i + 1) + ' at once' : '1 at a time' })), label: 'Tests at once' }) + '</div>' +
     '</div></div>',
         fixes: () => fixesPanel(cfg),
         rules: () =>
     '<p class="ssub">Whether Miu picks up pull requests on its own.</p><div class="settings one"><div class="sgroup">' +
-    srow({ cfg: 'autoTest', on: cfg.autoTest, title: 'Test new pull requests automatically', help: cfg.autoTest ? 'New pull requests and new commits, one at a time.' + (backlog ? ' The ' + backlog + ' open before only when you press Test.' : '') : 'Nothing runs on its own; press Test on a pull request.' }) +
+    srow({ cfg: 'autoTest', on: cfg.autoTest, title: 'Test new pull requests automatically', help: cfg.autoTest ? 'New pull requests and new commits, ' + ((cfg.parallel || 1) === 1 ? 'one at a time.' : 'up to ' + cfg.parallel + ' at once.') + (backlog ? ' The ' + backlog + ' open before only when you press Test.' : '') : 'Nothing runs on its own; press Test on a pull request.' }) +
     srow({ cfg: 'testConflicts', on: cfg.testConflicts, title: 'Test pull requests with merge conflicts', help: cfg.testConflicts ? 'Miu tests the branch as it is. The result may change once the conflicts are resolved.' : 'Miu asks the author to resolve the conflicts and tests the next commit.' }) +
     '</div></div>' + rulesPanel(cfg),
       }[tab]();

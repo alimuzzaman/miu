@@ -34,6 +34,8 @@ import * as steer from '../lib/steer.mjs';
 import * as auth from '../lib/auth.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
+import { CACHE } from '../lib/worktrees.mjs';
+import { MAX_SLOTS, MIN_FREE_MB, busySlots, freeMemMB } from '../lib/slots.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -79,14 +81,49 @@ function diskState() {
   } catch { return null; }
 }
 
-function liveRun() {
-  if (fs.existsSync(RUNS)) {
-    const named = fs.readdirSync(RUNS, { withFileTypes: true }).filter((d) => d.isDirectory() && isLive(path.join(RUNS, d.name))).map((d) => d.name)[0];
-    if (named) return named;
+// Every run going now (Settings → "Tests at once" lets several run side by
+// side, each in its own slot, lib/slots.mjs). Runs the dashboard has just
+// started count from the moment they are spawned, before qa-run.json exists.
+const launching = new Map(); // name → { slot, at }
+function liveRuns() {
+  const named = fs.existsSync(RUNS) ? fs.readdirSync(RUNS, { withFileTypes: true }).filter((d) => d.isDirectory() && isLive(path.join(RUNS, d.name))).map((d) => d.name) : [];
+  for (const [name, l] of launching) {
+    // Gone once it shows up as live, or its qa-run already ended (a skip ends in seconds).
+    const m = runMeta(path.join(RUNS, name));
+    if (named.includes(name) || (m?.pid && !alive(m.pid)) || Date.now() - l.at > 90 * 1000) launching.delete(name);
+    else named.push(name);
   }
   // A run started from a terminal, or before qa-run.json existed.
-  const ps = spawnSync('pgrep', ['-f', 'bin/qa-run '], { encoding: 'utf8' });
-  return ps.status === 0 && ps.stdout.trim() ? 'started from a terminal' : null;
+  // Anchored on the node binary, so a shell whose command text mentions
+  // qa-run is not counted as a run.
+  const ps = spawnSync('pgrep', ['-f', '^[^ ]*node [^ ]*bin/qa-run '], { encoding: 'utf8' });
+  const procs = ps.status === 0 ? ps.stdout.trim().split('\n').filter(Boolean).length : 0;
+  const known = named.length;
+  for (let k = known; k < procs; k++) named.push(procs - known > 1 ? `started from a terminal (${k - known + 1})` : 'started from a terminal');
+  return named;
+}
+const liveRun = () => liveRuns()[0] ?? null;
+const isRunning = (repo, pr) => liveRuns().some((n) => n.startsWith(`${repo.split('/')[1]}-${pr}-`));
+// The PRs a live run is testing: its own and its pair's.
+function liveKeys() {
+  const keys = new Set();
+  for (const name of liveRuns()) {
+    const dir = path.join(RUNS, name);
+    const own = readJson(path.join(dir, 'context/pr.json'))?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
+    if (own) keys.add(`${own[1]}#${own[2]}`);
+    for (const x of readJson(path.join(dir, 'context/pair.json')) ?? []) keys.add(`${x.repo}#${x.number}`);
+    const m = runMeta(dir);
+    if (m?.repo && m?.pr) keys.add(`${m.repo}#${m.pr}`);
+  }
+  return keys;
+}
+// A slot no live run holds: not locked by a qa-run, and not given to a run
+// that is still starting.
+function freeSlot() {
+  const used = busySlots(CACHE);
+  for (const name of liveRuns()) { const s = runMeta(path.join(RUNS, name))?.slot ?? launching.get(name)?.slot; if (s) used.add(s); }
+  for (let s = 1; s <= Math.min(MAX_SLOTS, getConfig().parallel); s++) if (!used.has(s)) return s;
+  return null;
 }
 
 // Stage log: <run>/run.log, or the older <root>/runs-<name>.log.
@@ -379,7 +416,8 @@ const CONFIG_FILE = path.join(RUNS, '.config.json');
 // PR whose head moves past it (a new PR or a new push) is tested on its own;
 // the backlog that was already open is tested only when someone asks.
 // connections: how each engine is reached, plan | api | off (lib/connections.mjs).
-const DEFAULTS = { autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
+// parallel: how many tests run at once, each in its own slot (lib/slots.mjs).
+const DEFAULTS = { parallel: 1, autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
 const getConfig = () => { const c = { ...DEFAULTS, ...(readJson(CONFIG_FILE) ?? {}) }; c.connections = { ...conn.DEFAULT_MODES, ...c.connections }; c.fix = { ...DEFAULTS.fix, ...c.fix }; c.labels = labelNames(c.labels); return c; };
 // The label names by role (Settings → GitHub and notices), in this process and
 // in the GitHub signal reader. A run gets them with --labels.
@@ -437,6 +475,12 @@ async function setConfig(patch) {
   if (patch.rules !== undefined) next.rules = prRules.cleanRules(patch.rules);
   if (['test', 'skip'].includes(patch.ruleDefault)) next.ruleDefault = patch.ruleDefault;
   if (EFFORTS.some((x) => x.id === patch.effort)) next.effort = patch.effort;
+  if (patch.parallel !== undefined) {
+    const n = Number(patch.parallel);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_SLOTS) throw new Error(`Tests at once must be 1 to ${MAX_SLOTS}.`);
+    next.parallel = n;
+    setImmediate(pump);
+  }
   // The person credited with Miu on every report (a GitHub login, or empty).
   if (typeof patch.credit === 'string') {
     const login = patch.credit.trim().replace(/^@/, '');
@@ -534,14 +578,14 @@ const skipReason = (p) => {
 function prView() {
   const { list, error, at } = fetchPrs();
   const runs = runsByPr();
-  const live = liveRun();
+  const lives = new Set(liveRuns());
   const fixes = listFixes();
   const heads = new Map(list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
   return {
     // How many open PRs each rule matches now, for the Settings page.
     ruleHits: (getConfig().rules ?? []).map((r) => list.filter((p) => prRules.matches(r, p)).length),
     labelRoles: LABEL_ROLES,
-    error, fetchedAt: at, config: (({ baseline, ...c }) => c)(getConfig()), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld, disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
+    error, fetchedAt: at, config: (({ baseline, ...c }) => c)(getConfig()), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld, running: lives.size, maxSlots: MAX_SLOTS, disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
     prs: list.map((p) => {
       const all = runs.get(`${p.repo}#${p.number}`) ?? [];
       const atHead = all.find((r) => r.sha === p.headRefOid);
@@ -594,7 +638,7 @@ function prView() {
         repo: p.repo, number: p.number, title: p.title, author: p.author?.login, sha: p.headRefOid, branch: p.headRefName, url: p.url,
         updatedAt: p.updatedAt, createdAt: p.createdAt, labels: p.labels, isDraft: p.isDraft, skip: skipReason(p), state,
         backlog: getConfig().baseline?.[`${p.repo}#${p.number}`] === p.headRefOid,
-        run: atHead ?? latest, runs: all.length, live: live && atHead?.name === live,
+        run: atHead ?? latest, runs: all.length, live: !!atHead && lives.has(atHead.name),
         fix: fixes.find((f) => f.repo === p.repo && f.pr === p.number) ?? null,
         why, pair: ((atHead ?? latest)?.pairOthers ?? []).map((o) => o.label),
         qa: qa && { last: qa.last, lastPerson: lastSignal ?? qa.lastPerson, newCommitsSince: qa.newCommitsSince, ongoingBy: p.labels.includes(L().ongoing) ? qa.ongoingBy : null },
@@ -619,11 +663,8 @@ function enqueue(repo, pr, why, { full = false, note = '', force = false } = {})
 async function enqueuePair(repo, pr, why) {
   let keys = [];
   try { keys = Object.values(await partnersOf(repo, pr)).map((x) => `${x.repo}#${x.number}`); } catch (e) { console.error('pair lookup:', e.message); }
-  const live = liveRun();
-  const dir = live && path.join(RUNS, live);
-  const own = dir && readJson(path.join(dir, 'context/pr.json'))?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
-  const liveKeys = dir ? [own && `${own[1]}#${own[2]}`, ...(readJson(path.join(dir, 'context/pair.json')) ?? []).map((x) => `${x.repo}#${x.number}`)].filter(Boolean) : [];
-  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k) || liveKeys.includes(k))) return { ok: true, queued: false, pairedWith: keys };
+  const going = liveKeys();
+  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k) || going.has(k))) return { ok: true, queued: false, pairedWith: keys };
   return enqueue(repo, pr, why);
 }
 
@@ -633,7 +674,7 @@ async function enqueuePair(repo, pr, why) {
 let queueHeld = null;
 let pumping = false;
 async function pump() {
-  if (!queue.length || liveRun() || pumping) return;
+  if (!queue.length || pumping || liveRuns().length >= getConfig().parallel) return;
   pumping = true;
   try {
     const cfg = getConfig();
@@ -655,14 +696,29 @@ async function pump() {
       queueHeld = why;
       return;
     }
+    // A run beside another needs memory for two more sites, Chromium and the
+    // agent; without it both would slow down or be killed. The first always starts.
+    const free = freeMemMB();
+    if (liveRuns().length && free !== null && free < MIN_FREE_MB) {
+      const why = `Waiting for memory to start another test beside the one running: ${free} MB free, a test needs about ${MIN_FREE_MB} MB`;
+      if (queueHeld !== why) console.error(`queue held: ${why}`);
+      queueHeld = why;
+      return;
+    }
     queueHeld = null;
   } catch (e) { console.error('queue check:', e.message); } finally { pumping = false; }
-  if (!queue.length || liveRun()) return;
-  const next = queue.shift();
+  if (!queue.length || liveRuns().length >= getConfig().parallel) return;
+  // The first queued PR that no live run is testing, alone or in its pair.
+  const going = liveKeys();
+  const i = queue.findIndex((q) => !going.has(`${q.repo}#${q.pr}`));
+  if (i < 0) return;
+  const [next] = queue.splice(i, 1);
   saveQueue();
   const cfg = getConfig();
   const r = startRun({ repo: next.repo, pr: next.pr, model: cfg.model, dryRun: !cfg.post, full: next.full, force: next.force, note: next.note, slack: cfg.post && cfg.slack });
   if (r.error) console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`);
+  // Room for one more: fill it now rather than at the next tick.
+  else if (queue.length && liveRuns().length < getConfig().parallel) setTimeout(pump, 5000);
 }
 
 // A person's result label replaced Miu's (lib/prsignals.mjs supersededMiu):
@@ -708,7 +764,7 @@ async function autoScan() {
       if (prRules.hardSkip(cfg.rules ?? [], p)) continue;
       if (p.labels.some((l) => asks.includes(l))) {
         const recent = (runs.get(`${p.repo}#${p.number}`) ?? []).some((r) => Date.now() - (Date.parse(r.startedAt ?? 0) || r.mtime) < 30 * 60 * 1000);
-        const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`);
+        const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || isRunning(p.repo, p.number);
         // The label comes back when a run ends with no result. Two of those on
         // this commit is enough: a new commit, or a person, asks again.
         const empty = (runs.get(`${p.repo}#${p.number}`) ?? []).filter((r) => r.sha === p.headRefOid && ['no_result', 'inconclusive'].includes(r.verdict)).length;
@@ -720,7 +776,7 @@ async function autoScan() {
       if (cfg.baseline[`${p.repo}#${p.number}`] === p.headRefOid) continue;
       // A person is on it, or already tested this commit: do not test twice.
       const qa = signals.get(`${p.repo}#${p.number}`);
-      if (p.labels.includes(L().ongoing) && !liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`)) continue;
+      if (p.labels.includes(L().ongoing) && !isRunning(p.repo, p.number)) continue;
       if (qa?.lastPerson && !qa.newCommitsSincePerson) continue;
       if (qa?.labelReport && !qa.newCommitsSinceLabel) continue;
       // A run stopped by a person does not count as tested. One that died on
@@ -888,13 +944,17 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack }) {
   if (!engine) return { error: 'No AI engine is connected under AI connections' };
   const mode = getConfig().connections[engine];
   if (mode === 'off') return { error: `${ENGINES[engine].label} is turned off under AI connections` };
-  const busy = liveRun();
-  if (busy) return { error: `Run ${busy} is still going. One run at a time.` };
+  const live = liveRuns();
+  const max = getConfig().parallel;
+  if (live.length >= max) return { error: max === 1 ? `Run ${live[0]} is still going. One run at a time (Settings → Tests at once).` : `${live.length} tests are running, the most at once (Settings → Tests at once).` };
+  if (isRunning(repo, pr) || liveKeys().has(`${repo}#${pr}`)) return { error: 'This pull request is already being tested.' };
+  const slot = freeSlot();
+  if (!slot) return { error: 'No free test slot: a run started from a terminal may hold one.' };
   const name = `${repo.split('/')[1]}-${pr}-${model.replace('claude-', '')}-${new Date().toISOString().slice(5, 19).replace(/[-:T]/g, '')}`;
   const dir = path.join(RUNS, name);
   fs.mkdirSync(dir, { recursive: true });
   const out = fs.openSync(path.join(dir, 'qa-run.out'), 'a');
-  const args = [path.join(ROOT, 'bin/qa-run'), '--repo', repo, '--pr', String(pr), '--model', model === 'auto' ? `auto:${engine}` : model, '--auth', mode, '--run-dir', dir];
+  const args = [path.join(ROOT, 'bin/qa-run'), '--repo', repo, '--pr', String(pr), '--model', model === 'auto' ? `auto:${engine}` : model, '--auth', mode, '--run-dir', dir, '--slot', String(slot)];
   const effort = getConfig().effort;
   if (effort && effort !== 'default') args.push('--effort', effort);
   if (dryRun) args.push('--dry-run');
@@ -904,6 +964,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack }) {
   if (slack) args.push('--slack');
   args.push('--labels', JSON.stringify(L()));
   if (getConfig().testConflicts) args.push('--test-conflicts');
+  launching.set(name, { slot, at: Date.now() });
   const child = spawn(process.execPath, args, { cwd: ROOT, detached: true, stdio: ['ignore', out, out] });
   child.on('error', (e) => console.error('could not start qa-run:', e.message));
   child.unref();
@@ -1555,7 +1616,7 @@ const server = http.createServer((req, res) => {
     }
     if (url.pathname === '/api/runs') return json(listRuns());
     if (url.pathname === '/api/fixes') return json(listFixes());
-    if (url.pathname === '/api/options') return json({ models: offered(), efforts: EFFORTS, repos: repos(), live: liveRun() });
+    if (url.pathname === '/api/options') return json({ models: offered(), efforts: EFFORTS, repos: repos(), live: liveRun(), lives: liveRuns(), maxSlots: MAX_SLOTS });
     if (url.pathname === '/api/instructions') return json(listInstructions(RUNS));
     if (url.pathname === '/api/github-user') return json(ghuser.loginState());
     if (url.pathname === '/api/suggest') { ruleSuggestions().then(json, (e) => json({ error: e.message })); return; }
