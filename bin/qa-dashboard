@@ -15,7 +15,7 @@ import { withRex } from '../lib/rexmcp.mjs';
 import { postRun } from '../lib/postrun.mjs';
 import { qaSignals, prHistory, setLabelNames as setSignalLabels } from '../lib/prsignals.mjs';
 import { partnersOf, roleOf } from '../lib/pairs.mjs';
-import { project, profiles, roles } from '../lib/project.mjs';
+import { project, profiles, roles, profileOf } from '../lib/project.mjs';
 import { addProfile, saveProfile, profileText } from '../lib/newprofile.mjs';
 import { MODELS, ENGINES, EFFORTS, engineOf } from '../lib/engines.mjs';
 import * as conn from '../lib/connections.mjs';
@@ -117,6 +117,19 @@ function liveKeys() {
   }
   return keys;
 }
+// An app run (a Hub PR, or a pair with one) starts two app servers with their
+// own databases and builds: two of those at once filled the 7.7 GB server and
+// its swap, and a Vitest check timed out from the load (2026-11-25, Hub #682
+// beside Hub #684). So at most one at a time; it may run beside a plugin test.
+const isApp = (repo) => ['hub', 'app'].includes(profileOf(repo)?.kind);
+function liveHeavy() {
+  return liveRuns().some((name) => {
+    const dir = path.join(RUNS, name);
+    const m = runMeta(dir);
+    return (m?.repo && isApp(m.repo)) || (readJson(path.join(dir, 'context/pair.json')) ?? []).some((x) => isApp(x.repo));
+  });
+}
+
 // A slot no live run holds: not locked by a qa-run, and not given to a run
 // that is still starting.
 function freeSlot() {
@@ -649,10 +662,11 @@ function prView() {
 
 // full: test every claim again instead of only what changed since the last
 // round. note: what a reviewer asked for in a /miu comment.
-function enqueue(repo, pr, why, { full = false, note = '', force = false } = {}) {
+// pair: the "<repo>#<n>" keys of the PRs tested with it, when known.
+function enqueue(repo, pr, why, { full = false, note = '', force = false, pair = null } = {}) {
   const have = queue.find((q) => q.repo === repo && q.pr === pr);
-  if (have) { if (full) have.full = true; if (force) have.force = true; if (note) have.note = note; saveQueue(); return { ok: true, queued: true }; }
-  queue.push({ repo, pr, why, full, force, note, at: Date.now() });
+  if (have) { if (full) have.full = true; if (force) have.force = true; if (note) have.note = note; if (pair) have.pair = pair; saveQueue(); return { ok: true, queued: true }; }
+  queue.push({ repo, pr, why, full, force, note, at: Date.now(), ...(pair?.length ? { pair } : {}) });
   saveQueue();
   pump();
   return { ok: true, queued: true };
@@ -665,7 +679,7 @@ async function enqueuePair(repo, pr, why) {
   try { keys = Object.values(await partnersOf(repo, pr)).map((x) => `${x.repo}#${x.number}`); } catch (e) { console.error('pair lookup:', e.message); }
   const going = liveKeys();
   if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k) || going.has(k))) return { ok: true, queued: false, pairedWith: keys };
-  return enqueue(repo, pr, why);
+  return enqueue(repo, pr, why, { pair: keys });
 }
 
 // Start the next queued run when nothing is running.
@@ -710,8 +724,18 @@ async function pump() {
   if (!queue.length || liveRuns().length >= getConfig().parallel) return;
   // The first queued PR that no live run is testing, alone or in its pair.
   const going = liveKeys();
-  const i = queue.findIndex((q) => !going.has(`${q.repo}#${q.pr}`));
-  if (i < 0) return;
+  const heavy = liveHeavy();
+  // An entry queued without its pair (from /miu, the Test button, or before
+  // pairs were kept) looks it up before it may start beside an app test.
+  if (heavy) for (const q of queue.filter((x) => !x.pair && !isApp(x.repo))) {
+    try { q.pair = Object.values(await partnersOf(q.repo, q.pr)).map((x) => `${x.repo}#${x.number}`); } catch { q.pair = null; }
+  }
+  const appRun = (q) => isApp(q.repo) || (q.pair ?? []).some((k) => isApp(k.split('#')[0])) || (heavy && !q.pair);
+  const i = queue.findIndex((q) => !going.has(`${q.repo}#${q.pr}`) && !(heavy && appRun(q)));
+  if (i < 0) {
+    if (heavy && queue.length) queueHeld = 'An app test is running; the next app test waits for it (two at once overload the server). Plugin tests can start beside it';
+    return;
+  }
   const [next] = queue.splice(i, 1);
   saveQueue();
   const cfg = getConfig();
