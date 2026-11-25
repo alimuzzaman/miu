@@ -857,9 +857,21 @@ try {
 } catch { /* no transcript */ }
 if (retest && !raw.retest) {
   const kept = (raw.criteria ?? []).filter((c) => c.carried_from).length;
+  // Partner files are keyed "<repo>:<path>". Counting them as "the PR" made a
+  // re-test on an unchanged head read as 34 changed files when every one was
+  // in the paired PR (#955 with Hub #686, 2026-11-25).
+  const where = (() => {
+    const own = retest.changed_files.filter((f) => !pairList.some((p) => f.startsWith(`${p.repo.split('/')[1]}:`))).length;
+    const parts = [`${own} file(s) changed in this PR`];
+    for (const p of pairList) {
+      const n = retest.changed_files.filter((f) => f.startsWith(`${p.repo.split('/')[1]}:`)).length;
+      if (n) parts.push(`${n} in ${p.label} #${p.number}`);
+    }
+    return parts.length > 1 ? parts.join(' and ') : `${own} file(s) changed in the PR`;
+  })();
   raw.retest = retest.kind === 'person'
     ? { by: retest.by, sha: retest.sha, summary: `${retest.changed_files.length} file(s) of the PR changed since then; ${(raw.criteria ?? []).length} claim(s) tested again${raw.unchanged?.length ? `, ${raw.unchanged.length} unchanged and not re-tested` : ''}.` }
-    : { round: retest.round, sha: retest.sha, summary: `${retest.changed_files.length} file(s) changed in the PR since then; ${(raw.criteria ?? []).length - kept} claim(s) tested again, ${kept} unchanged and carried over.` };
+    : { round: retest.round, sha: retest.sha, summary: `${where} since then; ${(raw.criteria ?? []).length - kept} claim(s) tested again, ${kept} unchanged and carried over.` };
 }
 // The checkouts are Miu's own record (context/builds); a build line the agent
 // left without its branch, PR or commit gets them from there.
