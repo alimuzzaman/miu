@@ -180,7 +180,9 @@ if (!flag('--full')) {
       try { fs.copyFileSync(path.join(prev.dir, 'evidence', row.file), path.join(ev, file)); } catch { continue; }
       if (oldShots[row.file]) carriedShots[file] = oldShots[row.file];
       remap.set(row.id, id);
-      fs.appendFileSync(path.join(ev, 'index.jsonl'), JSON.stringify({ ...row, id, file, label: `round ${prev.round}: ${row.label}`, carried_from: { round: prev.round, sha: prev.sha } }) + '\n');
+      // Evidence carried twice keeps the round that captured it, not "round 2: round 1: …".
+      const from = row.carried_from ?? { round: prev.round, sha: prev.sha };
+      fs.appendFileSync(path.join(ev, 'index.jsonl'), JSON.stringify({ ...row, id, file, label: row.carried_from ? row.label : `round ${from.round}: ${row.label}`, carried_from: from }) + '\n');
     }
     if (Object.keys(carriedShots).length) fs.writeFileSync(path.join(runDir, 'screenshots.carried.json'), JSON.stringify(carriedShots, null, 2));
     const ids = (a) => (a ?? []).map((x) => remap.get(x)).filter(Boolean);
@@ -924,6 +926,20 @@ if (retest && !raw.retest) {
     ? { by: retest.by, sha: retest.sha, summary: `${retest.changed_files.length} file(s) of the PR changed since then; ${(raw.criteria ?? []).length} claim(s) tested again${raw.unchanged?.length ? `, ${raw.unchanged.length} unchanged and not re-tested` : ''}.` }
     : { round: retest.round, sha: retest.sha, summary: `${retest.changed_files.length} file(s) changed in the PR since then; ${(raw.criteria ?? []).length - kept} claim(s) tested again, ${kept} unchanged and carried over.` };
 }
+// The checkouts are Miu's own record (context/builds); a build line the agent
+// left without its branch, PR or commit gets them from there.
+try {
+  const made = fs.readdirSync(path.join(ctx, 'builds')).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(ctx, 'builds', f), 'utf8')));
+  for (const b of raw.builds ?? []) {
+    const m = made.find((x) => x.sha && b.sha && (x.sha.startsWith(b.sha) || b.sha.startsWith(x.sha))) ?? made.find((x) => x.label === b.label);
+    if (!m) continue;
+    b.repo ??= m.repo; b.sha ??= m.sha; b.version ??= m.version;
+    // A PR checkout's ref is refs/pull/N/head; the report names the PR's branch.
+    const ofPr = [{ repo, number: pr, headRefName: prData.headRefName, headRefOid: sha }, ...pairList].find((x) => x.repo === m.repo && x.headRefOid === m.sha);
+    if (!b.branch) b.branch = ofPr?.headRefName ?? (/^refs\/pull\//.test(m.ref ?? '') ? null : m.ref) ?? undefined;
+    if (!b.pr && ofPr) b.pr = ofPr.number;
+  }
+} catch { /* no builds recorded */ }
 const { results, problems } = validate(raw, ledger, runDir);
 // The verdict of the whole run (the full report). In a paired run each PR also
 // gets its own: its criteria and issues plus the shared ones (no "pr").

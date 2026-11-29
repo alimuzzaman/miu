@@ -956,6 +956,30 @@ async function pump() {
   }
 }
 
+// A person's result label replaced Miu's (lib/prsignals.mjs supersededMiu):
+// take Miu's off, so a PR does not say "Ready For Merge" and "Miu found an
+// issue" at once. Only while Miu posts to GitHub.
+async function tidyLabels() {
+  if (!getConfig().post) return;
+  fetchPrs(); // keeps the signals fresh with auto-test off; this scan uses the last ones
+  const stale = [...signals.entries()].filter(([, q]) => q?.supersededMiu?.length);
+  if (!stale.length) return;
+  const { getLabels, setLabels } = await import('../lib/publish.mjs');
+  await withAppToken(async () => {
+    for (const [key, q] of stale) {
+      const [repo, n] = key.split('#');
+      const off = q.supersededMiu;
+      try {
+        const labels = await getLabels(repo, Number(n));
+        if (labels.includes(L().ongoing)) continue;
+        await setLabels(repo, Number(n), { add: [], remove: off });
+        q.supersededMiu = [];
+        console.log(`labels ${key}: took off ${off.join(', ')} (a person's result is newer)`);
+      } catch (e) { console.error(`labels ${key}:`, e.message); }
+    }
+  });
+}
+
 // Take a pull request out of the line. One Miu or a label lined up stays out
 // at this commit (lib/queuectl.mjs dismissal), or the next scan would put it back.
 function unqueue(repo, pr) {
@@ -1049,6 +1073,7 @@ setInterval(() => { if (inboxBusy) return; inboxBusy = true; readInbox().catch((
 // New pull requests and new commits get queued, in either mode: in auto mode
 // they start on their own, in manual mode they wait for a person.
 async function autoScan() {
+  await tidyLabels().catch((e) => console.error('tidy labels:', e.message));
   let cfg = getConfig();
   // First start, or the first scan in manual mode since manual mode lines up
   // pull requests (before, auto-test off queued nothing and its baseline could
@@ -1205,6 +1230,20 @@ setTimeout(stackScan, 20 * 1000);
 // the raw Codex events go after TRANSCRIPT_DAYS; their numbers stay in
 // usage.json, so stats keep the run.
 const WORK_DIRS = ['scratch', 'tmp', 'work', 'src', 'builds', 'stage'];
+// The agent names its build copies as it likes (qa-build, build-verify,
+// asset-check, ...), so WORK_DIRS misses them. Their installed dependencies
+// are found by name at any depth instead: 48 runs had kept 8.8 GB of them.
+const DEP_DIRS = ['node_modules', 'qa-npm-cache', '.npm', 'ms-playwright'];
+function depDirs(dir) {
+  const name = DEP_DIRS.flatMap((d, i) => (i ? ['-o', '-name', d] : ['-name', d]));
+  const kept = ['evidence', 'context', 'private'].flatMap((d, i) =>
+    (i ? ['-o', '-path', path.join(dir, d)] : ['-path', path.join(dir, d)]));
+  const r = spawnSync('find', [
+    dir, '-mindepth', '1', '(', ...kept, ')', '-prune', '-o',
+    '-type', 'd', '(', ...name, ')', '-prune', '-print0',
+  ], { encoding: 'utf8' });
+  return (r.stdout || '').split('\0').filter(Boolean);
+}
 const TRANSCRIPT_DAYS = Number(process.env.MIU_TRANSCRIPT_DAYS || 30);
 const SHOT_DAYS = Number(process.env.MIU_SHOT_DAYS || 7);
 // Cloudinary keeps a closed pull request's screenshots for CLOSED_DAYS, then
@@ -1254,12 +1293,14 @@ function pruneRuns() {
   for (const r of listRuns()) {
     if (r.state === 'running') continue;
     const dir = path.join(RUNS, r.name);
+    if (runAlive(dir)) continue;
     for (const d of WORK_DIRS) {
       const p = path.join(dir, d);
       if (!fs.existsSync(p)) continue;
       freed += size(p);
       rmAny(p);
     }
+    for (const p of depDirs(dir)) { freed += size(p); rmAny(p); }
     // A screenshot already on Cloudinary leaves this disk after SHOT_DAYS;
     // /evidence/ then redirects to the uploaded copy.
     const up = readJson(path.join(dir, 'screenshots.json')) ?? {};
