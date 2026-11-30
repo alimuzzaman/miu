@@ -752,7 +752,26 @@ BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
 GONE = "[secret removed]"
 CLOSE = re.compile(r"^\[[^\n]*\]\s+🏁\s+Job (?:failed|succeeded)\s*$", re.M)
 NO_NODE = "exec: \"node\": executable file not found in $PATH"
+TERM = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]")
+def plain(s):
+    # Terminal formatting goes before any masking, as Miu reads the text
+    # without it: escape codes, a character a backspace takes back, a line
+    # a carriage return writes over (its last part is kept).
+    s = TERM.sub("", s)
+    if "\b" in s:
+        out = []
+        for c in s:
+            if c == "\b":
+                if out and out[-1] != "\n":
+                    out.pop()
+            else:
+                out.append(c)
+        s = "".join(out)
+    if "\r" in s:
+        s = "\n".join(next((p for p in reversed(l.split("\r")) if p), "") for l in s.split("\n"))
+    return s
 def red(s):
+    s = plain(s)
     for v in VALUES:
         if v in s:
             s = s.replace(v, GONE)
@@ -794,7 +813,7 @@ SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
     if isinstance(o, str):
         if at[:2] == ("cells", "[]") and at[2:] == ("output",):
-            return quiet_output(o) if QUIET else red(cut(o))
+            return quiet_output(o) if QUIET else red(cut(plain(o)))
         if QUIET and at[:2] == ("cells", "[]") and at[2:] == ("error",):
             return "details withheld"
         return red(o)
@@ -839,7 +858,26 @@ for v in raw:
     forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
 VALUES = sorted(forms, key=len, reverse=True)
 BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
+TERM = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]")
+def plain(s):
+    # Terminal formatting goes before any masking, as Miu reads the text
+    # without it: escape codes, a character a backspace takes back, a line
+    # a carriage return writes over (its last part is kept).
+    s = TERM.sub("", s)
+    if "\b" in s:
+        out = []
+        for c in s:
+            if c == "\b":
+                if out and out[-1] != "\n":
+                    out.pop()
+            else:
+                out.append(c)
+        s = "".join(out)
+    if "\r" in s:
+        s = "\n".join(next((p for p in reversed(l.split("\r")) if p), "") for l in s.split("\n"))
+    return s
 def red(s):
+    s = plain(s)
     for v in VALUES:
         if v in s:
             s = s.replace(v, "[secret removed]")
@@ -847,6 +885,9 @@ def red(s):
 kept, size = collections.deque(), 0
 def keep(line, end):
     global size
+    # Over the cap before masking or after: dropped, never kept.
+    if len(line.encode("utf-8")) + len(end) > CAP:
+        return
     b = red(line).encode("utf-8") + end
     if len(b) > CAP:
         return
@@ -924,6 +965,8 @@ except OSError:
 # that count unknown (None), never 0. seen: some report gave something.
 sums = {"total": 0, "passed": 0, "failed": 0}
 unknown, seen, failed = set(), False, []
+# Test files that failed to load: their own count, never failed tests.
+load_errors = 0
 def count(key, v):
     global seen
     if type(v) is int and v >= 0:
@@ -931,11 +974,28 @@ def count(key, v):
         seen = True
     else:
         unknown.add(key)
-ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+TERM = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]")
+def plain(s):
+    # Terminal formatting goes before any masking, as Miu reads the text
+    # without it: escape codes, a character a backspace takes back, a line
+    # a carriage return writes over (its last part is kept).
+    s = TERM.sub("", s)
+    if "\b" in s:
+        out = []
+        for c in s:
+            if c == "\b":
+                if out and out[-1] != "\n":
+                    out.pop()
+            else:
+                out.append(c)
+        s = "".join(out)
+    if "\r" in s:
+        s = "\n".join(next((p for p in reversed(l.split("\r")) if p), "") for l in s.split("\n"))
+    return s
 def red(v):
     """The text with Miu's secret values taken out, before anything reads or
     cuts it: so no part of a value is left at a cut."""
-    v = ANSI.sub("", v if isinstance(v, str) else "")
+    v = plain(v if isinstance(v, str) else "")
     for s in VALUES:
         if s in v:
             v = v.replace(s, "[secret removed]")
@@ -1000,8 +1060,9 @@ def detail(said, body, test_name, file):
         if own and p == own:
             mine = mine or here
     return "\n".join(head + diff)[:500], (mine or at) if asserted else at
-def add(file, name, said, body="", test_name=None):
-    count("failed", 1)
+def add(file, name, said, body="", test_name=None, counts=True):
+    if counts:
+        count("failed", 1)
     if len(failed) < 50 and not WITHHOLD:
         file = red(file)
         msg, at = detail(red(said), red(body), test_name, file)
@@ -1036,19 +1097,23 @@ for name in sorted(os.listdir(dfd)):
                 continue
             count("total", nums[0])
             count("passed", nums[1])
-            # Without the list of results, its own failure count; with it, each failure (add).
-            if results is None:
+            # The reporter's own failure count when it gives one; else each
+            # failed test in its results (add), or unknown with no results.
+            own = type(nums[2]) is int and nums[2] >= 0
+            if own or results is None:
                 count("failed", nums[2])
             for tr in results or []:
                 if not isinstance(tr, dict):
                     continue
                 cases = [a for a in tr.get("assertionResults") or [] if isinstance(a, dict) and a.get("status") == "failed"]
                 if not cases and tr.get("status") == "failed":
-                    add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "")
+                    load_errors += 1
+                    seen = True
+                    add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "", counts=False)
                 for a in cases:
                     titles = [t for t in (a.get("ancestorTitles") or []) if isinstance(t, str)] + [a.get("title") if isinstance(a.get("title"), str) else ""]
                     msg = (a.get("failureMessages") or [""])[0]
-                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), "", msg if isinstance(msg, str) else "")
+                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), "", msg if isinstance(msg, str) else "", counts=not own)
         else:
             if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
                 continue
@@ -1081,6 +1146,6 @@ for name in sorted(os.listdir(dfd)):
         continue
 if seen:
     known = lambda k: None if k in unknown else sums[k]
-    print("miu-ci-tests " + json.dumps({"total": known("total"), "passed": known("passed"), "failedCount": known("failed"), "failed": failed, **({"withheld": True} if WITHHOLD else {})}))
+    print("miu-ci-tests " + json.dumps({"total": known("total"), "passed": known("passed"), "failedCount": known("failed"), **({"loadErrors": load_errors} if load_errors else {}), "failed": failed, **({"withheld": True} if WITHHOLD else {})}))
 TESTS
 exit "$rc"

@@ -1961,8 +1961,9 @@ function ciTests(j) {
   const t = j.tests;
   // Each count there is, zero too (a missing one is not 0).
   const has = (v) => Number.isInteger(v) && v >= 0;
-  const count = t ? (has(t.failedCount) ? t.failedCount : t.failed?.length || null) : null;
-  const head = t ? [has(t.total) ? t.total + ' tests' : '', has(t.passed) ? t.passed + ' passed' : '', count != null ? count + ' failed' : ''].filter(Boolean).join(', ') : '';
+  // Never taken from the list of failures, which stops at 50 and names a file that failed to load too.
+  const count = t && has(t.failedCount) ? t.failedCount : null;
+  const head = t ? [has(t.total) ? t.total + ' tests' : '', has(t.passed) ? t.passed + ' passed' : '', count != null ? count + ' failed' : '', has(t.loadErrors) && t.loadErrors ? t.loadErrors + (t.loadErrors === 1 ? ' test file' : ' test files') + ' failed to load' : ''].filter(Boolean).join(', ') : '';
   if (t && (t.withheld || j.withheld)) {
     // Counts only: names and messages are not kept.
     return head ? '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + '</div>' : '';

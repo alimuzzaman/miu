@@ -227,7 +227,7 @@ test('the comment\'s CI section: each linked pull request, each job, failing tes
   assert.match(text, /❌ CI: JS — Vitest \+ tsc \+ Vite: failed, 4 of 1830 tests failed/);
   assert.match(text, /  - `railItems › renders  x  @\u200bsomeone` in `tests-js\/components\/railItems\.test\.tsx`: `Error: boom`/, 'a backtick in a name cannot end its code span');
   assert.match(text, /  - and 3 more/);
-  assert.match(text, /✅ CI: php \(8\.3\): passed \(120 of 120 tests\)/);
+  assert.match(text, /✅ CI: php \(8\.3\): passed \(120 of 120 tests, 0 failed\)/);
   assert.match(text, /⚪ CI: php \(7\.4\): not run: a reason/);
   assert.match(text, /\*\*Pro #246\*\* at `1aa96af`: 1 running/);
   assert.match(text, /\*\*Hub #276\*\* at `0b39e81`: CI has not started yet\./);
@@ -384,7 +384,8 @@ test('the job\'s own test reports come back as its failing tests, so they surviv
   assert.match(wf, /name: 'Miu-[0-9a-f]{12}: keep the test reports'/);
   assert.match(wf, /cp "\/tmp\/vitest\.json" "\$d\/0\.json"/);
   assert.match(wf, /cp "\$GITHUB_WORKSPACE\/app\/out\/j\.xml" "\$d\/1\.xml"/);
-  assert.deepEqual(r.tests, { total: 1832, passed: 1827, failedCount: 3, failed: [
+  // The file that failed to load is listed, and counted on its own line, not as a failed test.
+  assert.deepEqual(r.tests, { total: 1832, passed: 1827, failedCount: 2, loadErrors: 1, failed: [
     { file: 'tests-js/components/railItems.test.tsx', name: 'railItems > renders the plan', message: 'Error: boom' },
     { file: 'tests-js/broken.test.ts', name: '(the test file failed to run)', message: 'SyntaxError: nope' },
     { file: 'tests/PlanTest.php', name: 'Free\\PlanTest::test_items', message: 'Failed asserting that false is true.' },
@@ -572,7 +573,7 @@ test('the same failing test across the PHP matrix is listed once, with the versi
   ];
   const { text } = ciBlock([{ label: 'Free', repo: 'WPDevelopers/xspeed', pr: 831, sha: SHA, rec: rec({ pr: 831, sha: SHA, jobs }) }]);
   assert.equal(text.split('PurgeAssetsInvalidatesPagesTest::test_purges').length, 2, text);
-  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed, 8329 passed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed, 8351 passed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed, 8349 passed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-aacc0c6f1565\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS/m);
+  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed, 8329 passed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed, 8351 passed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed, 8349 passed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-aacc0c6f1565\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS — Vitest \+ tsc \+ Vite: passed \(849 of 849 tests, 0 failed\)$/m);
   assert.doesNotMatch(text, /XSpeed\.Tests/);
 });
 
@@ -813,7 +814,7 @@ test('a job that may get Sandbox\'s own CI secrets shows status and counts only:
   assert.equal(c.readLog(raw.key, 0), sandboxci.WITHHELD_LOG);
   const { ciBlock } = await cicomment();
   const comment = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: raw }]).text;
-  assert.match(comment, /❌ ci\.yml: js: failed, 1 of 2 tests failed\n  - Details withheld: this job may have received CI secrets from Sandbox/);
+  assert.match(comment, /❌ ci\.yml: js: failed, 1 of 2 tests failed, 1 passed\n  - Details withheld: this job may have received CI secrets from Sandbox/);
   const fast = sandboxci.fastCheckOutput(r);
   for (const [where, text] of [['the record', JSON.stringify(raw)], ['the API', JSON.stringify(view)], ['the log', c.readLog(raw.key, 0)], ['the comment', comment], ['fast-checks.md', fast], ['the log file', fs.readFileSync(path.join(dir, raw.key, '0.log'), 'utf8')]]) {
     assert.ok(!text.includes(CRED) && !/DbTest|Failed asserting|Unit/.test(text), `${where}: ${text.slice(0, 300)}`);
@@ -1131,11 +1132,12 @@ test('the comment gives every count it has, zero too, and never makes one up', a
   const { ciBlock } = await cicomment();
   const head = (status, tests, secrets = 'none') => ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [{ label: 'js', status, secrets, tests: tests && { failed: [], ...tests } }] }) }]).text.split('\n').find((l) => l.includes(' js: '));
   for (const secrets of ['none', 'sandbox']) {
-    assert.equal(head('passed', { total: 5, passed: null, failedCount: 0 }, secrets), '- ✅ js: passed (5 tests)', 'no passed count: not "5 of 5"');
-    assert.equal(head('passed', { total: 5, passed: 5, failedCount: 0 }, secrets), '- ✅ js: passed (5 of 5 tests)');
+    assert.equal(head('passed', { total: 5, passed: null, failedCount: 0 }, secrets), '- ✅ js: passed (5 tests, 0 failed)', 'no passed count: not "5 of 5"');
+    assert.equal(head('passed', { total: 5, passed: 5, failedCount: 0 }, secrets), '- ✅ js: passed (5 of 5 tests, 0 failed)');
     assert.equal(head('passed', { total: null, passed: 3, failedCount: null }, secrets), '- ✅ js: passed (3 tests passed)');
     assert.equal(head('failed', { total: null, passed: 5, failedCount: 0 }, secrets), '- ❌ js: failed, 0 tests failed, 5 passed');
-    assert.equal(head('failed', { total: 5, passed: 5, failedCount: 0 }, secrets), '- ❌ js: failed, 0 of 5 tests failed');
+    assert.equal(head('failed', { total: 5, passed: 5, failedCount: 0 }, secrets), '- ❌ js: failed, 0 of 5 tests failed, 5 passed');
+    assert.equal(head('failed', { total: 10, passed: 9, failedCount: 1 }, secrets), '- ❌ js: failed, 1 of 10 tests failed, 9 passed', 'a passed count is shown even when the others give it');
     assert.equal(head('failed', { total: 10, passed: 7, failedCount: 1 }, secrets), '- ❌ js: failed, 1 of 10 tests failed, 7 passed', 'two skipped: passed is not implied');
     assert.equal(head('failed', { total: null, passed: null, failedCount: 3 }, secrets), '- ❌ js: failed, 3 tests failed');
     assert.equal(head('failed', { total: 4, passed: null, failedCount: null }, secrets), '- ❌ js: failed, 4 tests');
@@ -1157,4 +1159,88 @@ test('an oversized last line of Sandbox\'s errors does not push out the lines be
   const r = workerRun(s, 'miu-ci-secrets 0\n');
   assert.match(r.stderr, /sb: first diagnostic\nsb: second diagnostic\n/);
   assert.ok(!r.stderr.includes('zzzz'), 'the oversized line is dropped whole');
+});
+
+// ---- sixth review of the CI report (Sol, 2026-11-30)
+
+test('a value split by terminal formatting is masked before it is put back together: comment, API, record', needsYaml, async () => {
+  const b64 = Buffer.from(`x-access-token:${SECRET}`).toString('base64');
+  // Colour, a hyperlink, a character a backspace takes back, and a line a carriage return writes over.
+  const split = (v) => `${v.slice(0, 8)}\u001b[31m${v.slice(8, 16)}\u001b]8;;https://x.test\u0007${v.slice(16, 24)}Q\b${v.slice(24)}\u001b[0m`;
+  const over = (v) => `progress 10%\r${v}`;
+  const msg = `Error: auth ${split(b64)} and ${split(SECRET)}`;
+  const report = JSON.stringify({ numTotalTests: 2, numPassedTests: 1, numFailedTests: 1, testResults: [{ name: '__ROOT__/t.test.ts', status: 'failed', assertionResults: [{ fullName: 'auth works', status: 'failed', failureMessages: [`${msg}\n${over(SECRET)}`] }] }] });
+  const output = JSON.stringify(`[t/a] ⭐ Run Main Unit\n[t/a]   | ${msg}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`);
+  const cells = `[{"label":"a","status":"failed","exit_code":1,"output":${output}}]`;
+  const seen = [];
+  for (const job of [writes({ '0.json': report }), '']) {
+    const s = server({ cells, job: `${job}\nprintf 'sb: ${b64.slice(0, 8)}\\033[31m${b64.slice(8)}\\n' >&2` });
+    const out = workerRun(s, `miu-ci-secrets 1\nAPI_PASS=${SECRET}\n`);
+    assert.equal(out.status, 0, out.stderr);
+    const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
+    const miu = await throughMiu(r);
+    for (const [where, text] of [['the worker', out.stdout + out.stderr], ...miu.places]) {
+      const flat = sandboxci.plainText(text);
+      assert.deepEqual(leaks(flat), [], `${where}: ${flat.slice(0, 400)}`);
+      assert.ok(!flat.includes(b64.slice(0, 24)) && !flat.includes(b64.slice(-24)), `${where}: ${flat.slice(0, 400)}`);
+    }
+    seen.push(miu.comment);
+  }
+  assert.match(seen[0], /auth works/, 'the failing test is still named');
+  assert.match(seen[1], /Error: auth \[secret removed\]/, 'the failure detail is still given');
+});
+
+test('a reporter\'s own counts win; a test file that failed to load is its own line, not a failed test', needsYaml, async () => {
+  const cell = '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a] 🏁  Job failed"}]';
+  const tests = (files) => sandboxci.testsIn(workerRun(server({ cells: cell, job: writes(files) }), 'miu-ci-secrets 0\n').stdout);
+  const bad = (n) => ({ name: `/w/t${n}.test.ts`, status: 'failed', assertionResults: [{ fullName: `case ${n}`, status: 'failed', failureMessages: ['Error: x'] }] });
+  // 12 failed by the reporter's count; its list holds only two of them.
+  let t = tests({ '0.json': JSON.stringify({ numTotalTests: 40, numPassedTests: 28, numFailedTests: 12, testResults: [bad(1), bad(2)] }) });
+  assert.deepEqual([t.total, t.passed, t.failedCount, t.loadErrors], [40, 28, 12, undefined]);
+  assert.equal(t.failed.length, 2);
+  // Counts and no results at all.
+  t = tests({ '0.json': JSON.stringify({ numTotalTests: 9, numPassedTests: 7, numFailedTests: 2, testResults: [] }) });
+  assert.deepEqual([t.total, t.passed, t.failedCount], [9, 7, 2]);
+  // A file that failed to load: no failed test, one load error, with or without the reporter's count.
+  const broken = { name: '/w/broken.test.ts', status: 'failed', message: 'SyntaxError: nope', assertionResults: [] };
+  for (const own of [{ numFailedTests: 0 }, {}]) {
+    t = tests({ '0.json': JSON.stringify({ numTotalTests: 3, numPassedTests: 3, ...own, testResults: [broken] }) });
+    assert.deepEqual([t.total, t.passed, t.failedCount, t.loadErrors], [3, 3, 0, 1], JSON.stringify(own));
+  }
+  const { ciBlock } = await cicomment();
+  const text = (status, tt, secrets = 'none') => ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [{ label: 'js', status, secrets, tests: tt }] }) }]).text;
+  for (const secrets of ['none', 'sandbox']) {
+    assert.match(text('failed', { total: 3, passed: 3, failedCount: 0, loadErrors: 1, failed: [] }, secrets), /js: failed, 0 of 3 tests failed, 3 passed\n  - 1 test file failed to load/);
+  }
+  // An unknown failure count stays unknown, whatever the list of failures holds.
+  const list = [{ file: 't.php', name: 'A::b', message: 'x' }];
+  assert.match(text('failed', { total: null, passed: null, failedCount: null, failed: list }), /- ❌ js: failed\n  - `A::b`/, 'no count on the job\'s line');
+  // Stored and served as null too.
+  const view = (await throughMiu({ status: 1, out: 'x', secrets: 'none', tests: { total: 5, passed: null, failedCount: null, failed: list }, failure: null })).view;
+  assert.equal(view.jobs[0].tests.failedCount, null);
+  const html = fs.readFileSync(fileURLToPath(new URL('../lib/dashboard.html', import.meta.url)), 'utf8');
+  const fn = (name) => { const a = html.indexOf(`function ${name}(`); return html.slice(a, html.indexOf('\n}\n', a) + 2); };
+  const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const withheld = html.slice(html.indexOf('const CI_WITHHELD'), html.indexOf('\n', html.indexOf('const CI_WITHHELD')));
+  const { ciTests } = new Function('esc', `${withheld}\n${fn('ciTests')}\nreturn { ciTests };`)(esc);
+  assert.doesNotMatch(ciTests({ status: 'failed', tests: { total: 5, passed: null, failedCount: null, failed: list } }), /failed</);
+  assert.match(ciTests({ status: 'failed', tests: { total: 3, passed: 3, failedCount: 0, loadErrors: 2, failed: [] } }), /3 tests, 3 passed, 0 failed, 2 test files failed to load/);
+});
+
+test('with no clear prefix, a marker quoted in a step\'s output is only output', () => {
+  const B = `[CI/${'x'.repeat(5000)}]`;
+  const log = [`${B} ⭐ Run Main Lint`, `${B}   | Error: lint`, `${B}   ❌  Failure - Main Lint [1s]`, `${B} Failed but continue next step`,
+    `${B} ⭐ Run Main Unit`, `${B}   | Failed but continue next step`, `${B}   | [x] Failed but continue next step`, `${B}   | [x]   ❌  Failure - Main Decoy [1s]`, `${B}   | [x] ⭐ Run Main Decoy`, `${B}   | PHP Fatal error: boom`, `${B}   ❌  Failure - Main Unit [1s]`,
+    `${B} ⭐ Run Post Cleanup`, `${B}   | Error: cleanup noise`, `${B}   ❌  Failure - Post Cleanup [1s]`, `${B} 🏁  Job failed`].join('\n');
+  assert.deepEqual(sandboxci.failureIn(log), { step: null, exit: null, lines: ['PHP Fatal error: boom'] });
+});
+
+test('a line of Sandbox\'s errors over the cap is dropped by its raw size, even when masking would shrink it', needsYaml, () => {
+  // 4095 copies of a 17-byte value: 69 615 bytes raw, 65 520 once each is "[secret removed]",
+  // which would fit alone but not after the two lines before it.
+  const value = 'k7Qz9wR2k7Qz9wR2a';
+  const s = server({ job: `echo "sb: first diagnostic" >&2; echo "sb: second diagnostic" >&2; printf '${value}%.0s' $(seq 1 4095) >&2; echo >&2` });
+  const r = workerRun(s, `miu-ci-secrets 1\nAPI_PASS=${value}\n`);
+  assert.match(r.stderr, /sb: first diagnostic\nsb: second diagnostic\n/);
+  assert.ok(!r.stderr.includes('[secret removed]'), 'the long line is dropped whole');
 });
