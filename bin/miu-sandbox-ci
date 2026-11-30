@@ -510,9 +510,16 @@ if len(cells) != 1:
 # Sandbox reads and writes the file with PyYAML the same way before act sees it.
 # sudo resets the environment, so only a test points these elsewhere.
 node_bin=${MIU_CI_NODE_BIN:-/opt/miu/node/bin/node}
+# The steps this worker adds are named with this run's own mark, which the
+# pull request cannot know, so Miu tells them from the job's own steps
+# (lib/sandboxci.mjs failureIn) whatever the job names its steps.
+step_mark=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+[[ $step_mark =~ ^[0-9a-f]{12}$ ]] || die "not run: no random mark for Miu's own steps"
+export MIU_STEP_MARK=$step_mark
 bounded 1200 python3 -I - "$root/$workflow" "$job" "$node_bin" "$run_mem_gb" "$run_cpus" "$@" <<'PREPARE'
 import os, re, subprocess, sys
 import yaml
+MARK = "Miu-" + os.environ["MIU_STEP_MARK"]
 # No memory cap here, unlike the policy: docker is started from here. The
 # policy read this same file under one, so its aliases are bounded.
 path, job_id, node_bin, mem, cpus = sys.argv[1:6]
@@ -571,11 +578,11 @@ for j in seen:
     # plain shell: git may not be installed yet, and an old git reads no
     # GIT_CONFIG_* variables.
     if isinstance(jobs[j].get("steps"), list):
-        jobs[j]["steps"].insert(0, {"name": "Miu: trust the workspace for git", "shell": "sh", "continue-on-error": True,
+        jobs[j]["steps"].insert(0, {"name": f"{MARK}: trust the workspace for git", "shell": "sh", "continue-on-error": True,
                                     "run": 'printf \'[safe]\\n\\tdirectory = %s\\n\' "$GITHUB_WORKSPACE" >> "${HOME:-/root}/.gitconfig" || true\n'})
     changed = True
 # The paths the job's run steps write test reports to.
-REPORT = re.compile(r"(?:--outputFile|--log-junit|--junitxml|--junit-xml)(?:=|[ \t]+)(['\"]?)([A-Za-z0-9_./-]{1,200})\1")
+REPORT = re.compile(r"(?:--outputFile|--log-junit|--junitxml|--junit-xml|--test-reporter-destination)(?:=|[ \t]+)(['\"]?)([A-Za-z0-9_./-]{1,200})\1")
 job = jobs[job_id]
 def wd(*where):
     for w in where:
@@ -590,7 +597,8 @@ for st in job.get("steps") if isinstance(job.get("steps"), list) else []:
     here = st.get("working-directory") if isinstance(st.get("working-directory"), str) else wd(job.get("defaults"), doc.get("defaults"))
     for m in REPORT.finditer(st["run"]):
         p = m.group(2)
-        if ".." in p.split("/"):
+        # node --test-reporter-destination=stdout writes no file.
+        if ".." in p.split("/") or p in ("stdout", "stderr"):
             continue
         if p.startswith("/"):
             reports.append(p)
@@ -602,7 +610,7 @@ if reports and isinstance(job.get("steps"), list):
         if k > 7:
             break
         lines.append(f'if [ -f "{src}" ]; then cp "{src}" "$d/{k}{".xml" if src.endswith(".xml") else ".json"}" || true; fi')
-    job["steps"].append({"name": "Miu: keep the test reports", "if": "always()", "shell": "sh", "continue-on-error": True, "run": "\n".join(lines) + "\nexit 0\n"})
+    job["steps"].append({"name": f"{MARK}: keep the test reports", "if": "always()", "shell": "sh", "continue-on-error": True, "run": "\n".join(lines) + "\nexit 0\n"})
     changed = True
 if changed:
     with open(path + ".miu", "w", encoding="utf-8") as f:
@@ -611,6 +619,8 @@ if changed:
 for n in notes:
     print(f"miu-ci-note {n}")
 PREPARE
+unset MIU_STEP_MARK
+echo "miu-ci-mark Miu-$step_mark"
 
 # The job's network. act puts a job on the host's own network unless told
 # otherwise, where it reaches every service on this server's loopback and every
@@ -687,9 +697,54 @@ run_ci() {
     --event "$event" --timeout "$seconds" --runtime none --job "$job" ${matrix_args[@]+"${matrix_args[@]}"} \
     "${artifact_differences[@]}" --as-runner --container-limit "memory=${run_mem_gb}g" --container-limit "cpus=${run_cpus}" --container-limit cgroup-parent=miu-ci.slice ${output_args[@]+"${output_args[@]}"} "$@"
 }
+# The values Miu sent, one a line, on a descriptor of their own: never in an
+# argument or the environment. They come out of whatever leaves this script
+# from the job (Sandbox's output, the test reports) before anything there is
+# read or cut short. Values Sandbox keeps itself (ci_secrets) never reach this
+# script; act masks those in a step's output, not in a file the job writes.
+secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do printf '%s\n' "${l#*=}"; done; }
+# Sandbox's JSON lines are parsed, so an escaped value (A...) is found too.
+REDACT='
+import io, json, os, sys
+from_job = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape")
+out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="surrogateescape", write_through=True)
+VALUES = sorted({v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6}, key=len, reverse=True)
+GONE = "[secret removed]"
+def red(s):
+    for v in VALUES:
+        if v in s:
+            s = s.replace(v, GONE)
+    return s
+def cut(s):
+    # Sandbox keeps the end of a long output: a value cut there leaves its tail first.
+    for v in VALUES:
+        for k in range(len(v) - 1, 3, -1):
+            if s.startswith(v[-k:]):
+                return GONE + s[k:]
+    return s
+def walk(o, key=None):
+    if isinstance(o, str):
+        return cut(red(o)) if key == "output" else red(o)
+    if isinstance(o, list):
+        return [walk(x, key) for x in o]
+    if isinstance(o, dict):
+        return {red(k): walk(v, k) for k, v in o.items()}
+    return o
+for line in from_job:
+    s = line.rstrip("\n")
+    if s.startswith("{"):
+        try:
+            s = json.dumps(walk(json.loads(s)), ensure_ascii=False)
+        except (ValueError, RecursionError):
+            s = red(s)
+    else:
+        s = red(s)
+    out.write(s + "\n")
+'
 rc=0
 if [ ${#secret_lines[@]} -gt 0 ]; then
-  printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin || rc=$?
+  # pipefail: the job's exit code, unless the redaction itself failed.
+  printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$REDACT" 3< <(secret_values) || rc=$?
 else
   run_ci </dev/null || rc=$?
 fi
@@ -698,12 +753,13 @@ fi
 # test counts and up to 50 failing tests. The job wrote these files, so
 # nothing in them is trusted: no link is followed, a file is read only when it
 # is a plain one of at most 32 MB, and XML with entities is not read.
-bounded 120 python3 -I - "$root" <<'TESTS' || true
+bounded 120 python3 -I - "$root" 3< <(secret_values) <<'TESTS' || true
 import json, os, re, resource, stat, sys
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
 root = sys.argv[1]
+VALUES = sorted({v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6}, key=len, reverse=True)
 try:
     dfd = os.open(os.path.join(root, ".miu-ci-reports"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 except OSError:
@@ -711,57 +767,81 @@ except OSError:
 total = passed = failed_count = 0
 counted, failed = False, []
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+def red(v):
+    """The text with Miu's secret values taken out, before anything reads or
+    cuts it: so no part of a value is left at a cut."""
+    v = ANSI.sub("", v if isinstance(v, str) else "")
+    for s in VALUES:
+        if s in v:
+            v = v.replace(s, "[secret removed]")
+    return v
 def text(v, n):
-    v = ANSI.sub("", v if isinstance(v, str) else "").strip()
-    return (v.splitlines() or [""])[0][:n]
+    return (v.strip().splitlines() or [""])[0][:n]
 def short(f):
     f = f if isinstance(f, str) else ""
+    f = f[7:] if f.startswith("file://") else f
     return f[len(root) + 1:] if f.startswith(root + "/") else f
 # A stack frame: PHPUnit's "path:line", or a JavaScript "at fn (path:line:col)" or "❯ path:line:col".
 FRAME_LINE = re.compile(r"\s+(?:at|❯)\s.*|\s*(?:phpvfscomposer://)?/?[^\s:]+:\d+\s*")
-FRAME = re.compile(r"(?:phpvfscomposer://)?((?:/|\./)?[\w@.+-]+(?:/[\w@.+-]+)*\.(?:php|inc|[cm]?[jt]sx?)):(\d+)")
+FRAME = re.compile(r"(?:phpvfscomposer://|file://)?((?:/|\./)?[\w@.+-]+(?:/[\w@.+-]+)*\.(?:php|inc|[cm]?[jt]sx?)):(\d+)")
 ASSERTION = re.compile(r"(?:Failed asserting|Expectation failed)")
+# A JavaScript assertion, not an exception: where the test asserted is the place.
+JS_ASSERTION = re.compile(r"(?:AssertionError|Expected values|(?:Error: )?expect\(|expected\b)")
 DIFF_HEAD = re.compile(r"(?:---|\+\+\+|@@)|[-+] (?:Expected|Received|expected|actual)\s*$|\+ actual - expected")
-DIFF = re.compile(r"[-+]|(?:Expected|Received|Actual):")
-def detail(raw, test_name, file):
+DIFF = re.compile(r"[-+]|(?:Expected|Received|Actual):|\S+ !==? \S+$")
+# node --test's JUnit: the message attribute holds the assertion once; the body
+# wraps it ([Error [ERR_TEST_FAILURE]: ...]) and repeats it as the cause, with the stack.
+NODE_WRAP = re.compile(r"\s*\[Error \[ERR_TEST_FAILURE\]")
+def detail(said, body, test_name, file):
     """The failure's own message, a short expected/actual diff and where it
     failed, from a JUnit failure (attribute and body) or a JSON report's
-    failure message. PHPUnit's body starts by repeating the test's name
-    (Class\\Name::test_x), which is not a message."""
-    # The job wrote it: a bounded part, so no line can make a pattern slow.
-    lines = [ANSI.sub("", l[:2000]).rstrip() for l in (raw if isinstance(raw, str) else "")[:200000].splitlines()[:400]]
-    while lines and (not lines[0].strip() or (test_name and re.fullmatch(r"[\w\\.]+::" + re.escape(test_name) + r"(?:\W.*)?", lines[0].strip()))):
-        lines.pop(0)
-    frame_at = next((i for i, l in enumerate(lines) if FRAME_LINE.fullmatch(l)), len(lines))
-    said = [l.strip() for l in lines[:frame_at] if l.strip()]
-    k = next((i for i, l in enumerate(said) if ASSERTION.match(l)), None)
+    failure message (body). PHPUnit's body starts by repeating the test's name
+    (Class\\Name::test_x), which is not a message. An exception's place is
+    where it was thrown; an assertion's is the test's own line."""
+    def lines_of(t):
+        # Bounded, so no line can make a pattern slow.
+        return [l[:2000].rstrip() for l in t[:200000].splitlines()[:400]]
+    if said.strip() and NODE_WRAP.match(body):
+        msg_lines, frame_lines = lines_of(said), lines_of(body)
+    else:
+        whole = body if said.strip() and said.strip().splitlines()[0] in body else "\n".join(x for x in (said, body) if x)
+        msg_lines = frame_lines = lines_of(whole)
+    while msg_lines and (not msg_lines[0].strip() or (test_name and re.fullmatch(r"[\w\\.]+::" + re.escape(test_name) + r"(?:\W.*)?", msg_lines[0].strip()))):
+        msg_lines = msg_lines[1:]
+    frame_at = next((i for i, l in enumerate(msg_lines) if FRAME_LINE.fullmatch(l)), len(msg_lines))
+    said_lines = [l.strip() for l in msg_lines[:frame_at] if l.strip()]
+    k = next((i for i, l in enumerate(said_lines) if ASSERTION.match(l)), None)
     if k is not None:
         # A test's own words before PHPUnit's, when they are one short line (not a dump).
-        head = ([said[0][:200]] if k == 1 and len(said[0]) <= 160 else []) + [said[k][:300]]
-        rest = said[k + 1:]
+        head = ([said_lines[0][:200]] if k == 1 and len(said_lines[0]) <= 160 else []) + [said_lines[k][:300]]
+        rest = said_lines[k + 1:]
     else:
-        head, rest = said[:1], said[1:]
+        head, rest = said_lines[:1], said_lines[1:]
+    asserted = k is not None or bool(head and JS_ASSERTION.match(head[0]))
     diff = [l[:160] for l in rest if DIFF.match(l) and not DIFF_HEAD.match(l)][:4]
     own = short(file) if isinstance(file, str) else ""
-    at = None
-    for l in lines[frame_at:]:
+    at = mine = None
+    for l in frame_lines:
+        if not FRAME_LINE.fullmatch(l):
+            continue
         m = FRAME.search(l)
         if not m:
             continue
         p = short(m.group(1))
+        if "/vendor/" in "/" + p or "/node_modules/" in "/" + p or p.startswith("/"):
+            continue
         here = f"{p}:{m.group(2)}"
+        at = at or here
         if own and p == own:
-            at = here
-            break
-        if at is None and "/vendor/" not in "/" + p and "/node_modules/" not in "/" + p and not p.startswith("/"):
-            at = here
-    return "\n".join(head + diff)[:500], at
-def add(file, name, message, test_name=None):
+            mine = mine or here
+    return "\n".join(head + diff)[:500], (mine or at) if asserted else at
+def add(file, name, said, body="", test_name=None):
     global failed_count
     failed_count += 1
     if len(failed) < 50:
-        msg, at = detail(message, test_name, file)
-        f = {"file": text(short(file), 200) or None, "name": text(name, 300) or "(unnamed test)", "message": msg or None}
+        file = red(file)
+        msg, at = detail(red(said), red(body), test_name, file)
+        f = {"file": text(short(file), 200) or None, "name": text(red(name), 300) or "(unnamed test)", "message": msg or None}
         if at:
             f["at"] = at[:220]
         failed.append(f)
@@ -779,7 +859,8 @@ for name in sorted(os.listdir(dfd)):
     if len(data) > 32 << 20:
         continue
     try:
-        if name.endswith(".json"):
+        # By what the file holds, not its name: a reporter's destination can be any name.
+        if data.lstrip()[:1] != b"<":
             r = json.loads(data)
             if not isinstance(r, dict) or not isinstance(r.get("testResults"), list):
                 continue
@@ -792,10 +873,11 @@ for name in sorted(os.listdir(dfd)):
                     continue
                 cases = [a for a in tr.get("assertionResults") or [] if isinstance(a, dict) and a.get("status") == "failed"]
                 if not cases and tr.get("status") == "failed":
-                    add(tr.get("name"), "(the test file failed to run)", tr.get("message"))
+                    add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "")
                 for a in cases:
                     titles = [t for t in (a.get("ancestorTitles") or []) if isinstance(t, str)] + [a.get("title") if isinstance(a.get("title"), str) else ""]
-                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), (a.get("failureMessages") or [""])[0])
+                    msg = (a.get("failureMessages") or [""])[0]
+                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), "", msg if isinstance(msg, str) else "")
         else:
             if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
                 continue
@@ -813,10 +895,9 @@ for name in sorted(os.listdir(dfd)):
                 bad = tc.find("error") if bad is None else bad
                 if bad is not None:
                     # Vitest puts the message in the attribute and the stack in the
-                    # body; PHPUnit gives only a body; jest-junit both, the same.
-                    said, body = bad.get("message") or "", bad.text or ""
-                    raw = body if said.strip() and said.strip().splitlines()[0] in body else "\n".join(x for x in (said, body) if x)
-                    add(tc.get("file"), "::".join(x for x in (tc.get("classname"), tc.get("name")) if x), raw, tc.get("name"))
+                    # body; PHPUnit gives only a body; jest-junit both, the same;
+                    # node --test both, the body wrapping it.
+                    add(tc.get("file"), "::".join(x for x in (tc.get("classname"), tc.get("name")) if x), bad.get("message") or "", bad.text or "", tc.get("name"))
                 elif tc.find("skipped") is None:
                     passed += 1
     except (ValueError, ET.ParseError, xml.parsers.expat.ExpatError, RecursionError, MemoryError, TypeError, AttributeError):
