@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runSandboxCi, sandboxCiProblem, reposNeeded, manifestRepos, deployKeyRepos, lockWithoutDists, sweepMirrorCopies } from '../lib/sandboxci.mjs';
+import { createFastChecks } from '../lib/fastchecks.mjs';
 import { prCiProblem, jobsOf, ciRunCommit, siblingPaths, shipSibling, runningJobs, forkOf, workflowsAt, createCi, parseWorkflows } from '../lib/ci.mjs';
 
 const WORKER = fileURLToPath(new URL('../bin/miu-sandbox-ci', import.meta.url));
@@ -1367,3 +1368,40 @@ test('deploy-key copies left by a run that never finished are swept; a running o
     assert.equal(r.status, 0, r.stderr);
   });
 }
+
+// ---- the QA run's fast checks (lib/fastchecks.mjs, which bin/qa-run runs)
+
+test('the QA run\'s fast checks: a withheld run gives fixed words to the run log and fast-checks.md, a normal one its output, both with the dev comparison', async () => {
+  const MARK = 'mark-in-the-job-9182';
+  const raw = (cls, cells) => `miu-ci-secrets-class ${cls}\n${JSON.stringify({ ok: false, cells })}\n`;
+  const failed = (text) => ({ label: MARK, matrix: { php: MARK }, status: 'failed', exit_code: 1, error: MARK, output: `[t/a] ⭐ Run Main Unit\n[t/a]   | ${text}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed` });
+  const passed = { label: 'a', status: 'passed', exit_code: 0, output: '[t/a]   🏁  Job succeeded' };
+  async function qaRun(pr, dev) {
+    const ctx = fs.mkdtempSync(path.join(tmp, 'ctx-'));
+    const lines = [];
+    const fast = createFastChecks({ checks: [check], write: (f, text) => fs.writeFileSync(path.join(ctx, f), text), log: (l) => lines.push(l) });
+    const prDir = repo(), devDir = repo();
+    const envs = new Map([[prDir, fakeWorker(pr).env], [devDir, fakeWorker(dev).env]]);
+    await fast.runAll({ prDir, devDir: () => devDir, run: (c, dir) => runSandboxCi(c, dir, envs.get(dir)) });
+    fast.flush(true);
+    return { file: fs.readFileSync(path.join(ctx, 'fast-checks.md'), 'utf8'), log: lines.join('\n') };
+  }
+  // Withheld (even with the job's text in what the worker gave): failed on the PR, not run on dev.
+  const w = await qaRun({ stdout: raw('sandbox', [failed(MARK)]), stderr: `sb: ${MARK}\n`, exit: 1 }, { stdout: 'miu-ci-secrets-class sandbox\n', stderr: `fatal: ${MARK}\n`, exit: 1 });
+  for (const [where, text] of Object.entries(w)) assert.ok(!text.includes(MARK), `${where}: ${text}`);
+  assert.match(w.file, /- CI: FAILED \(exit 1\), could not be compared with dev \(the CI worker stopped before Sandbox gave a result \(details withheld\)\)/);
+  assert.match(w.file, /_Not shown: this job may have received CI secrets from Sandbox/);
+  assert.match(w.log, /check CI: failed in \d+s\ncheck CI: running on dev to compare\ncheck CI: no comparison with dev/);
+  // Withheld and not run on the PR: fixed words.
+  const n = await qaRun({ stdout: 'miu-ci-secrets-class sandbox\n', stderr: `${MARK}\n`, exit: 2 }, {});
+  for (const [where, text] of Object.entries(n)) assert.ok(!text.includes(MARK), `${where}: ${text}`);
+  assert.match(n.file, /- CI: not run \(the CI worker stopped before Sandbox gave a result \(details withheld\)\)/);
+  assert.match(n.log, /check CI: not run, the CI worker stopped/);
+  // Normal ("none"): the output, and dev's answer.
+  const ok = await qaRun({ stdout: raw('none', [failed('ERROR: visible-normal-output')]), exit: 1 }, { stdout: raw('none', [passed]) });
+  assert.match(ok.file, /- CI: FAILED \(exit 1\), passes on dev, so this PR introduced it/);
+  assert.match(ok.file, /ERROR: visible-normal-output/);
+  assert.match(ok.log, /check CI: passes on dev/);
+  const notRunNone = await qaRun({ stdout: 'miu-ci-secrets-class none\n', stderr: 'act not found\n', exit: 2 }, {});
+  assert.match(notRunNone.file, /- CI: not run \(act not found\)/, 'a run with no secrets keeps its words');
+});

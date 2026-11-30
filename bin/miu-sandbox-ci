@@ -821,13 +821,14 @@ for line in from_job:
     if s:
         out.write(s + "\n")
 '
-# Sandbox's errors: streamed through the same masking, kept in memory only,
-# and of them at most the last 64 KB, counted after masking, as UTF-8, written
-# once Sandbox is done (Miu reads the last line). A first line cut by that cap
-# goes whole, so no part of a value is left. With "sandbox", none of them:
-# one fixed line, when there were any.
+# Sandbox's errors: masked line by line as they arrive (a value never spans a
+# line, so the line not yet ended is the window carried to the next chunk),
+# kept in memory only, and of them whole lines up to 64 KB, counted after
+# masking, as UTF-8, written once Sandbox is done (Miu reads the last line).
+# A line over 128 KB is dropped whole. With "sandbox", none of them: one
+# fixed line, when there were any.
 REDACT_ERR='
-import base64, os, re, sys
+import base64, codecs, collections, os, re, sys
 CAP = 64 * 1024
 QUIET = sys.argv[1] != "none"
 raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
@@ -837,27 +838,46 @@ for v in raw:
     forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
 VALUES = sorted(forms, key=len, reverse=True)
 BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
-tail, cut = b"", False
+def red(s):
+    for v in VALUES:
+        if v in s:
+            s = s.replace(v, "[secret removed]")
+    return BASIC.sub(r"\1***", s)
+kept, size = collections.deque(), 0
+def keep(line, end):
+    global size
+    b = red(line).encode("utf-8") + end
+    kept.append(b)
+    size += len(b)
+    while size > CAP:
+        size -= len(kept.popleft())
+dec = codecs.getincrementaldecoder("utf-8")("replace")
+part, skip, said = "", False, False
 while True:
     chunk = sys.stdin.buffer.read(65536)
     if not chunk:
         break
-    tail += chunk
-    if len(tail) > 2 * CAP:
-        tail, cut = tail[-CAP:], True
-if len(tail) > CAP:
-    tail, cut = tail[-CAP:], True
-text = tail.decode("utf-8", "replace")
-if cut:
-    text = text.split("\n", 1)[1] if "\n" in text else ""
-for v in VALUES:
-    text = text.replace(v, "[secret removed]")
-data = BASIC.sub(r"\1***", text).encode("utf-8")
-if len(data) > CAP:
-    data = data[-CAP:]
-    data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+    said = True
+    new = dec.decode(chunk)
+    if "\n" not in new:
+        part += new
+    else:
+        lines = new.split("\n")
+        lines[0] = part + lines[0]
+        part = lines.pop()
+        for l in lines:
+            if skip:
+                skip = False
+            else:
+                keep(l, b"\n")
+    if len(part) > 2 * CAP:
+        part, skip = "", True
+part += dec.decode(b"", True)
+if part and not skip:
+    keep(part, b"")
+data = b"".join(kept)
 if QUIET:
-    data = b"sandbox-ci: Sandbox wrote errors; withheld\n" if tail else b""
+    data = b"sandbox-ci: Sandbox wrote errors; withheld\n" if said else b""
 sys.stderr.buffer.write(data)
 sys.stderr.buffer.flush()
 '

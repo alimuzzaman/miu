@@ -768,7 +768,7 @@ test('the dashboard\'s CI tab shows where a test failed, its message lines and t
   assert.equal(ciFailure({ status: 'failed', tests: { failed: [{ name: 'x' }] }, failure: { step: 's', lines: [] } }), '', 'named tests say it already');
   assert.equal(ciFailure({ status: 'passed', failure: null }), '');
   const hidden = ciTests({ status: 'failed', tests: { total: 2, passed: 1, failedCount: 1, withheld: true, failed: [{ name: 'A::b', file: 'tests/A.php', at: 'tests/A.php:3', message: 'secret-ish' }] } });
-  assert.match(hidden, /1 of 2 tests passed, 1 failed/);
+  assert.match(hidden, /2 tests, 1 passed, 1 failed/);
   assert.doesNotMatch(hidden, /secret-ish|A\.php:3|A::b/);
   assert.match(ciFailure({ status: 'failed', withheld: true, tests: null, failure: null }), /Details withheld/);
   assert.match(ciFailure({ status: 'failed', withheld: true, tests: { total: 2, withheld: true, failed: [] }, failure: null }), /Details withheld/, 'the note, on its own, beside the counts');
@@ -1026,6 +1026,10 @@ test('Sandbox\'s errors are capped at 64 KB after masking, counted as UTF-8', ne
   assert.equal(r.status, 0, r.stderr.slice(-300));
   assert.ok(Buffer.byteLength(r.stderr) <= 64 * 1024, String(Buffer.byteLength(r.stderr)));
   assert.ok(!r.stderr.includes(short) && r.stderr.endsWith('é [secret removed]\n'), r.stderr.slice(-100));
+  // A value split by the filter's 64 KB reads is still masked, whatever it reads at a time.
+  const split = server({ job: `head -c 65530 /dev/zero | tr '\\0' a >&2; printf '\\n%s end\\n' "${short}" >&2` });
+  const t = workerRun(split, `miu-ci-secrets 1\nAPI_PASS=${short}\n`);
+  assert.ok(!t.stderr.includes(short.slice(0, 5)) && !t.stderr.includes(short.slice(1)) && t.stderr.endsWith('[secret removed] end\n'), t.stderr.slice(-100));
 });
 
 test('a long or unclear job prefix, and a printed FAILURES!, still give the failure\'s summary', () => {
@@ -1036,6 +1040,13 @@ test('a long or unclear job prefix, and a printed FAILURES!, still give the fail
   const huge = a.replaceAll(long, `[CI/${'x'.repeat(5000)}]`);
   assert.deepEqual(sandboxci.failureIn(huge), { step: null, exit: null, lines: ['PHP Fatal error: boom in x.php:3'] });
   assert.equal(sandboxci.failureIn('[CI/x] 🏁  Job succeeded'), null, 'act\'s own lines are no reason');
+  // Only the last step's output: an error an earlier step got past is not the cause.
+  const big = `[CI/${'x'.repeat(5000)}]`;
+  const steps = [`${big} ⭐ Run Main Install`, `${big}   | Your requirements could not be resolved to an installable set of packages.`, `${big}   ✅  Success - Main Install [2s]`, `${big} ⭐ Run Main Unit`, `${big}   | PHP Fatal error: boom in x.php:3`, `${big}   ❌  Failure - Main Unit [1s]`, `${big} ⭐ Run Post Cleanup`, `${big}   | Error: cleanup noise`, `${big} 🏁  Job failed`].join('\n');
+  assert.deepEqual(sandboxci.failureIn(steps), { step: null, exit: null, lines: ['PHP Fatal error: boom in x.php:3'] });
+  // A "]" before a mark act does not print (✔) is no vote.
+  const ticks = Array.from({ length: 100 }, (_, i) => `[INFO] ✔ ${i}`);
+  assert.deepEqual(sandboxci.failureIn(['[wf/job] ⭐ Run Main Unit', '[wf/job]   | Error: it broke', '[wf/job]   ❌  Failure - Main Unit [1s]', ...ticks].join('\n')), { step: 'Unit', exit: null, lines: ['Error: it broke'] });
   // Bracketed lines from the job's own output outnumber act's: they get no vote.
   const noise = Array.from({ length: 100 }, (_, i) => `[INFO] line ${i}`);
   const b = ['[wf/job] ⭐ Run Main Unit', '[wf/job]   | Error: it broke', '[wf/job]   ❌  Failure - Main Unit [1s]', ...noise, '[wf/job] 🏁  Job failed'].join('\n');
@@ -1059,8 +1070,40 @@ test('the dashboard shows a withheld job\'s counts, whichever it has, and the no
   assert.match(failed, /3 failed/);
   assert.equal(failed.split('Details withheld').length, 2, failed);
   const passed = shown({ status: 'passed', withheld: true, tests: { total: 5, passed: 5, failedCount: 0, failed: [], withheld: true }, failure: null });
-  assert.match(passed, /5 of 5 tests passed/);
+  assert.match(passed, /5 tests, 5 passed, 0 failed/);
   assert.equal(passed.split('Details withheld').length, 2, passed);
   assert.equal(shown({ status: 'failed', withheld: true, tests: null, failure: null }).split('Details withheld').length, 2);
-  assert.match(ciFailure({ status: 'failed', tests: null, failure: { step: null, exit: null, lines: ['PHP Fatal error: x'] } }), /The end of the log says why/);
+  assert.match(ciFailure({ status: 'failed', tests: null, failure: { step: null, exit: null, lines: ['PHP Fatal error: x'] } }), /Possible cause \(from the end of the log\)/);
+  // A missing count is not 0.
+  const some = ciTests({ status: 'failed', withheld: true, tests: { total: 5, passed: null, failedCount: null, failed: [], withheld: true } });
+  assert.match(some, /5 tests</);
+  assert.doesNotMatch(some, /0 passed|0 failed/);
+});
+
+// ---- fourth review of the CI report (Sol, 2026-11-30)
+
+test('a log is served only for a finished job that wrote one; an older dashboard\'s orphaned log goes before the job runs again', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'ci-'));
+  const key = 'o-r-1-aaaaaaaaaaaa';
+  const job = (n, over) => ({ n, label: `j${n}`, workflow: '.github/workflows/ci.yml', job: 'a', status: 'running', pid: null, hasLog: false, ...over });
+  // An older dashboard wrote job 0's log, then stopped before it saved the job's end.
+  const rec = { key, repo: 'o/r', pr: 1, sha: SHA, at: 900, state: 'ready', rules: -1, worker: 1, jobs: [job(0), job(1, { status: 'passed', hasLog: true }), job(2, { status: 'failed', hasLog: true, secrets: 'none' }), job(3, { status: 'failed', hasLog: false, secrets: 'none' })] };
+  fs.writeFileSync(path.join(dir, `${key}.json`), JSON.stringify(rec));
+  fs.mkdirSync(path.join(dir, key));
+  for (const n of [0, 1, 2, 3]) fs.writeFileSync(path.join(dir, key, `${n}.log`), `raw output ${MARK}`);
+  const c = ci.createCi({ dir, now: () => 1000, prCiFor: () => undefined });
+  assert.notEqual(JSON.parse(fs.readFileSync(path.join(dir, `${key}.json`), 'utf8')).jobs[0].status, 'passed');
+  assert.equal(c.readLog(key, 0), null, 'not finished: no log');
+  assert.ok(!fs.existsSync(path.join(dir, key, '0.log')), 'the orphaned log is gone');
+  assert.equal(c.readLog(key, 1), sandboxci.WITHHELD_LOG, 'finished, no class: withheld');
+  assert.equal(c.readLog(key, 2), `raw output ${MARK}`, 'finished, class none: its log');
+  assert.equal(c.readLog(key, 3), null, 'finished with no log of its own');
+  assert.ok(!fs.existsSync(path.join(dir, key, '3.log')));
+});
+
+test('the comment calls a reason found without a failed step a possible cause', async () => {
+  const { ciBlock } = await cicomment();
+  const j = { label: 'js', workflow: '.github/workflows/ci.yml', job: 'js', status: 'failed', tests: null, failure: { step: null, exit: null, lines: ['PHP Fatal error: boom'] } };
+  const text = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [j] }) }]).text;
+  assert.match(text, /js: failed\n  - Possible cause \(from the end of the log\):\n    - `PHP Fatal error: boom`/);
 });

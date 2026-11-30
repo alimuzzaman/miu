@@ -1951,7 +1951,7 @@ function ciFailure(j) {
   if (j.withheld) return j.status === 'passed' || j.status === 'failed' ? '<div class="h" style="margin:0 0 8px 12px">' + esc(CI_WITHHELD) + '</div>' : '';
   if (j.status !== 'failed') return '';
   if (!f || j.tests?.failed?.length) return '';
-  return '<div class="h" style="margin:0 0 8px 12px">' + (f.step == null ? 'The end of the log says why' : 'Step <span class="mono">' + esc(f.step) + '</span> failed') + (f.exit != null ? ' (exit ' + esc(String(f.exit)) + ')' : '') + (f.withheld ? '. ' + CI_WITHHELD : '') +
+  return '<div class="h" style="margin:0 0 8px 12px">' + (f.step == null ? 'Possible cause (from the end of the log)' : 'Step <span class="mono">' + esc(f.step) + '</span> failed') + (f.exit != null ? ' (exit ' + esc(String(f.exit)) + ')' : '') + (f.withheld ? '. ' + CI_WITHHELD : '') +
     (f.lines?.length && !f.withheld ? '<ul style="margin:4px 0 0 16px;padding:0">' + f.lines.map((l) => '<li><small class="mono">' + esc(l) + '</small></li>').join('') + '</ul>' : '') + '</div>';
 }
 // A job that had CI secrets from Sandbox: its report's messages and places are not shown (bin/miu-sandbox-ci).
@@ -1960,9 +1960,9 @@ const CI_WITHHELD = 'Details withheld: this job may have received CI secrets fro
 function ciTests(j) {
   const t = j.tests;
   if (t && (t.withheld || j.withheld)) {
-    // Counts only, whichever there are: names and messages are not kept.
-    const n = Number.isInteger(t.failedCount) ? t.failedCount : 0;
-    const head = (t.total ? (t.passed ?? 0) + ' of ' + t.total + ' tests passed' : '') + (n ? (t.total ? ', ' : '') + n + ' failed' : '');
+    // Counts only, each one there is (a missing one is not 0): names and messages are not kept.
+    const has = (v) => Number.isInteger(v) && v >= 0;
+    const head = [has(t.total) ? t.total + ' tests' : '', has(t.passed) ? t.passed + ' passed' : '', has(t.failedCount) ? t.failedCount + ' failed' : ''].filter(Boolean).join(', ');
     return head ? '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + '</div>' : '';
   }
   if (!t || (!t.failed?.length && !t.total)) return '';
