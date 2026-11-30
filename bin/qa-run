@@ -39,7 +39,7 @@ import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../li
 import { sudoRunner } from '../lib/prstackctl.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
-import { runSandboxCi } from '../lib/sandboxci.mjs';
+import { runSandboxCi, fastCheckOutput } from '../lib/sandboxci.mjs';
 import { readCiRecord } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
@@ -691,7 +691,7 @@ async function runFastChecks() {
       line += d.notRun ? `, could not be compared with dev (${d.notRun})` : d.status === 0 ? ', passes on dev, so this PR introduced it' : ', also fails on dev, so it is not from this PR';
       log(`check ${c.label}: ${d.notRun ? 'no comparison with dev' : d.status === 0 ? 'passes on dev' : 'also fails on dev'}`);
     }
-    fastLines.set(c.label, [line, '', '```', r.out.split('\n').filter((l) => !/^\.+\s+\d+ \/ \d+/.test(l)).slice(-40).join('\n'), '```', ''].join('\n'));
+    fastLines.set(c.label, [line, '', fastCheckOutput(r), ''].join('\n'));
     writeFast(false);
   }
   // A fresh build that changes the committed bundle means the PR ships stale assets.

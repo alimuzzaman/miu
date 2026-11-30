@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites xmlns="urn:example:junit"><testsuite name="unit" tests="2"><testcase name="test_fetch" classname="A.ClientTest" file="tests/ClientTest.php"><failure type="T">A\ClientTest::test_fetch
+Failed asserting that 1 is 2.
+
+tests/ClientTest.php:4
+</failure></testcase><testcase name="test_ok" classname="A.ClientTest" file="tests/ClientTest.php"/></testsuite></testsuites>

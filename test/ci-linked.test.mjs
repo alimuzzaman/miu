@@ -195,7 +195,7 @@ test('the failing tests the worker reads from the job\'s report are kept with th
   const dir = fs.mkdtempSync(path.join(tmp, 'ci-'));
   const c = ci.createCi({ dir, now: () => 1000, prCiFor: () => [{ workflow: '.github/workflows/ci.yml' }], parse: (files) => files.map((f) => ({ path: f.path, doc: JSON.parse(f.text) })),
     prepare: async () => ({ gitDir: '/bare', workflows: [{ path: '.github/workflows/ci.yml', text: JSON.stringify({ on: { workflow_dispatch: {} }, jobs: { js: ubuntu() } }) }] }),
-    runJob: async () => ({ status: 1, out: 'tail only', tests: sandboxci.testsIn(line1) }), scrub: (t) => t.replace('boom', '[scrubbed]') });
+    runJob: async () => ({ status: 1, out: 'tail only', tests: sandboxci.testsIn(line1), secrets: 'none' }), scrub: (t) => t.replace('boom', '[scrubbed]') });
   c.ensure('o/r', 1, SHA); await settle(); await settle();
   const v = c.view(c.get('o/r', 1, SHA));
   assert.equal(v.jobs[0].status, 'failed');
@@ -204,7 +204,8 @@ test('the failing tests the worker reads from the job\'s report are kept with th
 
 // ---- 6. the CI section of the result comment
 
-const rec = (over) => ({ repo: 'WPDevelopers/xspeed', pr: 696, sha: '96684089'.padEnd(40, '0'), at: 1, state: 'ready', jobs: [], ...over });
+// Jobs whose worker said no CI secrets of Sandbox's own reached them, unless a test says otherwise.
+const rec = (over) => ({ repo: 'WPDevelopers/xspeed', pr: 696, sha: '96684089'.padEnd(40, '0'), at: 1, state: 'ready', jobs: [], ...over, jobs: (over?.jobs ?? []).map((j) => ('secrets' in j ? j : { secrets: 'none', ...j })) });
 const ENTRIES = () => [
   { label: 'Free', repo: 'WPDevelopers/xspeed', pr: 696, sha: '96684089'.padEnd(40, '0'), rec: rec({ jobs: [
     { label: 'CI: JS — Vitest + tsc + Vite', status: 'failed', tests: { total: 1830, passed: 1826, failedCount: 4, failed: [{ file: 'tests-js/components/railItems.test.tsx', name: 'railItems > renders `x` @someone', message: 'Error: boom' }] } },
@@ -263,7 +264,7 @@ test('a comment posted while CI runs is edited in place when CI finishes, never 
   const collaborator = () => ({ login: 'Person', token: 'collab-token' });
   assert.equal(await sweepCiComments({ dir, lookup, rest, collaborator, now: 2000 }), 0, 'nothing new: nothing edited');
   assert.equal(calls.length, 0);
-  recs.get('o/free#1').jobs[0] = { label: 'js', status: 'failed', tests: { total: 3, passed: 2, failedCount: 1, failed: [{ name: 'adds up' }] } };
+  recs.get('o/free#1').jobs[0] = { label: 'js', status: 'failed', secrets: 'none', tests: { total: 3, passed: 2, failedCount: 1, failed: [{ name: 'adds up' }] } };
   assert.equal(await sweepCiComments({ dir, lookup, rest, collaborator, now: 3000 }), 2);
   assert.ok(calls.every(([m]) => m === 'GET' || m === 'PATCH'), 'never a POST');
   assert.deepEqual(calls.filter(([m]) => m === 'PATCH').map(([, p, token, fallback]) => [p, token, fallback]), [['repos/o/free/issues/comments/11', null, false], ['repos/o/hub/issues/comments/22', 'collab-token', null]], 'each edited by its author');
@@ -561,17 +562,17 @@ test('an expected/actual diff and Vitest\'s and Jest\'s JUnit come through the s
 
 test('the same failing test across the PHP matrix is listed once, with the versions it failed on', async () => {
   const { ciBlock } = await cicomment();
-  const purge = { file: 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php', name: 'XSpeed.Tests.Unit.PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete', message: 'Failed asserting that file "/tmp/xspeed-tests-1/x.html" exists.', at: 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php:294' };
+  const purge = { file: 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php', name: 'XSpeed.Tests.Unit.PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete', message: 'Failed asserting that file "/tmp/xspeed-tests-1536c73afc52/x.html" exists.', at: 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php:294' };
   const floor = { file: 'tests/Unit/ObjectCacheDeferredGenerationTest.php', name: 'XSpeed.Tests.Unit.ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database', message: 'Failed asserting that false is true.', at: 'tests/Unit/ObjectCacheDeferredGenerationTest.php:122' };
   const jobs = [
-    phpJob('7.4', { tests: { total: 8415, passed: 8329, failedCount: 2, failed: [floor, { ...purge, message: 'Failed asserting that file "/tmp/xspeed-tests-2/x.html" exists.' }] } }),
+    phpJob('7.4', { tests: { total: 8415, passed: 8329, failedCount: 2, failed: [floor, { ...purge, message: 'Failed asserting that file "/tmp/xspeed-tests-aacc0c6f1565/x.html" exists.' }] } }),
     phpJob('8.3', { tests: { total: 8415, passed: 8351, failedCount: 1, failed: [purge] } }),
     phpJob('8.5', { tests: { total: 8415, passed: 8349, failedCount: 1, failed: [purge] } }),
     { label: 'CI: JS — Vitest + tsc + Vite', workflow: '.github/workflows/ci.yml', job: 'js', matrix: null, status: 'passed', tests: { total: 849, passed: 849, failedCount: 0, failed: [] } },
   ];
   const { text } = ciBlock([{ label: 'Free', repo: 'WPDevelopers/xspeed', pr: 831, sha: SHA, rec: rec({ pr: 831, sha: SHA, jobs }) }]);
   assert.equal(text.split('PurgeAssetsInvalidatesPagesTest::test_purges').length, 2, text);
-  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-2\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS/m);
+  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-aacc0c6f1565\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS/m);
   assert.doesNotMatch(text, /XSpeed\.Tests/);
 });
 
@@ -624,7 +625,7 @@ test('the reason and where a test failed are kept with the job, scrubbed', async
   const dir = fs.mkdtempSync(path.join(tmp, 'ci-'));
   const c = ci.createCi({ dir, now: () => 1000, prCiFor: () => [{ workflow: '.github/workflows/ci.yml' }], parse: (files) => files.map((f) => ({ path: f.path, doc: JSON.parse(f.text) })),
     prepare: async () => ({ gitDir: '/bare', workflows: [{ path: '.github/workflows/ci.yml', text: JSON.stringify({ on: { workflow_dispatch: {} }, jobs: { js: ubuntu() } }) }] }),
-    runJob: async () => ({ status: 1, out: 'x', tests: { total: 2, passed: 1, failedCount: 1, failed: [{ file: 'a.php', name: 'A::b', message: 'boom\n-1\n+2', at: 'a.php:3' }] }, failure: { step: 'PHPUnit', exit: 1, lines: ['boom here', 42] } }),
+    runJob: async () => ({ status: 1, out: 'x', secrets: 'none', tests: { total: 2, passed: 1, failedCount: 1, failed: [{ file: 'a.php', name: 'A::b', message: 'boom\n-1\n+2', at: 'a.php:3' }] }, failure: { step: 'PHPUnit', exit: 1, lines: ['boom here', 42] } }),
     scrub: (t) => t.replace('boom', '[scrubbed]') });
   c.ensure('o/r', 1, SHA); await settle(); await settle();
   const j = c.view(c.get('o/r', 1, SHA)).jobs[0];
@@ -769,7 +770,8 @@ test('the dashboard\'s CI tab shows where a test failed, its message lines and t
   const hidden = ciTests({ status: 'failed', tests: { total: 2, passed: 1, failedCount: 1, withheld: true, failed: [{ name: 'A::b', file: 'tests/A.php', at: 'tests/A.php:3', message: 'secret-ish' }] } });
   assert.match(hidden, /Details withheld/);
   assert.doesNotMatch(hidden, /secret-ish|A\.php:3/);
-  assert.match(ciFailure({ status: 'failed', tests: null, failure: { step: 'Unit', exit: 1, lines: ['secret-ish'], withheld: true } }), /^(?!.*secret-ish).*Details withheld/s);
+  assert.match(ciFailure({ status: 'failed', withheld: true, tests: null, failure: null }), /Details withheld/);
+  assert.equal(ciFailure({ status: 'failed', withheld: true, tests: { total: 2, withheld: true, failed: [] }, failure: null }), '', 'the counts say it');
 });
 
 // ---- second review of the CI report (Sol, 2026-11-30)
@@ -781,35 +783,69 @@ function workerRun(s, header, files = { '.github/workflows/test.yml': VITEST }) 
   return spawnSync(WORKER, ['.github/workflows/test.yml', 'workflow_dispatch', '60', 'a'], { input: Buffer.concat([Buffer.from(header), tar.stdout]), env: s.env, encoding: 'utf8' });
 }
 
-test('a job that gets CI secrets from Sandbox shows test names and the failed step, never report messages, diffs or places', needsYaml, async () => {
-  const xml = '<testsuites><testsuite><testcase name="test_db" classname="A.DbTest" file="__ROOT__/tests/DbTest.php"><failure type="T">A\\DbTest::test_db\nFailed asserting that "db-pass-from-sandbox-77" is "x".\n--- Expected\n+++ Actual\n-\'x\'\n+\'db-pass-from-sandbox-77\'\n\n__ROOT__/tests/DbTest.php:9\n</failure></testcase></testsuite></testsuites>';
-  const cells = '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a] ⭐ Run Main Unit\\n[t/a]   | ERROR: login as db-pass-from-sandbox-77 refused\\n[t/a]   ❌  Failure - Main Unit [1s]\\n[t/a] 🏁  Job failed"}]';
-  const s = server({ cells, job: `${writes({ '0.xml': xml })}\nsed -i.bak "s#__ROOT__#$project#g" "$project/.miu-ci-reports/0.xml"` });
+// One credential the worker cannot know (Sandbox's own), everywhere Miu shows a job.
+const CRED = 'db-pass-from-sandbox-77';
+test('a job that may get Sandbox\'s own CI secrets shows status and counts only: comment, dashboard API, log and fast checks', needsYaml, async () => {
+  const xml = `<testsuites><testsuite><testcase name="test_${CRED.replace(/-/g, '_')}" classname="A.DbTest" file="__ROOT__/tests/${CRED}.php"><failure type="T">A\\DbTest::test_db\nFailed asserting that "${CRED}" is "x".\n--- Expected\n+++ Actual\n-'x'\n+'${CRED}'\n\n__ROOT__/tests/DbTest.php:9\n</failure></testcase><testcase name="ok" classname="A.DbTest"/></testsuite></testsuites>`;
+  const cells = `[{"label":"a","status":"failed","exit_code":1,"error":"${CRED}","output":"[t/a] ⭐ Run Main Unit ${CRED}\\n[t/a]   | ERROR: login as ${CRED} refused\\n[t/a]   ❌  Failure - Main Unit ${CRED} [1s]\\n[t/a] 🏁  Job failed"}]`;
+  const s = server({ cells, job: `${writes({ '0.xml': xml })}\nsed -i.bak "s#__ROOT__#$project#g" "$project/.miu-ci-reports/0.xml"\necho "sb: ${CRED.replace(/./g, (c, i) => (i ? c : c))}" >&2` });
   fs.writeFileSync(s.env.MIU_CI_SECRET_NAMES, 'o/r CI_DB_PASS\n');
-  const r = workerRun(s, 'miu-ci-secrets 0 repo=o/r allow=CI_DB_PASS\n', { '.github/workflows/test.yml': VITEST.replace('npm ci', 'npm ci\n        env: { DB: "${{ secrets.CI_DB_PASS }}" }') });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^miu-ci-withheld /m);
-  const got = sandboxci.resultOf({ stdout: r.stdout, stderr: r.stderr });
-  assert.deepEqual(got.tests.failed, [{ file: 'tests/DbTest.php', name: 'A.DbTest::test_db', message: null }]);
-  assert.equal(got.tests.withheld, true);
-  assert.deepEqual(got.failure, { step: 'Unit', exit: null, lines: [], withheld: true });
+  const out = workerRun(s, 'miu-ci-secrets 0 repo=o/r allow=CI_DB_PASS\n', { '.github/workflows/test.yml': VITEST.replace('npm ci', 'npm ci\n        env: { DB: "${{ secrets.CI_DB_PASS }}" }') });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(out.stdout.split('\n')[0], 'miu-ci-secrets-class sandbox', 'said first');
+  assert.ok(!out.stdout.includes(CRED), 'no text of the job leaves the worker on stdout');
+  const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
+  assert.equal(r.status, 1);
+  assert.equal(r.secrets, 'sandbox');
+  assert.deepEqual(r.tests, { total: 2, passed: 1, failedCount: 1, failed: [], withheld: true });
+  assert.equal(r.failure, undefined);
+  assert.equal(r.log, sandboxci.WITHHELD_LOG);
+  // The dashboard's record, API view and log endpoint.
+  const dir = fs.mkdtempSync(path.join(tmp, 'ci-'));
+  const c = ci.createCi({ dir, now: () => 1000, prCiFor: () => [{ workflow: '.github/workflows/ci.yml' }], parse: (files) => files.map((f) => ({ path: f.path, doc: JSON.parse(f.text) })),
+    prepare: async () => ({ gitDir: '/bare', workflows: [{ path: '.github/workflows/ci.yml', text: JSON.stringify({ on: { workflow_dispatch: {} }, jobs: { js: ubuntu() } }) }] }),
+    runJob: async () => r });
+  c.ensure('o/r', 1, SHA); await settle(); await settle();
+  const raw = c.get('o/r', 1, SHA);
+  const view = c.view(raw);
+  assert.equal(view.jobs[0].status, 'failed');
+  assert.equal(view.jobs[0].withheld, true);
+  assert.equal(c.readLog(raw.key, 0), sandboxci.WITHHELD_LOG);
   const { ciBlock } = await cicomment();
-  const { text } = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [{ label: 'a', status: 'failed', tests: got.tests, failure: got.failure }] }) }]);
-  assert.doesNotMatch(text, /db-pass|Failed asserting|DbTest\.php:9/);
-  assert.match(text, /`DbTest::test_db` in `tests\/DbTest\.php`\n  - Details withheld: this job received CI secrets from Sandbox/);
-  // Without a Sandbox secret, the same report shows its details.
-  const plainRun = server({ cells, job: `${writes({ '0.xml': xml })}\nsed -i.bak "s#__ROOT__#$project#g" "$project/.miu-ci-reports/0.xml"` });
-  const p = sandboxci.resultOf(workerRun(plainRun, 'miu-ci-secrets 0\n'));
-  assert.match(p.tests.failed[0].message, /^Failed asserting/);
-  assert.equal(p.tests.withheld, undefined);
+  const comment = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: raw }]).text;
+  assert.match(comment, /❌ ci\.yml: js: failed, 1 of 2 tests failed\n  - Details withheld: this job may have received CI secrets from Sandbox/);
+  const fast = sandboxci.fastCheckOutput(r);
+  for (const [where, text] of [['the record', JSON.stringify(raw)], ['the API', JSON.stringify(view)], ['the log', c.readLog(raw.key, 0)], ['the comment', comment], ['fast-checks.md', fast], ['the log file', fs.readFileSync(path.join(dir, raw.key, '0.log'), 'utf8')]]) {
+    assert.ok(!text.includes(CRED) && !/DbTest|Failed asserting|Unit/.test(text), `${where}: ${text.slice(0, 300)}`);
+  }
+});
+
+test('a run with no secrets class (a spool taken up after a crash, an older worker or record) is withheld', async () => {
+  const spool = path.join(fs.mkdtempSync(path.join(tmp, 'spool-')), '0.spool');
+  fs.writeFileSync(`${spool}.out`, `miu-ci-tests {"total":3,"passed":2,"failedCount":1,"failed":[{"file":"t.php","name":"A::${CRED}","message":"${CRED}"}]}\n{"ok":false,"cells":[{"label":"a","status":"failed","exit_code":1,"output":"[t/a]   | ${CRED}\\n[t/a]   ❌  Failure - Main Unit [1s]\\n[t/a] 🏁  Job failed"}]}\n`);
+  fs.writeFileSync(`${spool}.err`, '');
+  const r = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool });
+  assert.equal(r.status, 1);
+  assert.equal(r.secrets, 'unknown');
+  assert.ok(!JSON.stringify(r).includes(CRED), JSON.stringify(r));
+  assert.deepEqual(r.tests, { total: 3, passed: 2, failedCount: 1, failed: [], withheld: true });
+  // An older record's job has no class: the comment and the API show counts only.
+  const { ciBlock } = await cicomment();
+  const legacy = { label: 'js', status: 'failed', secrets: undefined, tests: { total: 3, passed: 2, failedCount: 1, failed: [{ file: 't.php', name: `A::${CRED}`, message: CRED }] }, failure: { step: CRED, exit: 1, lines: [CRED] } };
+  const text = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [legacy] }) }]).text;
+  assert.ok(!text.includes(CRED), text);
+  assert.equal(ci.withheldJob(legacy), true);
+  assert.equal(sandboxci.secretsClassIn(`noise\nmiu-ci-secrets-class none\n`), 'unknown', 'only the first line says it');
+  assert.equal(ci.CI_WORKER, 2, 'older records are from an older worker');
 });
 
 test('Git\'s Base64 forms of a secret, and Sandbox\'s errors, are masked too; protocol keys stay; a lone surrogate is no crash', needsYaml, () => {
   const b64 = Buffer.from(`x-access-token:${SECRET}`).toString('base64');
   const plain64 = Buffer.from(SECRET).toString('base64');
-  const cells = `[{"label":"a","status":"failed","exit_code":1,"matrix":{"${SECRET}":"x"},"output":"[t/a]   | [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ${b64}\\n[t/a]   | token ${plain64}\\n[t/a]   | odd \\ud800 char\\n[t/a]   ❌  Failure - Main Unit [1s]\\n[t/a] 🏁  Job failed"}]`;
+  const cells = `[{"label":"a","status":"failed","exit_code":1,"matrix":{"${SECRET}":"x","exit_code":"y"},"output":"[t/a]   | [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ${b64}\\n[t/a]   | token ${plain64}\\n[t/a]   | Authorization: BaSiC Zm9vOmJhcmJhejEyMw==\\n[t/a]   | odd \\ud800 char\\n[t/a]   ❌  Failure - Main Unit [1s]\\n[t/a] 🏁  Job failed"},{"label":"b","status":"failed","exit_code":1,"output":"${b64.slice(9)} the end of a cut line\\n[t/b] 🏁  Job failed"},{"label":"c","status":"failed","exit_code":1,"output":"${plain64.slice(5)} the end of a cut line\\n[t/c] 🏁  Job failed"}]`;
   const xml = `<testsuites><testsuite><testcase name="t" classname="A" file="x.php"><failure message="header AUTHORIZATION: basic ${b64}">${plain64}</failure></testcase></testsuite></testsuites>`;
-  const s = server({ cells, job: `${writes({ '0.xml': xml })}\necho "sb: could not use ${SECRET} or ${plain64}" >&2` });
+  // Sandbox's errors: more than the 64 KB kept, a value at the start (cut away) and at the end.
+  const s = server({ cells, job: `${writes({ '0.xml': xml })}\necho "${SECRET} first" >&2; head -c 200000 /dev/zero | tr '\\0' x >&2; echo >&2; echo "sb: could not use ${SECRET} or ${plain64}" >&2` });
   const r = workerRun(s, `miu-ci-secrets 2\nAPI_PASS=${SECRET}\nOTHER=exit_code\n`);
   assert.equal(r.status, 0, r.stderr);
   for (const out of [r.stdout, r.stderr]) {
@@ -818,9 +854,13 @@ test('Git\'s Base64 forms of a secret, and Sandbox\'s errors, are masked too; pr
   }
   assert.match(r.stderr, /sb: could not use \[secret removed\] or \[secret removed\]/);
   const report = JSON.parse(r.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{')));
-  assert.equal(report.cells[0].exit_code, 1, 'a protocol key that holds a secret value stays');
-  assert.deepEqual(Object.keys(report.cells[0].matrix), ['[secret removed]'], 'a data key does not');
+  assert.equal(report.cells[0].exit_code, 1, 'a protocol key that holds a secret value stays where Sandbox put it');
+  assert.deepEqual(Object.keys(report.cells[0].matrix), ['[secret removed]'], 'a data key does not, a protocol name or not');
   assert.match(report.cells[0].output, /AUTHORIZATION: basic (\*\*\*|\[secret removed\])/);
+  assert.match(report.cells[0].output, /Authorization: BaSiC \*\*\*/, 'whatever the case of the scheme');
+  assert.ok(report.cells[1].output.startsWith('[secret removed] the end') && report.cells[2].output.startsWith('[secret removed] the end'), 'Base64 forms cut at the start of a kept output');
+  assert.ok(r.stderr.length <= 64 * 1024, String(r.stderr.length));
+  assert.ok(!fs.readdirSync(s.env.TMPDIR).some((f) => f.startsWith('miu-ci-err')), 'no file holds Sandbox\'s errors');
   assert.ok(report.cells[0].output.includes('\ud800'), 'the lone surrogate went through');
   assert.match(r.stdout, /\\ud800/, 'written ASCII-escaped');
   const t = sandboxci.testsIn(r.stdout);
@@ -861,4 +901,33 @@ test('different values in a message are different failures; a label is escaped o
   const t2 = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: nolabel }) }]).text;
   assert.match(t2, /\(run\\_a, run\\_b\):/);
   assert.doesNotMatch(t2, /\\\\_/);
+});
+
+test('a job name holding "] ⭐ Run" does not hide the failed step', () => {
+  const P = '[CI/a] ⭐ Run Decoy]';
+  const log = [`${P} ⭐ Run Main Unit`, `${P}   | ERROR: boom`, `${P}   ❌  Failure - Main Unit [1s]`, `${P} exitcode '3': failure`, `${P} 🏁  Job failed`].join('\n');
+  assert.deepEqual(sandboxci.failureIn(log), { step: 'Unit', exit: 3, lines: ['ERROR: boom'] });
+});
+
+test('PHPUnit\'s failure list is not paired with another runner\'s summary', () => {
+  const out = ['There was 1 failure:', '', '1) A\\Php::test_x', 'Failed asserting that 1 is 2.', '', ' FAIL  tests-js/a.test.ts > a', ' Test Files  1 failed | 3 passed (4)'];
+  const log = ['[CI/x] ⭐ Run Main Tests', ...out.map((l) => `[CI/x]   | ${l}`), '[CI/x]   ❌  Failure - Main Tests [1s]', "[CI/x] exitcode '1': failure"].join('\n');
+  assert.deepEqual(sandboxci.failureIn(log).lines, ['Test Files  1 failed | 3 passed (4)', 'FAIL  tests-js/a.test.ts > a']);
+});
+
+test('JUnit in UTF-16 with no byte order mark, and in a default namespace, is read', needsYaml, async () => {
+  for (const f of ['utf16be-nobom.junit.xml', 'namespaced.junit.xml']) {
+    const s = server({ cells: '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a] 🏁  Job failed"}]', job: `mkdir -p "$project/.miu-ci-reports"; cp "${path.join(FIX, f)}" "$project/.miu-ci-reports/0.xml"` });
+    const r = await sandboxci.runSandboxCi(check(), prRepo({ '.github/workflows/test.yml': VITEST }), s.env);
+    assert.deepEqual([r.tests?.total, r.tests?.passed, r.tests?.failed.map((x) => [x.name, x.message, x.at])], [2, 1, [['A.ClientTest::test_fetch', 'Failed asserting that 1 is 2.', 'tests/ClientTest.php:4']]], f);
+  }
+});
+
+test('only a run\'s own temporary folders make two messages the same', async () => {
+  const { ciBlock } = await cicomment();
+  const f = (message) => ({ tests: { total: 2, passed: 1, failedCount: 1, failed: [{ file: 't.php', name: 'A::b', message }] } });
+  const jobs = [phpJob('7.4', f('cannot read /tmp/input-a/x')), phpJob('8.3', f('cannot read /tmp/input-b/x')), phpJob('8.5', f('cannot read /tmp/miu-ci.Ab12Cd/x'))];
+  const text = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs }) }]).text;
+  assert.match(text, /\(php 7\.4\): `cannot read \/tmp\/input-a\/x`/);
+  assert.match(text, /\(php 8\.3\): `cannot read \/tmp\/input-b\/x`/);
 });

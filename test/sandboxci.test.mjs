@@ -75,7 +75,8 @@ function sandboxHome({ stdout = '{"ok":true,"cells":[{"label":"a","status":"pass
   return { home, read: (f) => fs.readFileSync(path.join(home, f), 'utf8').trim() };
 }
 
-const report = (cells) => JSON.stringify({ ok: cells.every((c) => c.status === 'passed'), cells }) + '\n';
+// The worker's first line: no CI secrets of Sandbox's own in this job.
+const report = (cells) => 'miu-ci-secrets-class none\n' + JSON.stringify({ ok: cells.every((c) => c.status === 'passed'), cells }) + '\n';
 
 test('goes through the one sudo rule, as the configured account', async () => {
   const s = fakeWorker({ stdout: report([{ label: 'a', status: 'passed', exit_code: 0, output: '[t/a]   🏁  Job succeeded' }]) });
