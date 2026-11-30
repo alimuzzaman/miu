@@ -1963,13 +1963,15 @@ function ciTests(j) {
   const has = (v) => Number.isInteger(v) && v >= 0;
   // Never taken from the list of failures, which stops at 50 and names a file that failed to load too.
   const count = t && has(t.failedCount) ? t.failedCount : null;
+  // Rows for test files that failed to load name no failed test.
+  const named = t ? (t.failed ?? []).filter((f) => f.load !== true).length : 0;
   const head = t ? [has(t.total) ? t.total + ' tests' : '', has(t.passed) ? t.passed + ' passed' : '', count != null ? count + ' failed' : '', has(t.loadErrors) && t.loadErrors ? t.loadErrors + (t.loadErrors === 1 ? ' test file' : ' test files') + ' failed to load' : ''].filter(Boolean).join(', ') : '';
   if (t && (t.withheld || j.withheld)) {
     // Counts only: names and messages are not kept.
     return head ? '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + '</div>' : '';
   }
   if (!t || (!t.failed?.length && !head)) return '';
-  return '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + (t.failed?.length ? '<ul style="margin:4px 0 0 16px;padding:0">' + t.failed.map((f) => '<li><span class="mono">' + esc(f.name) + '</span>' + (f.at || f.file ? ' <small>' + esc(f.at || f.file) + '</small>' : '') + (f.message ? '<br><small style="white-space:pre-wrap">' + esc(f.message) + '</small>' : '') + '</li>').join('') + (count > t.failed.length ? '<li>and ' + (count - t.failed.length) + ' more</li>' : '') + '</ul>' : '') + '</div>';
+  return '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + (t.failed?.length ? '<ul style="margin:4px 0 0 16px;padding:0">' + t.failed.map((f) => '<li><span class="mono">' + esc(f.name) + '</span>' + (f.at || f.file ? ' <small>' + esc(f.at || f.file) + '</small>' : '') + (f.message ? '<br><small style="white-space:pre-wrap">' + esc(f.message) + '</small>' : '') + '</li>').join('') + (count != null && count > named ? '<li>and ' + (count - named) + ' more</li>' : '') + '</ul>' : '') + '</div>';
 }
 // A paired pull request's CI (Free, Pro, Hub), each at its own head.
 function ciLinked(c, x) {

@@ -385,9 +385,10 @@ test('the job\'s own test reports come back as its failing tests, so they surviv
   assert.match(wf, /cp "\/tmp\/vitest\.json" "\$d\/0\.json"/);
   assert.match(wf, /cp "\$GITHUB_WORKSPACE\/app\/out\/j\.xml" "\$d\/1\.xml"/);
   // The file that failed to load is listed, and counted on its own line, not as a failed test.
-  assert.deepEqual(r.tests, { total: 1832, passed: 1827, failedCount: 2, loadErrors: 1, failed: [
+  // The JSON report gives no failure count and lists 2 of its 1830 tests, so its count is unknown.
+  assert.deepEqual(r.tests, { total: 1832, passed: 1827, failedCount: null, loadErrors: 1, failed: [
     { file: 'tests-js/components/railItems.test.tsx', name: 'railItems > renders the plan', message: 'Error: boom' },
-    { file: 'tests-js/broken.test.ts', name: '(the test file failed to run)', message: 'SyntaxError: nope' },
+    { file: 'tests-js/broken.test.ts', name: '(the test file failed to run)', message: 'SyntaxError: nope', load: true },
     { file: 'tests/PlanTest.php', name: 'Free\\PlanTest::test_items', message: 'Failed asserting that false is true.' },
   ] });
 });
@@ -692,7 +693,7 @@ test('a CI secret in a test report or the job\'s output never leaves the worker,
   // Taken out before the 160-character cap, which then cuts the placeholder, not the value.
   assert.match(t.failed[0].message, /^Failed asserting that two strings are identical\.\n-'x{150}\[secret \n\+'\[secret removed\]'$/);
   const cells = JSON.parse(r.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{'))).cells;
-  assert.ok(cells[0].output.startsWith('[secret removed] the end of'), 'a value Sandbox cut at the start of the output');
+  assert.ok(cells[0].output.startsWith('[cut off: the start of the kept output is withheld]\n[t/a] ⭐ Run'), 'a first line Sandbox may have cut is withheld whole');
   const f = sandboxci.failureIn(cells[0].output);
   assert.equal(f.step, 'deploy [secret removed]');
   assert.deepEqual(leaks(JSON.stringify(f)), []);
@@ -859,7 +860,7 @@ test('Git\'s Base64 forms of a secret, and Sandbox\'s errors, are masked too; pr
   assert.deepEqual(Object.keys(report.cells[0].matrix), ['[secret removed]'], 'a data key does not, a protocol name or not');
   assert.match(report.cells[0].output, /AUTHORIZATION: basic (\*\*\*|\[secret removed\])/);
   assert.match(report.cells[0].output, /Authorization: BaSiC \*\*\*/, 'whatever the case of the scheme');
-  assert.ok(report.cells[1].output.startsWith('[secret removed] the end') && report.cells[2].output.startsWith('[secret removed] the end'), 'Base64 forms cut at the start of a kept output');
+  assert.ok(report.cells[1].output.startsWith('[cut off: the start of the kept output is withheld]\n') && report.cells[2].output.startsWith('[cut off: the start of the kept output is withheld]\n'), 'Base64 forms cut at the start of a kept output: the line is withheld');
   assert.ok(r.stderr.length <= 64 * 1024, String(r.stderr.length));
   assert.ok(!fs.readdirSync(s.env.TMPDIR).some((f) => f.startsWith('miu-ci-err')), 'no file holds Sandbox\'s errors');
   assert.ok(report.cells[0].output.includes('\ud800'), 'the lone surrogate went through');
@@ -1121,10 +1122,10 @@ test('each test count is kept on its own: a missing one is null, never 0, withhe
     return t && [t.total, t.passed, t.failedCount];
   };
   for (const withheld of [false, true]) {
-    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"testResults":[]}' }, withheld), [5, null, 0], 'a total and no passed count');
+    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"testResults":[]}' }, withheld), [5, null, null], 'a total, no passed count, and a list that is not all of it');
     assert.deepEqual(counts({ '0.json': '{"numFailedTests":3}' }, withheld), [null, null, 3], 'only a failure count');
-    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"numPassedTests":5,"testResults":[]}', '1.json': '{"numFailedTests":2}' }, withheld), [null, null, 2], 'a report with no total or passed count makes those sums unknown');
-    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"numPassedTests":5,"testResults":[]}', '1.json': '{"numTotalTests":2,"testResults":[]}' }, withheld), [7, null, 0], 'one report without a passed count makes the sum unknown');
+    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"numPassedTests":5,"numFailedTests":0,"testResults":[]}', '1.json': '{"numFailedTests":2}' }, withheld), [null, null, 2], 'a report with no total or passed count makes those sums unknown');
+    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"numPassedTests":5,"numFailedTests":0,"testResults":[]}', '1.json': '{"numTotalTests":2,"numFailedTests":0,"testResults":[]}' }, withheld), [7, null, 0], 'one report without a passed count makes the sum unknown');
   }
 });
 
@@ -1165,8 +1166,8 @@ test('an oversized last line of Sandbox\'s errors does not push out the lines be
 
 test('a value split by terminal formatting is masked before it is put back together: comment, API, record', needsYaml, async () => {
   const b64 = Buffer.from(`x-access-token:${SECRET}`).toString('base64');
-  // Colour, a hyperlink, a character a backspace takes back, and a line a carriage return writes over.
-  const split = (v) => `${v.slice(0, 8)}\u001b[31m${v.slice(8, 16)}\u001b]8;;https://x.test\u0007${v.slice(16, 24)}Q\b${v.slice(24)}\u001b[0m`;
+  // Colour, a hyperlink, a backspace, and a line a carriage return ends.
+  const split = (v) => `${v.slice(0, 8)}\u001b[31m${v.slice(8, 16)}\u001b]8;;https://x.test\u0007${v.slice(16, 24)}\b${v.slice(24)}\u001b[0m`;
   const over = (v) => `progress 10%\r${v}`;
   const msg = `Error: auth ${split(b64)} and ${split(SECRET)}`;
   const report = JSON.stringify({ numTotalTests: 2, numPassedTests: 1, numFailedTests: 1, testResults: [{ name: '__ROOT__/t.test.ts', status: 'failed', assertionResults: [{ fullName: 'auth works', status: 'failed', failureMessages: [`${msg}\n${over(SECRET)}`] }] }] });
@@ -1180,7 +1181,7 @@ test('a value split by terminal formatting is masked before it is put back toget
     const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
     const miu = await throughMiu(r);
     for (const [where, text] of [['the worker', out.stdout + out.stderr], ...miu.places]) {
-      const flat = sandboxci.plainText(text);
+      const flat = sandboxci.canonText(text);
       assert.deepEqual(leaks(flat), [], `${where}: ${flat.slice(0, 400)}`);
       assert.ok(!flat.includes(b64.slice(0, 24)) && !flat.includes(b64.slice(-24)), `${where}: ${flat.slice(0, 400)}`);
     }
@@ -1203,9 +1204,9 @@ test('a reporter\'s own counts win; a test file that failed to load is its own l
   assert.deepEqual([t.total, t.passed, t.failedCount], [9, 7, 2]);
   // A file that failed to load: no failed test, one load error, with or without the reporter's count.
   const broken = { name: '/w/broken.test.ts', status: 'failed', message: 'SyntaxError: nope', assertionResults: [] };
-  for (const own of [{ numFailedTests: 0 }, {}]) {
+  for (const [own, failedCount] of [[{ numFailedTests: 0 }, 0], [{}, null]]) {
     t = tests({ '0.json': JSON.stringify({ numTotalTests: 3, numPassedTests: 3, ...own, testResults: [broken] }) });
-    assert.deepEqual([t.total, t.passed, t.failedCount, t.loadErrors], [3, 3, 0, 1], JSON.stringify(own));
+    assert.deepEqual([t.total, t.passed, t.failedCount, t.loadErrors], [3, 3, failedCount, 1], JSON.stringify(own));
   }
   const { ciBlock } = await cicomment();
   const text = (status, tt, secrets = 'none') => ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [{ label: 'js', status, secrets, tests: tt }] }) }]).text;
@@ -1243,4 +1244,118 @@ test('a line of Sandbox\'s errors over the cap is dropped by its raw size, even 
   const r = workerRun(s, `miu-ci-secrets 1\nAPI_PASS=${value}\n`);
   assert.match(r.stderr, /sb: first diagnostic\nsb: second diagnostic\n/);
   assert.ok(!r.stderr.includes('[secret removed]'), 'the long line is dropped whole');
+});
+
+// ---- seventh review of the CI report (Sol, 2026-11-30): one canonical form, made in the worker
+
+// Each family of terminal control, 7-bit and 8-bit, as it may split a value.
+const CONTROLS = {
+  'CSI': '\u001b[31m', 'CSI (8-bit)': '\u009b1;31m', 'OSC, BEL': '\u001b]8;;https://x.test\u0007', 'OSC, ST': '\u001b]0;t\u001b\\', 'OSC (8-bit), ST (8-bit)': '\u009d0;t\u009c',
+  'DCS': '\u001bPq#0\u001b\\', 'DCS (8-bit)': '\u0090q\u009c', 'APC': '\u001b_x\u001b\\', 'APC (8-bit)': '\u009fx\u009c', 'SOS': '\u001bXx\u001b\\', 'SOS (8-bit)': '\u0098x\u009c',
+  'PM': '\u001b^x\u001b\\', 'PM (8-bit)': '\u009ex\u009c', 'DEC save': '\u001b7', 'DEC restore': '\u001b8', 'charset': '\u001b(B', 'BEL': '\u0007', 'backspace': '\b', 'DEL': '\u007f', 'C1': '\u0085',
+};
+test('a value split by any terminal control, 7-bit or 8-bit, is masked in every place Miu shows a job', needsYaml, async () => {
+  const b64 = Buffer.from(`x-access-token:${SECRET}`).toString('base64');
+  const split = (v, c, at) => `${v.slice(0, at)}${c}${v.slice(at)}`;
+  const said = Object.entries(CONTROLS).flatMap(([name, c]) => [`${name}: ${split(b64, c, 30)}`, `${name}: ${split(SECRET, c, 10)}`]);
+  const report = JSON.stringify({ numTotalTests: said.length, numFailedTests: said.length, testResults: [{ name: 't.test.ts', status: 'failed', assertionResults: said.map((m, i) => ({ fullName: `case ${i}`, status: 'failed', failureMessages: [`Error: ${m}`] })) }] });
+  // The kept output ends in sequences cut short.
+  const output = JSON.stringify(['[t/a] ⭐ Run Main Unit', ...said.map((m) => `[t/a]   | Error: ${m}`), '[t/a]   ❌  Failure - Main Unit [1s]', '[t/a] 🏁  Job failed', `[t/a]   | end ${SECRET}\u001b[3`, `[t/a]   | end ${b64}\u001b]8;;`].join('\n'));
+  const cells = `[{"label":"a","status":"failed","exit_code":1,"output":${output}}]`;
+  // Sandbox's errors: each control too, and a sequence cut short at their very end.
+  const errFile = path.join(fs.mkdtempSync(path.join(tmp, 'errs-')), 'err');
+  fs.writeFileSync(errFile, `${Object.values(CONTROLS).map((c) => `sb: ${split(SECRET, c, 10)}`).join('\n')}\nsb: ${SECRET}\u001b]8;;`);
+  const gone = (text) => {
+    const flat = sandboxci.canonText(text);
+    const pieces = [];
+    for (let i = 0; i + 6 <= SECRET.length; i++) pieces.push(SECRET.slice(i, i + 6));
+    for (let i = 20; i + 8 <= b64.length; i++) pieces.push(b64.slice(i, i + 8));
+    return pieces.filter((p) => text.includes(p) || flat.includes(p));
+  };
+  for (const job of [writes({ '0.json': report }), '']) {
+    const s = server({ cells, job: `${job}\ncat '${errFile}' >&2` });
+    const out = workerRun(s, `miu-ci-secrets 1\nAPI_PASS=${SECRET}\n`);
+    assert.equal(out.status, 0, out.stderr);
+    assert.match(out.stderr, /sb: \[secret removed\]/);
+    const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
+    assert.equal(r.status, 1, JSON.stringify(r).slice(0, 300));
+    const miu = await throughMiu(r);
+    for (const [where, text] of [['the worker\'s stdout', out.stdout], ['the worker\'s errors', out.stderr], ...miu.places]) assert.deepEqual(gone(text), [], `${where}: ${text.slice(0, 300)}`);
+    if (job) assert.equal(miu.raw.jobs[0].tests.failed.filter((f) => /^Error: .+: \[secret removed\]$/.test(f.message)).length, said.length, 'every message keeps its words');
+    else assert.match(miu.comment, /Error: \S.*: \[secret removed\]/);
+  }
+});
+
+test('Miu masks only; a field whose controls hide a token is withheld whole', () => {
+  const token = `ghs_${'A1b2C3d4'.repeat(4)}`;
+  const io = { stdout: `miu-ci-secrets-class none\n{"ok":false,"cells":[{"label":"a","status":"failed","exit_code":1,"output":${JSON.stringify(`[t/a]   | ${token.slice(0, 12)}\u001b[31m${token.slice(12)}\n[t/a]   | plain \u001b[1mtext\n[t/a] 🏁  Job failed`)}}]}\n`, stderr: '' };
+  const r = sandboxci.resultOf(io);
+  assert.ok(!JSON.stringify(r).includes(token.slice(12)), JSON.stringify(r));
+  assert.match(r.notRun, /\[withheld: a secret split by terminal controls\]/, 'the output, footer and all, is withheld, so the job reads as not run');
+  // Text without a hidden token is left as it came, controls and all: nothing is rewritten.
+  const ok = sandboxci.resultOf({ stdout: io.stdout.replace(token.slice(12), 'x'), stderr: '' });
+  assert.ok(ok.log.includes('plain \u001b[1mtext'), ok.log);
+});
+
+test('a carriage return, an unterminated sequence or a coloured footer never changes what failed or why', needsYaml, () => {
+  const run = (output, sandbox, ok = false) => {
+    const s = server({ cells: `[{"label":"a","status":"${ok ? 'passed' : 'failed'}","exit_code":${ok ? 0 : 1},"output":${JSON.stringify(output)}}]` });
+    if (sandbox) fs.writeFileSync(s.env.MIU_CI_SECRET_NAMES, 'o/r CI_DB_PASS\n');
+    const out = sandbox ? workerRun(s, 'miu-ci-secrets 0 repo=o/r allow=CI_DB_PASS\n', { '.github/workflows/test.yml': SANDBOX_WORKFLOW }) : workerRun(s, 'miu-ci-secrets 0\n');
+    return sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
+  };
+  const cr = run('[t/a] ⭐ Run Main Unit\n[t/a]   | Error: the real one\rFinalizing 100%\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', false);
+  assert.deepEqual(cr.failure, { step: 'Unit', exit: null, lines: ['Error: the real one'] });
+  for (const sandbox of [false, true]) {
+    assert.equal(run('[t/a] ⭐ Run Main Unit\n[t/a]   | \u001b]0;title\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', sandbox).status, 1, `an unterminated OSC ends at its line (${sandbox})`);
+    assert.equal(run('[t/a] ⭐ Run Main Unit\n[t/a]   ❌  Failure - Main Unit [1s]\n\u001b[1;31m[t/a] 🏁  Job failed\u001b[0m', sandbox).status, 1, `a coloured footer (${sandbox})`);
+    assert.equal(run('\u001b[32m[t/a] 🏁  Job succeeded\u001b[0m', sandbox, true).status, 0, `a coloured success (${sandbox})`);
+  }
+});
+
+test('a JSON report\'s list counts its failures only when it holds all its tests; the overflow counts load errors apart', needsYaml, async () => {
+  const cell = '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a] 🏁  Job failed"}]';
+  const tests = (r) => sandboxci.testsIn(workerRun(server({ cells: cell, job: writes({ '0.json': JSON.stringify(r) }) }), 'miu-ci-secrets 0\n').stdout);
+  const file = (cases) => ({ name: '/w/t.test.ts', status: 'failed', assertionResults: cases.map((st, i) => ({ fullName: `case ${i}`, status: st, failureMessages: st === 'failed' ? ['Error: x'] : [] })) });
+  assert.equal(tests({ numTotalTests: 40, numPassedTests: 38, testResults: [file(['failed'])] }).failedCount, null, 'one test of 40 listed');
+  assert.equal(tests({ numTotalTests: 3, testResults: [file(['failed', 'passed', 'failed'])] }).failedCount, 2, 'all 3 listed');
+  assert.equal(tests({ testResults: [file(['failed'])] }).failedCount, null, 'no total to check the list against');
+  const { ciBlock } = await cicomment();
+  const rows = [{ file: 't.php', name: 'A::b', message: 'x' }, { file: 'u.test.ts', name: '(the test file failed to run)', message: 'SyntaxError', load: true }];
+  const text = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [{ label: 'js', status: 'failed', secrets: 'none', tests: { total: 20, passed: 9, failedCount: 11, loadErrors: 1, failed: rows } }] }) }]).text;
+  assert.match(text, /  - and 10 more\n/);
+  const group = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: ['7.4', '8.3'].map((php) => phpJob(php, { secrets: 'none', tests: { total: 20, passed: 9, failedCount: 11, loadErrors: 1, failed: rows } })) }) }]).text;
+  assert.match(group, /  - and 20 more\n/, 'the same test in both runs, 10 more in each, counted per run');
+  const html = fs.readFileSync(fileURLToPath(new URL('../lib/dashboard.html', import.meta.url)), 'utf8');
+  const fn = (name) => { const a = html.indexOf(`function ${name}(`); return html.slice(a, html.indexOf('\n}\n', a) + 2); };
+  const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const withheld = html.slice(html.indexOf('const CI_WITHHELD'), html.indexOf('\n', html.indexOf('const CI_WITHHELD')));
+  const { ciTests } = new Function('esc', `${withheld}\n${fn('ciTests')}\nreturn { ciTests };`)(esc);
+  assert.match(ciTests({ status: 'failed', tests: { total: 20, passed: 9, failedCount: 11, loadErrors: 1, failed: rows } }), /<li>and 10 more<\/li>/);
+  assert.doesNotMatch(ciTests({ status: 'failed', tests: { total: 5, passed: null, failedCount: null, failed: rows } }), /more/);
+});
+
+test('with no clear prefix, a line is parsed whole before it is cut to its last 4 KB', () => {
+  const B = `[CI/${'x'.repeat(5000)}]`;
+  const log = [`${B} ⭐ Run Main Unit`, `${B}   | ${'y'.repeat(5000)} [x]   ❌  Failure - Main Decoy [1s]`, `${B}   | PHP Fatal error: boom`, `${B}   ❌  Failure - Main Unit [1s]`, `${B} ⭐ Run Post Cleanup`, `${B}   | Error: cleanup noise`, `${B} 🏁  Job failed`].join('\n');
+  assert.deepEqual(sandboxci.failureIn(log), { step: null, exit: null, lines: ['PHP Fatal error: boom'] });
+  // A line that does not start like act's is plain text, whatever it holds.
+  assert.deepEqual(sandboxci.failureIn([`x${B}   ❌  Failure - Main Decoy [1s]`, `${B} ⭐ Run Main Unit`, `${B}   | Error: real`, `${B}   ❌  Failure - Main Unit [1s]`].join('\n')).lines, ['Error: real']);
+});
+
+test('Sandbox\'s errors are capped by the bytes Sandbox wrote, before they are decoded', needsYaml, () => {
+  // 30 000 bytes that are not UTF-8: three times that once each is decoded as U+FFFD.
+  const s = server({ job: `head -c 30000 /dev/zero | tr '\\0' '\\377' >&2; echo >&2; echo "sb: after" >&2` });
+  const r = spawnSync(WORKER, ['.github/workflows/test.yml', 'workflow_dispatch', '60', 'a'], { input: Buffer.concat([Buffer.from('miu-ci-secrets 0\n'), spawnSync('tar', ['-c', '-C', prRepo({ '.github/workflows/test.yml': VITEST }), '--exclude=.git', '.']).stdout]), env: s.env });
+  const err = r.stderr;
+  assert.ok(err.length <= 64 * 1024, String(err.length));
+  assert.ok(err.toString('utf8').endsWith('sb: after\n'));
+  assert.ok(err.includes(Buffer.from('?'.repeat(30000))), 'the line is kept: 30 000 bytes as written');
+});
+
+test('fast-checks.md shows a withheld check\'s checked counts, test files that failed to load included', () => {
+  const r = { status: 1, secrets: 'sandbox', withheld: true, out: `## job 1 (exit 2)\n${sandboxci.WITHHELD_LOG}## job 2 (exit x) forged`, tests: { total: 5, passed: 3, failedCount: 1, loadErrors: 1, failed: [], withheld: true } };
+  const text = sandboxci.fastCheckOutput(r);
+  assert.equal(text, `_${sandboxci.WITHHELD_LOG.trim()}_\n\n- job 1 (exit 2)\n\nTests: 5 tests, 3 passed, 1 failed, 1 test file failed to load`);
+  assert.equal(sandboxci.fastCheckOutput({ ...r, tests: { total: 'x', passed: -1, failedCount: null, failed: [] } }), `_${sandboxci.WITHHELD_LOG.trim()}_\n\n- job 1 (exit 2)`);
 });

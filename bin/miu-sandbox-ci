@@ -725,11 +725,30 @@ run_ci() {
 # argument or the environment. They come out of whatever leaves this script
 # from the job (Sandbox's output and errors, the test reports) before anything
 # there is read or cut short, with the forms Git puts a token in (Base64 in an
-# AUTHORIZATION: basic header). A value the job splits, encodes some other way
-# or transforms is not found: that is out of reach here. Values Sandbox keeps
+# AUTHORIZATION: basic header), on the text's canonical form (CANON), so a
+# value split by terminal controls is whole first. A value the job splits
+# with other text, encodes some other way or transforms is not found: that is
+# out of reach here. Values Sandbox keeps
 # itself (ci_secrets) never reach this script: a run that may get one gives
 # Miu no text from the job at all (secrets_class above).
 secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do printf '%s\n' "${l#*=}"; done; }
+# One form of all text from the job and Sandbox, made before any masking and
+# never changed after it, so what is masked is what Miu shows: a carriage
+# return is a line end (no text is dropped; a progress bar is lines); every
+# escape sequence goes, in its 7-bit (ESC) and 8-bit (C1) forms: CSI, a
+# string one (OSC, DCS, SOS, PM, APC) up to its BEL or ST or its line's end,
+# never further, and two-character ones (ESC 7, ESC 8 ...); then every other
+# control but line end and tab: C0, DEL and C1. A byte that is not UTF-8 in
+# 0x80-0x9F counts as that C1 control. Each Python filter below starts with it.
+CANON='
+import re as _re
+_C1 = {0xDC80 + i: 0x80 + i for i in range(32)}
+_SEQ = _re.compile(r"(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
+_CTL = _re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+def canon(s):
+    s = s.translate(_C1).replace("\r\n", "\n").replace("\r", "\n")
+    return _CTL.sub("", _SEQ.sub("", s))
+'
 # Sandbox's JSON lines are parsed, so an escaped value (\u0041...) is found too,
 # and written back ASCII-escaped. Keys where Sandbox's own schema puts them
 # (the report, a cell, preflight) stay; any other key is data. With "sandbox"
@@ -752,26 +771,8 @@ BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
 GONE = "[secret removed]"
 CLOSE = re.compile(r"^\[[^\n]*\]\s+🏁\s+Job (?:failed|succeeded)\s*$", re.M)
 NO_NODE = "exec: \"node\": executable file not found in $PATH"
-TERM = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]")
-def plain(s):
-    # Terminal formatting goes before any masking, as Miu reads the text
-    # without it: escape codes, a character a backspace takes back, a line
-    # a carriage return writes over (its last part is kept).
-    s = TERM.sub("", s)
-    if "\b" in s:
-        out = []
-        for c in s:
-            if c == "\b":
-                if out and out[-1] != "\n":
-                    out.pop()
-            else:
-                out.append(c)
-        s = "".join(out)
-    if "\r" in s:
-        s = "\n".join(next((p for p in reversed(l.split("\r")) if p), "") for l in s.split("\n"))
-    return s
 def red(s):
-    s = plain(s)
+    s = canon(s)
     for v in VALUES:
         if v in s:
             s = s.replace(v, GONE)
@@ -784,7 +785,17 @@ def cut(s):
             if s.startswith(v[-k:]):
                 return GONE + s[k:]
     return s
+# Sandbox keeps the end of a long output, so its first line may start partway
+# through one: unless it is a line act wrote, it is withheld, as a value or
+# an escape sequence cut there cannot be told apart from text.
+ACT_START = re.compile(r"\[[^\n]*?\][ \t]+(?:\||⭐|✅|❌|🏁|🐳|☁|🧪|💬|⚙|🚀|🚧|❓|❗|💾|⚠|exitcode |Failed but continue)")
+def edge(s):
+    first, nl, rest = s.partition("\n")
+    if ACT_START.match(first):
+        return s
+    return "[cut off: the start of the kept output is withheld]" + (" " + NO_NODE if NO_NODE in first else "") + nl + rest
 def quiet_output(s):
+    s = canon(s)
     keep = ["[details withheld: this job may have received CI secrets from Sandbox]"]
     if NO_NODE in s:
         keep.append(NO_NODE)
@@ -813,7 +824,7 @@ SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
     if isinstance(o, str):
         if at[:2] == ("cells", "[]") and at[2:] == ("output",):
-            return quiet_output(o) if QUIET else red(cut(plain(o)))
+            return quiet_output(o) if QUIET else red(cut(edge(canon(o))))
         if QUIET and at[:2] == ("cells", "[]") and at[2:] == ("error",):
             return "details withheld"
         return red(o)
@@ -834,21 +845,23 @@ for line in from_job:
         try:
             s = json.dumps(walk(json.loads(s)))
         except (ValueError, RecursionError):
-            s = red(s)
+            s = red(s).replace("\n", " ")
     else:
-        s = red(s)
+        s = red(s).replace("\n", " ")
+    if s.startswith("miu-ci-"):
+        s = "> " + s
     if s:
         out.write(s + "\n")
 '
 # Sandbox's errors: masked line by line as they arrive (a value never spans a
 # line, so the line not yet ended is the window carried to the next chunk),
-# kept in memory only, and of them whole lines up to 64 KB, counted after
-# masking, as UTF-8, written once Sandbox is done (Miu reads the last line).
-# A line over 64 KB, before or after masking, is dropped whole before it is
-# kept, so it never pushes out the lines before it. With "sandbox", none of
-# them: one fixed line, when there were any.
+# kept in memory only, and of them whole lines up to 64 KB, written once
+# Sandbox is done (Miu reads the last line). A line over 64 KB as Sandbox
+# wrote it (its bytes, before they are decoded) or after masking is dropped
+# whole before it is kept, so it never pushes out the lines before it. With
+# "sandbox", none of them: one fixed line, when there were any.
 REDACT_ERR='
-import base64, codecs, collections, os, re, sys
+import base64, collections, os, re, sys
 CAP = 64 * 1024
 QUIET = sys.argv[1] != "none"
 raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
@@ -858,65 +871,39 @@ for v in raw:
     forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
 VALUES = sorted(forms, key=len, reverse=True)
 BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
-TERM = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]")
-def plain(s):
-    # Terminal formatting goes before any masking, as Miu reads the text
-    # without it: escape codes, a character a backspace takes back, a line
-    # a carriage return writes over (its last part is kept).
-    s = TERM.sub("", s)
-    if "\b" in s:
-        out = []
-        for c in s:
-            if c == "\b":
-                if out and out[-1] != "\n":
-                    out.pop()
-            else:
-                out.append(c)
-        s = "".join(out)
-    if "\r" in s:
-        s = "\n".join(next((p for p in reversed(l.split("\r")) if p), "") for l in s.split("\n"))
-    return s
 def red(s):
-    s = plain(s)
+    s = canon(s)
     for v in VALUES:
         if v in s:
             s = s.replace(v, "[secret removed]")
     return BASIC.sub(r"\1***", s)
 kept, size = collections.deque(), 0
-def keep(line, end):
+def keep(raw, end):
     global size
-    # Over the cap before masking or after: dropped, never kept.
-    if len(line.encode("utf-8")) + len(end) > CAP:
+    if len(raw) + len(end) > CAP:
         return
-    b = red(line).encode("utf-8") + end
+    b = red(raw.decode("utf-8", "surrogateescape")).encode("utf-8", "replace") + end
     if len(b) > CAP:
         return
     kept.append(b)
     size += len(b)
     while size > CAP:
         size -= len(kept.popleft())
-dec = codecs.getincrementaldecoder("utf-8")("replace")
-part, skip, said = "", False, False
+part, skip, said = b"", False, False
 while True:
     chunk = sys.stdin.buffer.read(65536)
     if not chunk:
         break
     said = True
-    new = dec.decode(chunk)
-    if "\n" not in new:
-        part += new
-    else:
-        lines = new.split("\n")
-        lines[0] = part + lines[0]
-        part = lines.pop()
-        for l in lines:
-            if skip:
-                skip = False
-            else:
-                keep(l, b"\n")
+    lines = (part + chunk).split(b"\n")
+    part = lines.pop()
+    for l in lines:
+        if skip:
+            skip = False
+        else:
+            keep(l, b"\n")
     if len(part) > CAP:
-        part, skip = "", True
-part += dec.decode(b"", True)
+        part, skip = b"", True
 if part and not skip:
     keep(part, b"")
 data = b"".join(kept)
@@ -929,11 +916,11 @@ rc=0
 # pipefail: the job's exit code, unless the masking itself failed.
 {
   if [ ${#secret_lines[@]} -gt 0 ]; then
-    printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$REDACT" "$secrets_class" 3< <(secret_values) || rc=$?
+    printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$CANON$REDACT" "$secrets_class" 3< <(secret_values) || rc=$?
   else
-    run_ci </dev/null | python3 -I -c "$REDACT" "$secrets_class" 3</dev/null || rc=$?
+    run_ci </dev/null | python3 -I -c "$CANON$REDACT" "$secrets_class" 3</dev/null || rc=$?
   fi
-} 2> >(python3 -I -c "$REDACT_ERR" "$secrets_class" 3< <(secret_values))
+} 2> >(python3 -I -c "$CANON$REDACT_ERR" "$secrets_class" 3< <(secret_values))
 # The errors' filter has written its tail before this script goes on.
 wait "$!" 2>/dev/null || true
 
@@ -941,7 +928,9 @@ wait "$!" 2>/dev/null || true
 # test counts and up to 50 failing tests. The job wrote these files, so
 # nothing in them is trusted: no link is followed, a file is read only when it
 # is a plain one of at most 32 MB, and XML with entities is not read.
-bounded 120 python3 -I - "$root" "$secrets_class" 3< <(secret_values) <<'TESTS' || true
+bounded 120 python3 -I -c "$CANON"'
+import sys
+exec(compile(sys.stdin.read(), "<tests>", "exec"))' "$root" "$secrets_class" 3< <(secret_values) <<'TESTS' || true
 import json, os, re, resource, stat, sys
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
@@ -974,28 +963,10 @@ def count(key, v):
         seen = True
     else:
         unknown.add(key)
-TERM = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]")
-def plain(s):
-    # Terminal formatting goes before any masking, as Miu reads the text
-    # without it: escape codes, a character a backspace takes back, a line
-    # a carriage return writes over (its last part is kept).
-    s = TERM.sub("", s)
-    if "\b" in s:
-        out = []
-        for c in s:
-            if c == "\b":
-                if out and out[-1] != "\n":
-                    out.pop()
-            else:
-                out.append(c)
-        s = "".join(out)
-    if "\r" in s:
-        s = "\n".join(next((p for p in reversed(l.split("\r")) if p), "") for l in s.split("\n"))
-    return s
 def red(v):
     """The text with Miu's secret values taken out, before anything reads or
     cuts it: so no part of a value is left at a cut."""
-    v = plain(v if isinstance(v, str) else "")
+    v = canon(v if isinstance(v, str) else "")
     for s in VALUES:
         if s in v:
             v = v.replace(s, "[secret removed]")
@@ -1060,7 +1031,9 @@ def detail(said, body, test_name, file):
         if own and p == own:
             mine = mine or here
     return "\n".join(head + diff)[:500], (mine or at) if asserted else at
-def add(file, name, said, body="", test_name=None, counts=True):
+def add(file, name, said, body="", test_name=None, counts=True, load=False):
+    global seen
+    seen = True
     if counts:
         count("failed", 1)
     if len(failed) < 50 and not WITHHOLD:
@@ -1069,6 +1042,8 @@ def add(file, name, said, body="", test_name=None, counts=True):
         f = {"file": text(short(file), 200) or None, "name": text(red(name), 300) or "(unnamed test)", "message": msg or None}
         if at:
             f["at"] = at[:220]
+        if load:
+            f["load"] = True
         failed.append(f)
 for name in sorted(os.listdir(dfd)):
     if not re.fullmatch(r"[0-7]\.(json|xml)", name):
@@ -1097,23 +1072,26 @@ for name in sorted(os.listdir(dfd)):
                 continue
             count("total", nums[0])
             count("passed", nums[1])
-            # The reporter's own failure count when it gives one; else each
-            # failed test in its results (add), or unknown with no results.
-            own = type(nums[2]) is int and nums[2] >= 0
-            if own or results is None:
-                count("failed", nums[2])
-            for tr in results or []:
-                if not isinstance(tr, dict):
-                    continue
+            # The failure count is the reporter's own, or else the failed
+            # tests in its results only when they are all there (as many
+            # tests as its total says); otherwise unknown.
+            files = [tr for tr in results or [] if isinstance(tr, dict)]
+            tried = sum(len([a for a in tr.get("assertionResults") or [] if isinstance(a, dict)]) for tr in files)
+            bad = 0
+            for tr in files:
                 cases = [a for a in tr.get("assertionResults") or [] if isinstance(a, dict) and a.get("status") == "failed"]
+                bad += len(cases)
                 if not cases and tr.get("status") == "failed":
                     load_errors += 1
-                    seen = True
-                    add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "", counts=False)
+                    add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "", counts=False, load=True)
                 for a in cases:
                     titles = [t for t in (a.get("ancestorTitles") or []) if isinstance(t, str)] + [a.get("title") if isinstance(a.get("title"), str) else ""]
                     msg = (a.get("failureMessages") or [""])[0]
-                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), "", msg if isinstance(msg, str) else "", counts=not own)
+                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), "", msg if isinstance(msg, str) else "", counts=False)
+            if type(nums[2]) is int and nums[2] >= 0:
+                count("failed", nums[2])
+            else:
+                count("failed", bad if results is not None and type(nums[0]) is int and tried == nums[0] else None)
         else:
             if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
                 continue
