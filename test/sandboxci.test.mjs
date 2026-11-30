@@ -79,7 +79,7 @@ function sandboxHome({ stdout = '{"ok":true,"cells":[{"label":"a","status":"pass
 
 // The worker's first line: no CI secrets of Sandbox's own in this job.
 // Sandbox's result for an isolated run (sb ci run --isolated).
-const report = (cells) => 'miu-ci-secrets-class v2 none\n' + JSON.stringify({ ok: cells.every((c) => c.status === 'passed'), isolation: 'v1', cells }) + '\n';
+const report = (cells) => 'miu-ci-secrets-class v2 none\nmiu-ci-result v2 ' + JSON.stringify({ ok: cells.every((c) => c.status === 'passed'), isolation: 'v1', cells, miu_kept: 6000 }) + '\n';
 // act 0.2.97 on xspeed-dev, 2026-11-30: a JavaScript action in a node-less
 // container: image as the first step (first), after a run: step (later), and a
 // run: step that prints the same error (printed).
@@ -435,22 +435,32 @@ test('a node-less container cell does not hide a real failure in another cell', 
 // A broken server must never read as a broken pull request.
 for (const [name, sb, expected] of [
   ['a cell that could not start', { exit: 1, stdout: report([{ label: 'a', status: 'provision_failed', error: 'no port left' }]) }, /no port left/],
-  ['act failing before the job ran', { exit: 1, stdout: report([{ label: 'a', status: 'failed', exit_code: 1, output: 'Error: No such image: catthehacker/ubuntu:runner-22.04' }]) }, /No such image/],
   ['act exiting 0 without running a job', { stdout: report([{ label: 'a', status: 'passed', exit_code: 0, output: 'nothing selected' }]) }, /no job ran/],
   ['a skipped job whose label says it succeeded', { stdout: report([{ label: 'a', status: 'passed', exit_code: 0, output: '[t/a] 🚧  Skipping unsupported platform -- Try running with -P Job succeeded=image' }]) }, /no job ran/],
-  ['a step that prints the failure line', { exit: 1, stdout: report([{ label: 'a', status: 'failed', exit_code: 1, output: '[t/a]   | 🏁  Job failed\nError: No such image' }]) }, /No such image/],
   ['a JavaScript action in a container: job whose image has no node', { exit: 1, stdout: report([{ label: 'a', status: 'failed', exit_code: 1, output: NONODE.first }]) }, /a: act runs a JavaScript action with the node/],
   ['the same on an older runc', { exit: 1, stdout: report([{ label: 'a', status: 'failed', exit_code: 1, output: NONODE.first.replace('unable to start container process: exec', 'container_linux.go:380: starting container process caused: exec') }]) }, /a: act runs a JavaScript action/],
   ['a run with no cells', { stdout: report([]) }, /no jobs/i],
-  ['a CLI that dies before running anything', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\n', stderr: 'act not found\n' }, /act not found/],
-  ['output that is not a report', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\nTraceback\n' }, /no result/i],
-  ['a workflow the runner refuses', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\n' + JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: [{ id: 'artifact-paths' }] } }) + '\n' }, /artifact-paths/],
-  ['a workflow the runner refuses, by id as Sandbox lists them', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\n' + JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: ['act.oidc-unavailable', 'sandbox.artifact-x'] } }) + '\n' }, /Sandbox refused this workflow: act\.oidc-unavailable, sandbox\.artifact-x$/],
+  ['a worker that refused before running anything', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\nmiu-ci-preflight v2 worker\n', stderr: 'act not found\n' }, /act not found/],
+  ['output that is not a report', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\nTraceback\n' }, /stopped before Sandbox gave a result \(details withheld\)/],
+  ['a workflow the runner refuses', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\nmiu-ci-started\nmiu-ci-preflight v2 sandbox\nmiu-ci-result v2 ' + JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: [{ id: 'artifact-paths' }] } }) + '\n' }, /artifact-paths/],
+  ['a workflow the runner refuses, by id as Sandbox lists them', { exit: 1, stdout: 'miu-ci-secrets-class v2 none\nmiu-ci-started\nmiu-ci-preflight v2 sandbox\nmiu-ci-result v2 ' + JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: ['act.oidc-unavailable', 'sandbox.artifact-x'] } }) + '\n' }, /Sandbox refused this workflow: act\.oidc-unavailable, sandbox\.artifact-x$/],
 ]) {
   test(`not run, not failed: ${name}`, async () => {
     const r = await runSandboxCi(check, repo(), fakeWorker(sb).env);
     assert.match(r.notRun, expected);
     assert.equal(r.status, undefined);
+  });
+}
+
+// Round 14 M2: act started, so a non-zero exit is a failure, closing line or not.
+for (const [name, output] of [
+  ['act failing before the job ran', 'Error: No such image: catthehacker/ubuntu:runner-22.04'],
+  ['a step that prints the failure line', '[t/a]   | 🏁  Job failed\nError: No such image'],
+]) {
+  test(`failed, not "not run": ${name}`, async () => {
+    const r = await runSandboxCi(check, repo(), fakeWorker({ exit: 1, stdout: report([{ label: 'a', status: 'failed', exit_code: 1, output }]) }).env);
+    assert.deepEqual([r.status, r.notRun], [1, undefined], JSON.stringify(r));
+    assert.match(r.out, /No such image/);
   });
 }
 
@@ -1382,7 +1392,7 @@ test('deploy-key copies left by a run that never finished are swept; a running o
 
 test('the QA run\'s fast checks: a withheld run gives fixed words to the run log and fast-checks.md, a normal one its output, both with the dev comparison', needsYaml, async () => {
   const MARK = 'mark-in-the-job-9182';
-  const raw = (cls, cells) => `miu-ci-secrets-class v2 ${cls}\n${JSON.stringify({ ok: false, isolation: 'v1', cells })}\n`;
+  const raw = (cls, cells) => `miu-ci-secrets-class v2 ${cls}\nmiu-ci-result v2 ${JSON.stringify({ ok: false, isolation: 'v1', cells })}\n`;
   const failed = (text) => ({ label: MARK, matrix: { php: MARK }, status: 'failed', exit_code: 1, error: MARK, output: `[t/a] ⭐ Run Main Unit\n[t/a]   | ${text}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed` });
   const passed = { label: 'a', status: 'passed', exit_code: 0, output: '[t/a]   🏁  Job succeeded' };
   async function qaRun(pr, dev) {
@@ -1411,13 +1421,13 @@ test('the QA run\'s fast checks: a withheld run gives fixed words to the run log
   assert.match(ok.file, /- CI: FAILED \(exit 1\), passes on dev, so this PR introduced it/);
   assert.match(ok.file, /ERROR: visible-normal-output/);
   assert.match(ok.log, /check CI: passes on dev/);
-  const notRunNone = await qaRun({ stdout: 'miu-ci-secrets-class v2 none\n', stderr: 'act not found\n', exit: 2 }, {});
+  const notRunNone = await qaRun({ stdout: 'miu-ci-secrets-class v2 none\nmiu-ci-preflight v2 worker\n', stderr: 'act not found\n', exit: 2 }, {});
   assert.match(notRunNone.file, /- CI: not run \(act not found\)/, 'a run with no secrets keeps its words');
 });
 
 test('the worker\'s output is read as UTF-8 text, so a character split across two chunks stays whole', async () => {
   const dir = fs.mkdtempSync(path.join(tmp, 'split-'));
-  const out = Buffer.from(`miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'café', status: 'failed', exit_code: 1, output: '[t/a] ⭐ Run Main Unit\n[t/a]   | Error: café\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', miu_closed: ['failed'], miu_no_node: false }] })}\n`);
+  const out = Buffer.from(`miu-ci-secrets-class v2 none\nmiu-ci-result v2 ${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'café', status: 'failed', exit_code: 1, output: '[t/a] ⭐ Run Main Unit\n[t/a]   | Error: café\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', miu_closed: ['failed'], miu_no_node: false }] })}\n`);
   const at = out.indexOf(Buffer.from('é')) + 1;
   fs.writeFileSync(path.join(dir, 'o1'), out.subarray(0, at));
   fs.writeFileSync(path.join(dir, 'o2'), out.subarray(at));
@@ -1431,7 +1441,7 @@ test('the worker\'s output is read as UTF-8 text, so a character split across tw
   assert.match(r.out, /## café \(exit 1\)/);
   assert.deepEqual(r.failure.lines, ['Error: café']);
   // Errors: the not-run reason keeps its é too.
-  script(worker, `cat > /dev/null\necho 'miu-ci-secrets-class v2 none'; cat "${dir}/e1" >&2; sleep 0.3; cat "${dir}/e2" >&2; exit 3`);
+  script(worker, `cat > /dev/null\necho 'miu-ci-secrets-class v2 none'; echo 'miu-ci-preflight v2 worker'; cat "${dir}/e1" >&2; sleep 0.3; cat "${dir}/e2" >&2; exit 3`);
   const n = await runSandboxCi(check, repo(), server({ worker }).env);
   assert.equal(n.notRun, 'sb: café');
 });
@@ -1481,13 +1491,13 @@ test('round 12 M1: no node is "not run" only when no step ran before it; a step 
 test('round 12 M1: a cell Sandbox stopped at its time limit failed and timed out, in both classes, beside a job that passed', () => {
   const cells = [{ label: 'a', status: 'failed', error: 'timed out after 900s', output: '[t/a] ⭐ Run Main Unit\n[t/a]   | still going' }, { label: 'b', status: 'passed', exit_code: 0, output: '[t/b] 🏁  Job succeeded' }];
   for (const cls of ['none', 'sandbox']) {
-    const r = resultOf({ stdout: `miu-ci-secrets-class v2 ${cls}\n${JSON.stringify({ ok: false, cells })}\n`, stderr: '' });
+    const r = resultOf({ stdout: `miu-ci-secrets-class v2 ${cls}\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells })}\n`, stderr: '' });
     assert.deepEqual([r.notRun, r.status, r.timedOut], [undefined, 1, true], cls);
     assert.deepEqual(r.outcomes, [{ job: 1, status: 'timed_out', exit: null }, { job: 2, status: 'passed', exit: 0 }], cls);
     assert.match(fastCheckOutput(r), /- job 1 \(timed out\)\n- job 2 \(passed, exit 0\)/, cls);
   }
   // Only Sandbox's own words for its time limit count.
-  const other = resultOf({ stdout: `miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', error: 'timed out after 900s, said the job' }] })}\n`, stderr: '' });
+  const other = resultOf({ stdout: `miu-ci-secrets-class v2 none\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', error: 'timed out after 900s, said the job' }] })}\n`, stderr: '' });
   assert.equal(other.timedOut, undefined);
 });
 
@@ -1520,4 +1530,12 @@ test('round 13 item 4: a token is made only for a workflow that names one, a ste
     job([{ uses: 'actions/checkout@v4' }]),
     job([{ uses: 'shivammathur/setup-php@v2', with: { 'php-version': '8.3' } }]),
   ]) assert.equal(reposNeeded(doc, 'a').token, false, JSON.stringify(doc));
+});
+
+test('round 14 low: a checkout of a ref of this repository needs access to it, as act fetches it', () => {
+  const job = (w) => ({ jobs: { a: { steps: [{ uses: 'actions/checkout@v4', ...(w ? { with: w } : {}) }] } } });
+  assert.deepEqual(reposNeeded(job(), 'a', 'Acme/free').checkouts, []);
+  assert.deepEqual(reposNeeded(job({ path: 'x', 'fetch-depth': 0 }), 'a', 'Acme/free').checkouts, []);
+  for (const ref of ['main', '${{ github.head_ref }}', '']) assert.deepEqual(reposNeeded(job({ ref }), 'a', 'Acme/free').checkouts, ['Acme/free'], ref);
+  assert.match(reposNeeded(job({ ref: 'main' }), 'a', '').problem, /does not know its name/);
 });

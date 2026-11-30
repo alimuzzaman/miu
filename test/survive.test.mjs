@@ -33,7 +33,7 @@ function server(sleep) {
   const bin = fs.mkdtempSync(path.join(tmp, 'bin-'));
   script(path.join(bin, 'sudo'), 'shift 4\nexec "$@"');
   const worker = path.join(bin, 'worker');
-  script(worker, `cat > /dev/null\nsleep ${sleep}\necho 'token ghs_${'a'.repeat(36)}' >&2\necho '${PASSED}'`);
+  script(worker, `cat > /dev/null\nsleep ${sleep}\necho 'token ghs_${'a'.repeat(36)}' >&2\necho 'miu-ci-result v2 ${PASSED}'`);
   return { ...process.env, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker, MIU_CI_MIRRORS_CONF: path.join(tmp, 'none') };
 }
 
@@ -67,7 +67,7 @@ test('nothing to take up: no spool, or a dead worker that left no report', () =>
 
 test('a worker that finished while no dashboard ran: its report counts, its token does not show', async () => {
   const spool = path.join(fs.mkdtempSync(path.join(tmp, 'ci-')), '0.spool');
-  fs.writeFileSync(`${spool}.out`, `${PASSED}\n`);
+  fs.writeFileSync(`${spool}.out`, `miu-ci-result v2 ${PASSED}\n`);
   fs.writeFileSync(`${spool}.err`, `x-access-token ${Buffer.from(`x-access-token:ghs_${'b'.repeat(36)}`).toString('base64')}\n`);
   const r = await adoptSandboxCi({ ...check, sandbox_ci: { ...check.sandbox_ci } }, { pid: 999999, live: false, spool });
   assert.equal(r.status, 0);

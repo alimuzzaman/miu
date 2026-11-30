@@ -43,8 +43,19 @@ export LC_ALL=C.UTF-8 PYTHONUTF8=1
 # Sandbox ran, so no CI secret reached anything: its class is "none", said
 # first, and Miu shows the refusal's own words.
 class_said=
-said_none() { [ -n "$class_said" ] || echo "miu-ci-secrets-class v2 none"; }
+# Miu reads this script's records only from its stdout, kept here as fd 7:
+# every other output, this script's commands' and Sandbox's, goes to stderr,
+# and `bounded` closes fd 7 for what it starts. A record is one line this
+# script writes itself (lib/sandboxci.mjs recordsIn).
+exec 7>&1 1>&2
+said_none() { [ -n "$class_said" ] || echo "miu-ci-secrets-class v2 none" >&7; }
 die() { said_none; echo "$*" >&2; exit 2; }
+# A refusal before sb ci run started (miu-ci-started below) says so in a
+# record of its own: Miu shows its words only then. Any exit with an error
+# before that line is one, whichever step gave it.
+started=
+preflight_record() { if [ "$1" -ne 0 ] && [ -z "$started" ]; then said_none; echo "miu-ci-preflight v2 worker" >&7; fi; }
+trap 'preflight_record $?' EXIT
 [ $# -ge 4 ] || die "usage: sandbox-ci <workflow> <event> <timeout-seconds> <job> [matrix-key=value...]"
 workflow=$1 event=$2 seconds=$3 job=$4
 shift 4
@@ -90,13 +101,13 @@ revoke_token() {
       || echo "sandbox-ci: could not revoke the run's GitHub token; Miu tries too, and it expires within the hour" >&2
   done
 }
-trap revoke_token EXIT
+trap 'preflight_record $?; revoke_token' EXIT
 
 sb="$HOME/sandbox/sb-src/sb"
 [ -x "$sb" ] || die "no Sandbox CLI at $sb"
 
 # Inside this script, because Miu's account cannot signal this one to stop it.
-bounded() { timeout -k 10 "$1" "${@:2}"; }
+bounded() { timeout -k 10 "$1" "${@:2}" 7>&-; }
 
 # Jobs run as runner, uid 1001 (sb ci run --as-runner), in a workspace this
 # account owns, so another uid here fails every job the way a broken pull
@@ -210,7 +221,7 @@ cleanup() {
   done
   bounded 120 rm -rf "$root" "$config" 2>/dev/null || true
 }
-trap cleanup EXIT
+trap 'preflight_record $?; cleanup' EXIT
 
 bounded 300 tar -x -C "$root"
 [ -f "$root/$workflow" ] || die "the pull request has no $workflow"
@@ -273,7 +284,7 @@ done
 if [ "$sandbox_secrets" = 1 ]; then secrets_class=sandbox
 elif [ ${#secret_lines[@]} -gt 0 ]; then secrets_class=token
 else secrets_class=none; fi
-echo "miu-ci-secrets-class v2 $secrets_class"
+echo "miu-ci-secrets-class v2 $secrets_class" >&7
 class_said=1
 
 # Miu's account runs pull request code in its fast checks, so it can call this
@@ -360,6 +371,11 @@ if held:
     refuse(f"it names CI secrets {sys.argv[5]}: {', '.join(held[:5])}")
 if extra:
     refuse(f"it names CI secrets its base branch's job does not: {', '.join(extra[:5])}")
+# GitHub's form for a job id, for every job: an id is written into notes and
+# reasons, so none may hold a line break or anything else.
+for job_id in jobs:
+    if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,99}", job_id):
+        refuse("a job id is not a letter or _ followed by letters, digits, - or _")
 for job_id, job in jobs.items():
     if not isinstance(job, dict):
         refuse(f"job {job_id} must be a mapping")
@@ -557,9 +573,9 @@ step_mark=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 [[ $step_mark =~ ^[0-9a-f]{12}$ ]] || die "not run: no random mark for Miu's own steps"
 export MIU_STEP_MARK=$step_mark
 # What the worker changed for the run is said only when no text of the run is withheld.
-export MIU_SECRETS_CLASS=$secrets_class
+export MIU_SECRETS_CLASS=$secrets_class MIU_NOTES="$config/notes.json"
 bounded 1200 python3 -I - "$root/$workflow" "$job" "$node_bin" "$run_mem_gb" "$run_cpus" "$@" <<'PREPARE'
-import os, re, subprocess, sys
+import json, os, re, subprocess, sys
 import yaml
 MARK = "Miu-" + os.environ["MIU_STEP_MARK"]
 # No memory cap here, unlike the policy: docker is started from here. The
@@ -658,12 +674,24 @@ if changed:
     with open(path + ".miu", "w", encoding="utf-8") as f:
         yaml.safe_dump(doc, f, sort_keys=False, allow_unicode=True, width=1 << 16)
     os.replace(path + ".miu", path)
+# Read back by this script, which writes each as one record (docker's output
+# from here must not reach Miu's records).
 if os.environ.get("MIU_SECRETS_CLASS") == "none":
-    for n in notes:
-        print(f"miu-ci-note {n}")
+    with open(os.environ["MIU_NOTES"], "w", encoding="utf-8") as f:
+        json.dump([n for n in notes if isinstance(n, str)], f)
 PREPARE
-unset MIU_STEP_MARK MIU_SECRETS_CLASS
-echo "miu-ci-mark Miu-$step_mark"
+unset MIU_STEP_MARK MIU_SECRETS_CLASS MIU_NOTES
+# Each note as one JSON string, so no text in it can start a line of its own.
+note_records() { python3 -I -c 'import json, sys
+for n in sys.argv[1:]:
+    print("miu-ci-note " + json.dumps(n))' "$@" >&7; }
+if [ -s "$config/notes.json" ]; then
+  python3 -I -c 'import json, sys
+for n in json.load(open(sys.argv[1], encoding="utf-8")):
+    if isinstance(n, str):
+        print("miu-ci-note " + json.dumps(n))' "$config/notes.json" >&7
+fi
+echo "miu-ci-mark Miu-$step_mark" >&7
 
 # The job's network. act puts a job on the host's own network unless told
 # otherwise, where it reaches every service on this server's loopback and every
@@ -696,7 +724,9 @@ SERVICES
 net=${MIU_CI_NET:-miu-ci}
 net_stamp=${MIU_CI_NET_STAMP:-/run/miu-ci-net/ok}
 if [ -n "$services" ]; then
-  if [ "$secrets_class" = none ]; then echo "miu-ci-note job $services has services, so it ran on this server's own network, not on $net (act gives such a job a network of its own)"; fi
+  if [ "$secrets_class" = none ]; then
+    note_records "job $services has services, so it ran on this server's own network, not on $net (act gives such a job a network of its own)"
+  fi
 else
   net_why="the CI network $net is not set up (root runs: systemctl restart miu-ci-net), so no job runs"
   [ -f "$net_stamp" ] && [ ! -L "$net_stamp" ] || die "refused: $net_why"
@@ -933,8 +963,10 @@ NO_NODE = "exec: \"node\": executable file not found in $PATH"
 # A step that prints the same error gives "docker exec cmd=[sh" and exit 1.
 # It counts as not run only when no step ran before it: no step started or
 # ended and no line of output came before the step that failed this way, all
-# five lines (the step start too) carry one job prefix and name one step, and
-# Sandbox kept the whole output (flags: shorter than its cap).
+# five lines (the step start too) carry one job prefix and name one step, no
+# other step failed before or after it, the closing line of the job ("Job
+# failed", same prefix) follows, and Sandbox kept the whole output (flags:
+# shorter than its cap).
 P = r"(\[[^\n]*\])\s+"
 NN = [re.compile(P + r"🐳\s+docker exec cmd=\[node "),
       re.compile(P + r"\|\s*OCI runtime exec failed: exec failed: .*exec: \"node\": executable file not found in \$PATH"),
@@ -943,6 +975,8 @@ NN = [re.compile(P + r"🐳\s+docker exec cmd=\[node "),
 STEP_RUN = re.compile(P + r"⭐\s+Run (?:Main|Pre) ")
 STEP_OF = re.compile(P + r"⭐\s+Run (Main|Pre) (.*?)\s*$")
 STEP_END = re.compile(P + r"(?:✅\s+Success|❌\s+Failure) - (?:Main|Pre|Post) ")
+ANY_FAILURE = re.compile(P + r"❌\s+Failure - ")
+JOB_FAILED = re.compile(P + r"🏁\s+Job failed\s*$")
 ACT_SETUP = re.compile(P + r"(?:🐳|☁)\s")
 OUTPUT = re.compile(P + r"\|")
 def no_node(c):
@@ -957,7 +991,11 @@ def no_node(c):
         start = STEP_OF.match(ls[j]) if j >= 0 else None
         if not start or {x.group(1) for x in m} != {start.group(1)} or (m[2].group(2), m[2].group(3)) != (start.group(2), start.group(3)):
             return False
-        return not any(STEP_RUN.match(l) or STEP_END.match(l) or OUTPUT.match(l) for l in ls[:j])
+        if any(STEP_RUN.match(l) or STEP_END.match(l) or OUTPUT.match(l) for l in ls[:j]):
+            return False
+        after = ls[i + 4:]
+        return not any(ANY_FAILURE.match(l) for l in after) and any(
+            (e := JOB_FAILED.match(l)) is not None and e.group(1) == start.group(1) for l in after)
     return False
 def cut(s):
     # Sandbox keeps the end of a long output: a value (or its Base64) cut
@@ -1028,31 +1066,34 @@ def walk(o, at=()):
     if isinstance(o, dict):
         return {(k if at in SCHEMA else safe(k)): walk(v, at + (k,)) for k, v in o.items()}
     return o
+# The result from Sandbox, as the one result record Miu reads: other lines
+# Sandbox wrote on stdout are dropped. A workflow Sandbox refused before act
+# ran says so in a record of its own (lib/sandboxci.mjs resultOf).
 for line in from_job:
     s = line.rstrip("\n")
+    if not s.startswith("{"):
+        continue
+    try:
+        o = json.loads(s)
+    except (ValueError, RecursionError):
+        continue
+    if not isinstance(o, dict):
+        continue
+    if o.get("code") == "ci_preflight_blocked" and not o.get("cells"):
+        out.write("miu-ci-preflight v2 sandbox\n")
     if QUIET:
-        try:
-            q = quiet_report(json.loads(s)) if s.startswith("{") else None
-        except (ValueError, RecursionError):
-            q = None
-        s = json.dumps(q) if q else ""
-    elif s.startswith("{"):
-        try:
-            o = json.loads(s)
-            w = walk(o)
-            if isinstance(o, dict) and isinstance(o.get("cells"), list) and isinstance(w, dict):
-                for c, wc in zip(o["cells"], w.get("cells") or []):
-                    if isinstance(c, dict) and isinstance(wc, dict):
-                        wc.update(flags(c.get("output")), miu_timed_out=timed_out(c))
-            s = json.dumps(w)
-        except (ValueError, RecursionError):
-            s = safe(s).replace("\n", " ")
-    else:
-        s = safe(s).replace("\n", " ")
-    if s.startswith("miu-ci-"):
-        s = "> " + s
-    if s:
-        out.write(s + "\n")
+        q = quiet_report(o)
+        if q:
+            out.write("miu-ci-result v2 " + json.dumps(q) + "\n")
+        continue
+    w = walk(o)
+    if isinstance(o.get("cells"), list) and isinstance(w, dict):
+        for c, wc in zip(o["cells"], w.get("cells") or []):
+            if isinstance(c, dict) and isinstance(wc, dict):
+                wc.update(flags(c.get("output")), miu_timed_out=timed_out(c))
+        # The cap Sandbox kept each output to: Miu tells a cut one by it.
+        w["miu_kept"] = KEPT
+    out.write("miu-ci-result v2 " + json.dumps(w) + "\n")
 '
 # Sandbox's errors: masked line by line as they arrive (a value never spans a
 # line, so the line not yet ended is the window carried to the next chunk),
@@ -1109,20 +1150,21 @@ sys.stderr.buffer.flush()
 rc=0
 # From here a job may run: before this line nothing of it did, so Miu may
 # show this script's own reasons (lib/sandboxci.mjs resultOf).
-echo "miu-ci-started"
+echo "miu-ci-started" >&7
+started=1
 # pipefail: the job's exit code, unless the masking itself failed.
 {
   if [ ${#secret_lines[@]} -gt 0 ]; then
-    printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3< <(secret_values) || rc=$?
+    printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3< <(secret_values) >&7 || rc=$?
   else
-    run_ci </dev/null | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3</dev/null || rc=$?
+    run_ci </dev/null | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3</dev/null >&7 || rc=$?
   fi
 } 2> >(python3 -I -c "$CANON$REDACT_ERR" "$secrets_class" 3< <(secret_values))
 # The errors' filter has written its tail before this script goes on.
 wait "$!" 2>/dev/null || true
 # This script's own watchdog stopped sb ci run (timeout: 124, or 137 after
 # KILL): a fixed timeout, in every class, never "not run".
-case $rc in 124|137) echo "miu-ci-timed-out" ;; esac
+case $rc in 124|137) echo "miu-ci-timed-out" >&7 ;; esac
 
 # The job's own test reports, as one line Miu reads (lib/sandboxci.mjs testsIn):
 # test counts and up to 50 failing tests. The job wrote these files, so
@@ -1130,7 +1172,7 @@ case $rc in 124|137) echo "miu-ci-timed-out" ;; esac
 # is a plain one of at most 32 MB, and XML with entities is not read.
 bounded 120 python3 -I -c "$CANON"'
 import sys
-exec(compile(sys.stdin.read(), "<tests>", "exec"))' "$root" "$secrets_class" 3< <(secret_values) <<'TESTS' || true
+exec(compile(sys.stdin.read(), "<tests>", "exec"))' "$root" "$secrets_class" 3< <(secret_values) >&7 <<'TESTS' || true
 import json, os, re, resource, stat, sys
 import xml.etree.ElementTree as ET
 import xml.parsers.expat

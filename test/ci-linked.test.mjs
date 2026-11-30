@@ -206,6 +206,8 @@ test('the failing tests the worker reads from the job\'s report are kept with th
 // ---- 6. the CI section of the result comment
 
 // Jobs whose worker said no CI secrets of Sandbox's own reached them, unless a test says otherwise.
+// The worker's one result record (bin/miu-sandbox-ci, lib/sandboxci.mjs reportIn).
+const resultIn = (stdout) => { const l = String(stdout).split('\n').filter((x) => x.startsWith('miu-ci-result v2 ')); assert.equal(l.length, 1, String(stdout).slice(0, 300)); return JSON.parse(l[0].slice(17)); };
 const rec = (over) => ({ repo: 'WPDevelopers/xspeed', pr: 696, sha: '96684089'.padEnd(40, '0'), at: 1, state: 'ready', jobs: [], ...over, jobs: (over?.jobs ?? []).map((j) => ({ ...('secrets' in j ? {} : { secrets: 'none' }), classV: 2, isolation: 'v1', ...j })) });
 const ENTRIES = () => [
   { label: 'Free', repo: 'WPDevelopers/xspeed', pr: 696, sha: '96684089'.padEnd(40, '0'), rec: rec({ jobs: [
@@ -703,7 +705,7 @@ test('a value Miu sent never leaves the worker: the run is class token, counts a
   assert.deepEqual(leaks(r.stdout + r.stderr), [], 'no six characters of it in a row');
   const t = sandboxci.testsIn(r.stdout);
   assert.deepEqual([t.failedCount, t.failed, t.withheld], [2, [], true]);
-  const cells = JSON.parse(r.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{'))).cells;
+  const cells = resultIn(r.stdout).cells;
   assert.deepEqual(Object.keys(cells[0]).sort(), ['cell', 'exit_code', 'miu_closed', 'miu_no_node', 'miu_timed_out', 'status']);
   assert.deepEqual(cells[0].miu_closed, ['failed']);
 });
@@ -833,7 +835,7 @@ test('a job that may get Sandbox\'s own CI secrets shows status and counts only:
 
 test('a run with no secrets class (a spool taken up after a crash, an older worker or record) is withheld', async () => {
   const spool = path.join(fs.mkdtempSync(path.join(tmp, 'spool-')), '0.spool');
-  fs.writeFileSync(`${spool}.out`, `miu-ci-tests {"total":3,"passed":2,"failedCount":1,"failed":[{"file":"t.php","name":"A::${CRED}","message":"${CRED}"}]}\n{"ok":false,"isolation":"v1","cells":[{"label":"a","status":"failed","exit_code":1,"output":"[t/a]   | ${CRED}\\n[t/a]   ❌  Failure - Main Unit [1s]\\n[t/a] 🏁  Job failed"}]}\n`);
+  fs.writeFileSync(`${spool}.out`, `miu-ci-tests {"total":3,"passed":2,"failedCount":1,"failed":[{"file":"t.php","name":"A::${CRED}","message":"${CRED}"}]}\nmiu-ci-result v2 {"ok":false,"isolation":"v1","cells":[{"label":"a","status":"failed","exit_code":1,"output":"[t/a]   | ${CRED}\\n[t/a]   ❌  Failure - Main Unit [1s]\\n[t/a] 🏁  Job failed"}]}\n`);
   fs.writeFileSync(`${spool}.err`, '');
   const r = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool });
   assert.equal(r.status, 1);
@@ -865,7 +867,7 @@ test('on a none run, Git\'s Base64 forms of an installation token, and Sandbox\'
     assert.ok(!out.includes(b64) && !out.includes(plain64), out.slice(0, 400));
   }
   assert.match(r.stderr, /sb: could not use \[secret removed\] or \[secret removed\]/);
-  const report = JSON.parse(r.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{')));
+  const report = resultIn(r.stdout);
   assert.equal(report.cells[0].exit_code, 1, 'a protocol key stays where Sandbox put it');
   assert.deepEqual(Object.keys(report.cells[0].matrix), ['[secret removed]', 'exit_code'], 'a data key is masked, a protocol name or not');
   assert.match(report.cells[0].output, /AUTHORIZATION: basic \[secret removed\]\n/);
@@ -981,7 +983,7 @@ test('a withheld run gives fixed words only: nothing of the job, Sandbox\'s erro
     const out = workerRun(s, 'miu-ci-secrets 0 repo=o/r allow=CI_DB_PASS\n', { '.github/workflows/test.yml': SANDBOX_WORKFLOW });
     assert.equal(out.stdout.split('\n')[0], 'miu-ci-secrets-class v2 sandbox', name);
     assert.ok(!out.stdout.includes(MARK) && !out.stderr.includes(MARK), `${name}: the worker's output: ${out.stdout.slice(0, 400)} ${out.stderr.slice(0, 200)}`);
-    const report = JSON.parse(out.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{')));
+    const report = resultIn(out.stdout);
     for (const c of report.cells ?? []) assert.deepEqual(Object.keys(c).sort(), ['cell', 'exit_code', 'miu_closed', 'miu_no_node', 'miu_timed_out', 'status'], name);
     assert.deepEqual(Object.keys(report).filter((k) => !['code', 'cells', 'isolation'].includes(k)), [], name);
     const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
@@ -1302,7 +1304,7 @@ test('a value split by any terminal control, 7-bit or 8-bit, never shows in any 
 
 test('Miu masks only; a field whose controls split a token is withheld whole', () => {
   const token = `ghs_${'A1b2C3d4'.repeat(4)}`;
-  const io = { stdout: `miu-ci-secrets-class v2 none\n{"ok":false,"isolation":"v1","cells":[{"label":"a","status":"failed","exit_code":1,"output":${JSON.stringify(`[t/a]   | ${token.slice(0, 12)}\u001b[31m${token.slice(12)}\n[t/a]   | plain \u001b[1mtext\n[t/a] 🏁  Job failed`)}}]}\n`, stderr: '' };
+  const io = { stdout: `miu-ci-secrets-class v2 none\nmiu-ci-result v2 {"ok":false,"isolation":"v1","cells":[{"label":"a","status":"failed","exit_code":1,"output":${JSON.stringify(`[t/a]   | ${token.slice(0, 12)}\u001b[31m${token.slice(12)}\n[t/a]   | plain \u001b[1mtext\n[t/a] 🏁  Job failed`)}}]}\n`, stderr: '' };
   const r = sandboxci.resultOf(io);
   assert.ok(!JSON.stringify(r).includes(token.slice(12)), JSON.stringify(r));
   assert.match(r.log, /\[withheld: unsafe terminal controls\]/, 'the output is withheld');
@@ -1381,7 +1383,7 @@ test('an installation token split by a control is withheld, from a pipe or a spo
   const tok = `ghs_${'A1b2C3d4'.repeat(4)}`;
   // 22 characters after ghs_: enough for ANY_TOKEN to take the first half alone.
   const output = `[t/a] ⭐ Run Main Unit\n[t/a]   | key ${tok.slice(0, 26)}\u001b[3\u00001m${tok.slice(26)}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`;
-  const stdout = `miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'a', status: 'failed', exit_code: 1, output }] })}\n`;
+  const stdout = `miu-ci-secrets-class v2 none\nmiu-ci-result v2 ${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'a', status: 'failed', exit_code: 1, output }] })}\n`;
   const spool = path.join(fs.mkdtempSync(path.join(tmp, 'spool-')), '0.spool');
   fs.writeFileSync(`${spool}.out`, stdout);
   fs.writeFileSync(`${spool}.err`, `sb: ${tok.slice(0, 26)}\u001b]0;x\u0007${tok.slice(26)}\n`);
@@ -1400,21 +1402,23 @@ test('a workspace path between two halves of a token becomes a placeholder, and 
   const output = `[t/a] ⭐ Run Main Unit\n[t/a]   | Error: ${tok.slice(0, 26)}/tmp/miu-ci.Ab12Cd/${tok.slice(26)}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`;
   assert.deepEqual(sandboxci.failureIn(output).lines, [`Error: ${tok.slice(0, 26)}…/${tok.slice(26)}`]);
   // Through resultOf: the cell output is masked first (ANY_TOKEN takes the first half), and the reason after.
-  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'a', status: 'failed', exit_code: 1, output }] })}\n`, stderr: '' });
+  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\nmiu-ci-result v2 ${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'a', status: 'failed', exit_code: 1, output }] })}\n`, stderr: '' });
   assert.ok(!JSON.stringify(r).includes(tok), JSON.stringify(r.failure));
   assert.deepEqual(r.failure.lines, [`Error: [secret removed]…/${tok.slice(26)}`]);
 });
 
-test('an output shorter than what Sandbox keeps was not cut: a lone startup error is the reason', needsYaml, () => {
+test('an output shorter than what Sandbox keeps was not cut: a lone startup error is shown with the failure', needsYaml, () => {
   const s = server({ cells: '[{"label":"a","status":"failed","exit_code":1,"output":"Error: cannot connect to the Docker daemon"}]' });
   const out = workerRun(s, 'miu-ci-secrets 0\n');
   const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
-  assert.match(r.notRun, /Error: cannot connect to the Docker daemon/);
+  // act started and exited 1 (round 14 M2): failed, with its whole output.
+  assert.equal(r.status, 1, JSON.stringify(r));
+  assert.match(r.out, /^Error: cannot connect to the Docker daemon$/m);
   // An output as long as Sandbox keeps (6000 characters here) may start mid-line: that line is withheld.
   const long = `the end of a line Sandbox cut\n${Array.from({ length: 300 }, (_, i) => `[t/a]   | line ${String(i).padStart(10, '0')}`).join('\n')}\n[t/a] 🏁  Job failed`;
   const cut = server({ cells: `[{"label":"a","status":"failed","exit_code":1,"output":${JSON.stringify(long)}}]` });
   const o = workerRun(cut, 'miu-ci-secrets 0\n');
-  const cell = JSON.parse(o.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{'))).cells[0];
+  const cell = resultIn(o.stdout).cells[0];
   assert.ok(long.length >= 6000);
   assert.ok(cell.output.startsWith('[cut off: the start of the kept output is withheld]\n[t/a]   | line'), cell.output.slice(0, 120));
 });
@@ -1439,7 +1443,7 @@ test('malformed JSON test rows are not counted; the report\'s own counts stand',
 });
 
 test('a withheld check keeps each job\'s outcome and exit code, passed or failed, for fast-checks.md', () => {
-  const quiet = (cells) => sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 sandbox\n${JSON.stringify({ cells })}\n`, stderr: '' });
+  const quiet = (cells) => sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 sandbox\nmiu-ci-result v2 ${JSON.stringify({ cells })}\n`, stderr: '' });
   const ok = quiet([{ cell: 0, status: 'passed', exit_code: 0, output: '[job] 🏁  Job succeeded' }, { cell: 1, status: 'passed', exit_code: 0, output: '[job] 🏁  Job succeeded' }]);
   assert.equal(ok.status, 0);
   assert.match(sandboxci.fastCheckOutput(ok), /\n- job 1 \(passed, exit 0\)\n- job 2 \(passed, exit 0\)$/);
@@ -1486,7 +1490,7 @@ test('M1: an output with both closing lines keeps both when withheld, so the out
   }
   // Miu's own withholding of an output keeps both too.
   const split = `${output}\n[t/a]   | ${GHS.slice(0, 24)}\u001b[1m${GHS.slice(24)}`;
-  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'a', status: 'failed', exit_code: 1, output: split }] })}\n`, stderr: '' });
+  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\nmiu-ci-result v2 ${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'a', status: 'failed', exit_code: 1, output: split }] })}\n`, stderr: '' });
   assert.equal(r.status, 1, 'from the flags Miu read off the output before masking it');
   assert.match(r.log, /\[withheld: unsafe terminal controls\]/);
 });
@@ -1500,7 +1504,7 @@ test('M2: a JSON test row whose status is not a string is skipped, and the rows 
 });
 
 test('M3: a withheld run that did not run keeps each job\'s outcome beside the reason in fast-checks.md', async () => {
-  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 sandbox\n${JSON.stringify({ cells: [{ cell: 0, status: 'passed', exit_code: 0, output: '[job] 🏁  Job succeeded' }, { cell: 1, status: 'other', exit_code: null, output: '' }] })}\n`, stderr: '' });
+  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 sandbox\nmiu-ci-result v2 ${JSON.stringify({ cells: [{ cell: 0, status: 'passed', exit_code: 0, output: '[job] 🏁  Job succeeded' }, { cell: 1, status: 'other', exit_code: null, output: '' }] })}\n`, stderr: '' });
   assert.equal(r.notRun, sandboxci.NOT_RUN.unfinished);
   assert.deepEqual(r.outcomes, [{ job: 1, status: 'passed', exit: 0 }, { job: 2, status: 'other', exit: null }]);
   const files = {};
@@ -1531,14 +1535,14 @@ test('S1-S3 on the withheld and legacy paths: fixed fields only, no masking, no 
     const report = JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: `a ${said}`, status: 'failed', exit_code: 1, error: said, output }] });
     const tests = `miu-ci-tests ${JSON.stringify({ total: 2, passed: 1, failedCount: 1, failed: [{ name: said, message: said }] })}`;
     for (const first of ['miu-ci-secrets-class v2 sandbox\n', 'miu-ci-secrets-class v2 token\n', '', 'miu-ci-secrets-class v2 bogus\n']) {
-      const r = sandboxci.resultOf({ stdout: `${first}${tests}\n${report}\n`, stderr: `sb: ${said}` });
+      const r = sandboxci.resultOf({ stdout: `${first}${tests}\nmiu-ci-result v2 ${report}\n`, stderr: `sb: ${said}` });
       assert.equal(r.status, 1, `${JSON.stringify(first)}: a coloured footer still closes the job`);
       assert.deepEqual(r.tests, { total: 2, passed: 1, failedCount: 1, failed: [], withheld: true });
       assert.deepEqual(noPiece(JSON.stringify(r)), [], JSON.stringify(r).slice(0, 300));
       assert.ok(!JSON.stringify(r).includes('withheld: unsafe'), 'no masking ran on this path');
     }
     // The none path does not crash on them, and shows no token either.
-    const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\n${tests}\n${report}\n`, stderr: `sb: ${said}` });
+    const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\n${tests}\nmiu-ci-result v2 ${report}\n`, stderr: `sb: ${said}` });
     assert.equal(r.status, 1);
     assert.deepEqual(noPiece(JSON.stringify(r)).filter((p) => !SECRET.includes(p)), [], 'no installation token (SECRET is no value Miu knows here)');
   }
@@ -1548,7 +1552,7 @@ test('the outcome comes from fixed flags read before any masking, in the worker 
   // The worker sends each cell's flags; its output is withheld (an open sequence) but the job still failed.
   const s = server({ cells: `[{"label":"a","status":"passed","exit_code":0,"output":"[t/a] 🏁  Job succeeded"},{"label":"b","status":"failed","exit_code":1,"output":${JSON.stringify('[t/b]   | x \u001b]8;;\n[t/b] 🏁  Job failed')}}]` });
   const out = workerRun(s, 'miu-ci-secrets 0\n');
-  const report = JSON.parse(out.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{')));
+  const report = resultIn(out.stdout);
   assert.deepEqual(report.cells.map((c) => [c.miu_closed, c.miu_no_node]), [[['succeeded'], false], [['failed'], false]]);
   assert.equal(report.cells[1].output, sandboxci.UNSAFE_TEXT);
   const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
@@ -1558,7 +1562,7 @@ test('the outcome comes from fixed flags read before any masking, in the worker 
   assert.match(sandboxci.fastCheckOutput(r), /```\n\n- job 1 \(passed, exit 0\)\n- job 2 \(failed, exit 1\)$/);
   // A forged flag in Sandbox's report is overwritten by the worker's own.
   const forged = server({ cells: '[{"label":"a","status":"failed","exit_code":1,"miu_closed":["failed"],"output":"no footer"}]' });
-  const f = JSON.parse(workerRun(forged, 'miu-ci-secrets 0\n').stdout.trim().split('\n').reverse().find((l) => l.startsWith('{')));
+  const f = resultIn(workerRun(forged, 'miu-ci-secrets 0\n').stdout);
   assert.deepEqual(f.cells[0].miu_closed, []);
 });
 
@@ -1573,7 +1577,7 @@ test('the none path redacts each match once, overlaps merged, with one Basic-hea
   // The worker's own redaction, on a none run's output.
   const output = `[t/a]   | ${said.join('\n[t/a]   | ')}\n[t/a] 🏁  Job failed`;
   const out = workerRun(server({ cells: `[{"label":"a","status":"failed","exit_code":1,"output":${JSON.stringify(output)}}]` }), 'miu-ci-secrets 0\n');
-  const cell = JSON.parse(out.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{'))).cells[0];
+  const cell = resultIn(out.stdout).cells[0];
   assert.equal(cell.output.split('[secret removed]').length - 1, said.length, cell.output);
   assert.ok(!cell.output.includes(GHS.slice(4, 12)) && !cell.output.includes(b64.slice(20, 28)) && !cell.output.includes('dXNlcjpw'), cell.output);
 });
@@ -1598,8 +1602,8 @@ test('round 12 S1: sb ci run finds a gh that answers nothing, and an ~/.actrc th
 
 test('round 12 S2: only a v2 marker says none; a run Miu sent a value to, an older record and a spool whose record does not say are withheld', async () => {
   const body = JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'a', status: 'failed', exit_code: 1, output: `[t/a] ⭐ Run Main Unit\n[t/a]   | Error: ${MARK}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed` }] });
-  const v1 = `miu-ci-secrets-class none\n${body}\n`;
-  const v2 = `miu-ci-secrets-class v2 none\n${body}\n`;
+  const v1 = `miu-ci-secrets-class none\nmiu-ci-result v2 ${body}\n`;
+  const v2 = `miu-ci-secrets-class v2 none\nmiu-ci-result v2 ${body}\n`;
   assert.equal(sandboxci.secretsClassIn(v1), 'unknown');
   for (const [r, cls] of [[sandboxci.resultOf({ stdout: v1, stderr: '' }), 'unknown'], [sandboxci.resultOf({ stdout: v2, stderr: '' }, null, { sent: true }), 'token']]) {
     assert.deepEqual([r.secrets, r.withheld, r.status], [cls, true, 1]);
@@ -1639,7 +1643,7 @@ test('round 12 M1: the worker reads no node from act\'s own lines only, and Sand
   ]).replaceAll("'", '\\u0027');
   for (const header of ['miu-ci-secrets 0\n', `miu-ci-secrets 1\nGITHUB_TOKEN=${GHS}\n`]) {
     const out = workerRun(server({ cells }), header);
-    const report = JSON.parse(out.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{')));
+    const report = resultIn(out.stdout);
     assert.deepEqual(report.cells.map((c) => [c.miu_no_node, c.miu_timed_out]), [[true, false], [false, false], [false, false], [false, true]], header);
     const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr }, null, { sent: header !== 'miu-ci-secrets 0\n' });
     assert.deepEqual([r.notRun, r.status, r.timedOut], [undefined, 1, true], header);
@@ -1689,11 +1693,11 @@ test('round 13 item 1: text only with the Sandbox result\'s isolation v1, kept i
 });
 
 test('round 13 item 1: a run in which nothing ran keeps its own words; one that started and gave no result is withheld', async () => {
-  const refused = sandboxci.resultOf({ stdout: 'miu-ci-secrets-class v2 none\n', stderr: 'refused: a symbolic link under .github\n' });
+  const refused = sandboxci.resultOf({ stdout: 'miu-ci-secrets-class v2 none\nmiu-ci-preflight v2 worker\n', stderr: 'refused: a symbolic link under .github\n' });
   assert.deepEqual([refused.notRun, refused.secrets, refused.isolation], ['refused: a symbolic link under .github', 'none', 'nothing-ran']);
   const miu = await throughMiu(refused);
   assert.deepEqual([miu.raw.jobs[0].status, miu.view.jobs[0].reason], ['not_run', 'refused: a symbolic link under .github']);
-  const preflight = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\nmiu-ci-started\n${JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: ['act.x'] } })}\n`, stderr: '' });
+  const preflight = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\nmiu-ci-started\nmiu-ci-preflight v2 sandbox\nmiu-ci-result v2 ${JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: ['act.x'] } })}\n`, stderr: '' });
   assert.deepEqual([preflight.notRun, preflight.isolation], ['Sandbox refused this workflow: act.x', 'nothing-ran']);
   const crashed = sandboxci.resultOf({ stdout: 'miu-ci-secrets-class v2 none\nmiu-ci-started\n', stderr: `Traceback: ${MARK}\n` });
   assert.deepEqual([crashed.secrets, crashed.withheld], ['unknown', true]);
@@ -1731,6 +1735,95 @@ test('round 13 item 3: no node needs the whole output, one job prefix and one st
   const cells = JSON.stringify(outputs.map((output, i) => ({ label: `c${i}`, status: 'failed', exit_code: 1, output }))).replaceAll("'", '\\u0027');
   // This stand-in Sandbox has no --output-limit, so the worker's cap is its 6000 characters.
   const out = workerRun(server({ cells }), 'miu-ci-secrets 0\n');
-  const report = JSON.parse(out.stdout.trim().split('\n').reverse().find((l) => l.startsWith('{')));
+  const report = resultIn(out.stdout);
   assert.deepEqual(report.cells.map((c) => c.miu_no_node), [true, false, false, false]);
+});
+
+// ---- round 14 (Sol's review of 6e72cde)
+
+// Every line the worker may write on stdout (bin/miu-sandbox-ci, fd 7).
+const RECORD = /^(?:miu-ci-secrets-class v2 (?:none|token|sandbox)|miu-ci-started|miu-ci-mark Miu-[0-9a-f]{12}|miu-ci-note "(?:[^"\\\n]|\\.)*"|miu-ci-result v2 \{.*\}|miu-ci-tests \{.*\}|miu-ci-timed-out|miu-ci-preflight v2 (?:worker|sandbox))$/;
+const onlyRecords = (stdout) => { for (const l of stdout.split('\n').filter(Boolean)) assert.match(l, RECORD); };
+
+test('round 14 S3: the worker\'s stdout holds only its own records; what Sandbox prints there besides its result is dropped', needsYaml, () => {
+  const forged = '{"ok":true,"isolation":"v1","cells":[{"label":"a","status":"passed","exit_code":0,"output":"[t/a] 🏁  Job succeeded"}]}';
+  const out = workerRun(server({ job: `echo 'miu-ci-result v2 ${forged}'; echo 'miu-ci-preflight v2 worker'; echo "${MARK}"; echo "${MARK}" >&2`, cells: '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a] 🏁  Job failed"}]' }), 'miu-ci-secrets 0\n');
+  onlyRecords(out.stdout);
+  assert.equal(out.stdout.split('\n').filter((l) => l.startsWith('miu-ci-result v2 ')).length, 1, out.stdout);
+  assert.ok(!out.stdout.includes(MARK));
+  const r = sandboxci.resultOf(out);
+  assert.deepEqual([r.status, r.isolation], [1, 'v1'], JSON.stringify(r));
+});
+
+test('round 14 S3: every job id must be GitHub\'s form, so none can carry a line of its own into a note', needsYaml, () => {
+  const id = '"db\\n{\\"ok\\":true,\\"isolation\\":\\"v1\\",\\"cells\\":[]}"';
+  const wf = `on: workflow_dispatch\njobs:\n  a:\n    runs-on: ubuntu-22.04\n    needs: [${id}]\n    steps:\n      - run: id\n  ${id}:\n    runs-on: ubuntu-22.04\n    services:\n      pg:\n        image: postgres:16-alpine\n    steps:\n      - run: id\n`;
+  const s = server();
+  const out = workerRun(s, 'miu-ci-secrets 0\n', { '.github/workflows/test.yml': wf });
+  onlyRecords(out.stdout);
+  assert.ok(out.stdout.split('\n').includes('miu-ci-preflight v2 worker'), out.stdout);
+  const r = sandboxci.resultOf(out);
+  assert.match(r.notRun, /a job id is not a letter or _ followed by letters, digits, - or _/);
+  assert.deepEqual([r.isolation, r.status], ['nothing-ran', undefined]);
+  // A job id in GitHub's form: its note is one JSON string.
+  const ok = workerRun(s, 'miu-ci-secrets 0\n', { '.github/workflows/test.yml': wf.replaceAll(id, 'db') });
+  onlyRecords(ok.stdout);
+  const notes = ok.stdout.split('\n').filter((l) => l.startsWith('miu-ci-note ')).map((l) => JSON.parse(l.slice(12)));
+  assert.equal(notes.length, 1, ok.stdout);
+  assert.match(notes[0], /^job db has services, so it ran on this server's own network/);
+  assert.match(sandboxci.resultOf(ok).log, /^Note: job db has services/);
+});
+
+test('round 14 S3: the watchdog\'s timeout wins over a result; a bare JSON line or two results are no result', () => {
+  const body = JSON.stringify({ ok: true, isolation: 'v1', cells: [{ label: 'a', status: 'passed', exit_code: 0, output: '[t/a] 🏁  Job succeeded' }] });
+  const head = 'miu-ci-secrets-class v2 none\nmiu-ci-started\n';
+  const late = sandboxci.resultOf({ stdout: `${head}miu-ci-result v2 ${body}\nmiu-ci-timed-out\n`, stderr: '' });
+  assert.deepEqual([late.status, late.timedOut, late.out], [1, true, `${sandboxci.TIMED_OUT}\n`]);
+  for (const stdout of [`${head}${body}\n`, `${head}miu-ci-result v2 ${body}\nmiu-ci-result v2 ${body}\n`]) {
+    const r = sandboxci.resultOf({ stdout, stderr: '' });
+    assert.deepEqual([r.status, r.secrets, r.withheld], [undefined, 'unknown', true], stdout);
+  }
+});
+
+test('round 14 S4: only the worker\'s refusal record says nothing ran; anything else without a result is withheld, Sandbox\'s errors with it', async () => {
+  for (const stdout of [
+    'miu-ci-secrets-class v2 none\n',
+    'miu-ci-secrets-class v2 none\nmiu-ci-started\nmiu-ci-preflight v2 worker\n',
+    `miu-ci-secrets-class v2 none\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: [MARK] } })}\n`,
+    `miu-ci-secrets-class v2 none\nmiu-ci-preflight v2 sandbox\n`,
+    'miu-ci-secrets-class v2 none\n{"ok":false,"code":"ci_preflight_blocked","cells":[]}\n',
+  ]) {
+    const r = sandboxci.resultOf({ stdout, stderr: `refused: ${MARK}\n` });
+    assert.deepEqual([r.secrets, r.withheld, r.isolation], ['unknown', true, null], stdout);
+    assert.ok(!JSON.stringify(r).includes(MARK), JSON.stringify(r));
+  }
+  // A spool a worker before round 14 wrote, taken up after a restart.
+  const legacy = () => {
+    const spool = path.join(fs.mkdtempSync(path.join(tmp, 'spool-')), '0.spool');
+    fs.writeFileSync(`${spool}.out`, `miu-ci-secrets-class v2 none\nmiu-ci-started\n{"ok":false,"isolation":"v1","cells":[{"label":"a","status":"failed","exit_code":1,"output":"[t/a]   | ${MARK}\\n[t/a] 🏁  Job failed"}]}\n`);
+    fs.writeFileSync(`${spool}.err`, `${MARK}\n`);
+    return spool;
+  };
+  assert.equal(sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool: legacy(), sent: false }), null, 'nothing to take up: it runs again');
+  const r = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: true, isLive: () => false, spool: legacy(), sent: false });
+  assert.deepEqual([r.secrets, r.withheld], ['unknown', true]);
+  assert.ok(!JSON.stringify(r).includes(MARK), JSON.stringify(r));
+});
+
+test('round 14 M2: no node is not run only from a whole trace with no other failure and the job closed as failed; a flag is read again', () => {
+  const first = fs.readFileSync(new URL('./fixtures/ci-report/act-nonode-first.txt', import.meta.url), 'utf8');
+  const res = (output, extra = {}, kept = 6000) => sandboxci.resultOf({ stdout: `miu-ci-secrets-class v2 none\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, isolation: 'v1', miu_kept: kept, cells: [{ label: 'a', status: 'failed', exit_code: 1, output, ...extra }] })}\n`, stderr: '' });
+  assert.match(res(first).notRun ?? '', /act runs a JavaScript action/, 'the act trace itself');
+  const failAfter = first.replace('[nonode.yml/first] ⭐ Run Complete job', '[nonode.yml/first]   ❌  Failure - Post Cache Composer [1s]\n[nonode.yml/first] ⭐ Run Complete job');
+  assert.notEqual(failAfter, first);
+  for (const [name, output, extra, kept] of [
+    ['another step failed after it', failAfter],
+    ['the job did not close', first.replace(/^.*🏁.*$/mu, '')],
+    ['no cap said, so it may be cut', first, {}, null],
+    ['as long as the cap', first, {}, first.length],
+    ['a flag the trace does not bear out', '[t/a] ⭐ Run Main Unit\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', { miu_closed: ['failed'], miu_no_node: true }],
+  ]) {
+    const r = res(output, extra, kept === undefined ? 6000 : kept);
+    assert.deepEqual([r.status, r.notRun], [1, undefined], name);
+  }
 });
