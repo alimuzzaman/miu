@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="unit" tests="8415" assertions="188806" errors="0" warnings="0" failures="1" skipped="63" time="0">
+    <testcase name="test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete" class="XSpeed\Tests\Unit\PurgeAssetsInvalidatesPagesTest" classname="XSpeed.Tests.Unit.PurgeAssetsInvalidatesPagesTest" file="__ROOT__/tests/Unit/PurgeAssetsInvalidatesPagesTest.php" line="1" assertions="1" time="0.01">
+      <failure type="PHPUnit\Framework\ExpectationFailedException">XSpeed\Tests\Unit\PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete
+Failed asserting that file "/tmp/xspeed-tests-aacc0c6f1565/xspeed-tests/wp-content/cache/xspeed/example.test/71860c77c6745379b0d44304d66b6a13.html" exists.
+
+__ROOT__/tests/Unit/PurgeAssetsInvalidatesPagesTest.php:294
+</failure>
+    </testcase>
+    <testcase name="test_a_passing_one" class="XSpeed\Tests\Unit\PassingTest" classname="XSpeed.Tests.Unit.PassingTest" file="__ROOT__/tests/Unit/PassingTest.php" line="1" assertions="1" time="0.01"/>
+  </testsuite>
+</testsuites>

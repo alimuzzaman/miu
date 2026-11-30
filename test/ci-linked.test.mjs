@@ -511,3 +511,130 @@ test('a container job trusts its workspace for git first, as actions/checkout do
   assert.equal(fs.readFileSync(path.join(home, '.gitconfig'), 'utf8'), '[safe]\n\tdirectory = /tmp/miu-ci.abc\n');
   assert.equal(steps[1].uses, 'actions/checkout@v4', 'then the job as it was');
 });
+
+// ---- the CI report reads like a failure, not a name (Free #831 and Pro #315, 2026-11-30)
+// Fixtures: test/fixtures/ci-report. The JUnit files are what PHPUnit 9.6 writes
+// for the failures each run of #831 printed (Miu keeps the log, not the report);
+// the Pro log is #315's PHP 8.3 job, cut to its failing step.
+const FIX = fileURLToPath(new URL('./fixtures/ci-report/', import.meta.url));
+const fixture = (f) => fs.readFileSync(path.join(FIX, f), 'utf8');
+const phpJob = (php, extra) => ({ label: `CI: php (${php})`, workflow: '.github/workflows/ci.yml', job: 'php', matrix: { php }, status: 'failed', ...extra });
+async function junitTests(xml) {
+  const s = server({ cells: '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a]   ❌  Failure - Main PHPUnit (unit suite)\\n[t/a] 🏁  Job failed"}]', job: `${writes({ '0.xml': xml })}\nsed -i.bak "s#__ROOT__#$project#g" "$project/.miu-ci-reports/0.xml"` });
+  const r = await sandboxci.runSandboxCi(check(), prRepo({ '.github/workflows/test.yml': VITEST }), s.env);
+  assert.equal(r.status, 1, JSON.stringify(r));
+  return r.tests;
+}
+
+test('a PHPUnit failure shows its assertion and where it failed, not the test\'s name again', needsYaml, async () => {
+  const t83 = await junitTests(fixture('xspeed-831-php83.junit.xml'));
+  assert.equal(t83.failedCount, 1);
+  const [f] = t83.failed;
+  assert.equal(f.file, 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php');
+  assert.equal(f.at, 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php:294');
+  assert.match(f.message, /^Failed asserting that file "\/tmp\/xspeed-tests-\w+\/xspeed-tests\/wp-content\/cache\/xspeed\/example\.test\/71860c77c6745379b0d44304d66b6a13\.html" exists\.$/);
+  assert.doesNotMatch(f.message, /::test_/, 'PHPUnit\'s first body line, the name, is not the message');
+  const t74 = await junitTests(fixture('xspeed-831-php74.junit.xml'));
+  assert.equal(t74.failed.length, 8);
+  assert.equal(t74.failed[0].message, 'Failed asserting that 0.0 is greater than 40.');
+  assert.equal(t74.failed[0].at, 'tests/Unit/Modules/CloudflareEdgeRulesModuleTest.php:1911', 'phpvfscomposer:// frames are not the test\'s');
+  assert.equal(t74.failed[1].message, 'Reads before the floor is known sent more than the counter read.\nFailed asserting that 0 is identical to 1.', 'the test\'s own one-line message, then PHPUnit\'s');
+  const t85 = await junitTests(fixture('xspeed-831-php85.junit.xml'));
+  assert.equal(t85.failed[0].message, 'Failed asserting that null is of type "array".', 'a dump before the assertion is left out');
+  assert.equal(t85.failed[0].at, 'tests/Unit/ObjectCacheTopologyTest.php:601');
+});
+
+test('an expected/actual diff and Vitest\'s and Jest\'s JUnit come through the same way', needsYaml, async () => {
+  const x = (body, attr = '') => `<testcase name="test_x" class="A\\BTest" classname="A.BTest" file="__ROOT__/tests/BTest.php"><failure${attr ? ` message="${attr}"` : ''} type="T">${body}</failure></testcase>`;
+  const xml = `<testsuites><testsuite>${[
+    x("A\\BTest::test_x\nFailed asserting that two strings are identical.\n--- Expected\n+++ Actual\n@@ @@\n-'cached'\n+'bypass'\n\n__ROOT__/tests/BTest.php:41\n"),
+    '<testcase classname="tests-js/nav.test.ts" name="nav &gt; opens the panel" time="0.01"><failure message="expected 1 to be 2 // Object.is equality" type="AssertionError">AssertionError: expected 1 to be 2 // Object.is equality\n\n- Expected\n+ Received\n\n- 2\n+ 1\n\n ❯ tests-js/nav.test.ts:12:5\n</failure></testcase>',
+    '<testcase classname="t" name="adds" time="0.01"><failure message="Error: expect(received).toBe(expected)">Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 2\nReceived: 1\n    at Object.&lt;anonymous&gt; (__ROOT__/src/add.test.js:5:13)\n    at __ROOT__/node_modules/jest-circus/build/x.js:1:1</failure></testcase>',
+  ].join('')}</testsuite></testsuites>`;
+  const t = await junitTests(xml);
+  assert.deepEqual(t.failed.map((f) => [f.message, f.at]), [
+    ["Failed asserting that two strings are identical.\n-'cached'\n+'bypass'", 'tests/BTest.php:41'],
+    ['AssertionError: expected 1 to be 2 // Object.is equality\n- 2\n+ 1', 'tests-js/nav.test.ts:12'],
+    ['Error: expect(received).toBe(expected) // Object.is equality\nExpected: 2\nReceived: 1', 'src/add.test.js:5'],
+  ]);
+});
+
+test('the same failing test across the PHP matrix is listed once, with the versions it failed on', async () => {
+  const { ciBlock } = await cicomment();
+  const purge = { file: 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php', name: 'XSpeed.Tests.Unit.PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete', message: 'Failed asserting that file "/tmp/xspeed-tests-1/x.html" exists.', at: 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php:294' };
+  const floor = { file: 'tests/Unit/ObjectCacheDeferredGenerationTest.php', name: 'XSpeed.Tests.Unit.ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database', message: 'Failed asserting that false is true.', at: 'tests/Unit/ObjectCacheDeferredGenerationTest.php:122' };
+  const jobs = [
+    phpJob('7.4', { tests: { total: 8415, passed: 8329, failedCount: 2, failed: [floor, { ...purge, message: 'Failed asserting that file "/tmp/xspeed-tests-2/x.html" exists.' }] } }),
+    phpJob('8.3', { tests: { total: 8415, passed: 8351, failedCount: 1, failed: [purge] } }),
+    phpJob('8.5', { tests: { total: 8415, passed: 8349, failedCount: 1, failed: [purge] } }),
+    { label: 'CI: JS — Vitest + tsc + Vite', workflow: '.github/workflows/ci.yml', job: 'js', matrix: null, status: 'passed', tests: { total: 849, passed: 849, failedCount: 0, failed: [] } },
+  ];
+  const { text } = ciBlock([{ label: 'Free', repo: 'WPDevelopers/xspeed', pr: 831, sha: SHA, rec: rec({ pr: 831, sha: SHA, jobs }) }]);
+  assert.equal(text.split('PurgeAssetsInvalidatesPagesTest::test_purges').length, 2, text);
+  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-2\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS/m);
+  assert.doesNotMatch(text, /XSpeed\.Tests/);
+});
+
+test('a failed job with no test report says which step failed and why, from its log', async () => {
+  assert.equal(typeof sandboxci.failureIn, 'function');
+  const pro = sandboxci.failureIn(fixture('xspeed-pro-315-php83.act.txt'));
+  assert.deepEqual(pro, { step: 'PHPUnit (unit suite)', exit: 2, lines: [
+    'Tests: 4015, Assertions: 10649, Errors: 19, Skipped: 207.',
+    '1) CloudflareApoEdgeRulesTest::test_turning_apo_on_removes_a_live_edge_rule_and_keeps_tiered_cache: fopen(/tmp/xspeed/tests/Fixtures/EdgeLockDatabase.php): Failed to open stream: No such file or directory',
+  ] });
+  const act = (step, out, exit = 1) => [`[CI/x] ⭐ Run Main ${step}`, ...out.map((l) => `[CI/x]   | ${l}`), `[CI/x]   ❌  Failure - Main ${step} [2s]`, `[CI/x] exitcode '${exit}': failure`, '[CI/x] ⭐ Run Main Miu: keep the test reports', '[CI/x]   ❌  Failure - Main Miu: keep the test reports [1ms]', '[CI/x] 🏁  Job failed'].join('\n');
+  const cases = [
+    [act('Install Composer dependencies', ['Loading composer repositories with package information', 'Your requirements could not be resolved to an installable set of packages.', '', '  Problem 1', '    - Root composer.json requires php ^8.1 but your php version (7.4.33) does not satisfy that requirement.'], 2),
+      ['Composer: Your requirements could not be resolved to an installable set of packages.', '- Root composer.json requires php ^8.1 but your php version (7.4.33) does not satisfy that requirement.']],
+    [act('Install', ['  Problem 1', '    - Root composer.json requires PHP extension ext-redis * but it is missing from your system. Install or enable PHP\'s redis extension.', 'Your lock file does not contain a compatible set of packages.']),
+      ['Missing PHP extension: Root composer.json requires PHP extension ext-redis * but it is missing from your system. Install or enable PHP\'s redis extension.']],
+    [act('PHPUnit', ['PHP Fatal error:  Uncaught Error: Class "Redis" not found in /tmp/miu-ci.Ab12/src/Cache.php:12', 'Stack trace:', '#0 {main}', '  thrown in /tmp/miu-ci.Ab12/src/Cache.php on line 12'], 255),
+      ['PHP Fatal error:  Uncaught Error: Class "Redis" not found in src/Cache.php:12']],
+    [act('Lint', ['Parse error: syntax error, unexpected token "}" in src/A.php on line 9']), ['PHP Parse error: syntax error, unexpected token "}" in src/A.php on line 9']],
+    [act('PHPUnit', ['PHP Fatal error:  Allowed memory size of 134217728 bytes exhausted (tried to allocate 20480 bytes) in vendor/x.php on line 3'], 255),
+      ['Out of memory: PHP Fatal error:  Allowed memory size of 134217728 bytes exhausted (tried to allocate 20480 bytes) in vendor/x.php on line 3']],
+    [act('Build', ['FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory']), ['Out of memory: FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory']],
+    [act('Build', ['webpack 5'], 137), ['Killed (exit 137): most often out of memory']],
+    [act('E2E', ['Error: page.goto: Timeout 30000ms exceeded.', 'Test timed out after 30000ms']), ['Timed out: Test timed out after 30000ms']],
+    [act('Typecheck', ['src/a.ts(3,7): error TS2322: Type \'string\' is not assignable to type \'number\'.']), ['src/a.ts(3,7): error TS2322: Type \'string\' is not assignable to type \'number\'.']],
+    [act('Vitest', [' FAIL  tests-js/nav.test.ts > nav > opens', ' Test Files  1 failed | 106 passed (107)', '      Tests  1 failed | 848 passed (849)']), ['Test Files  1 failed | 106 passed (107)', 'FAIL  tests-js/nav.test.ts > nav > opens']],
+    [act('Check', ['checking...', 'ERROR: the bundle is out of date', 'done']), ['ERROR: the bundle is out of date']],
+  ];
+  for (const [log, lines] of cases) assert.deepEqual(sandboxci.failureIn(log).lines, lines, log);
+  assert.equal(sandboxci.failureIn(cases[0][0]).step, 'Install Composer dependencies', 'Miu\'s own step after it is not the one that failed');
+  assert.equal(sandboxci.failureIn(cases[0][0]).exit, 2);
+  assert.equal(sandboxci.failureIn('[CI/x] 🏁  Job succeeded'), null);
+});
+
+test('the comment says why: the failed step and its reason, once for runs that failed the same way', async () => {
+  const { ciBlock } = await cicomment();
+  const failure = sandboxci.failureIn(fixture('xspeed-pro-315-php83.act.txt'));
+  const failure85 = sandboxci.failureIn(fixture('xspeed-pro-315-php83.act.txt').replaceAll('PHP 8.3', 'PHP 8.5'));
+  const jobs = [phpJob('7.4', { status: 'passed', tests: null }), phpJob('8.3', { tests: null, failure }), phpJob('8.5', { tests: null, failure: failure85 }), { label: 'CI: JS — tsc + Vite build', workflow: '.github/workflows/ci.yml', job: 'js', status: 'passed' }];
+  const { text } = ciBlock([{ label: 'Pro', repo: 'WPDevelopers/xspeed-pro', pr: 315, sha: SHA, rec: rec({ repo: 'WPDevelopers/xspeed-pro', pr: 315, sha: SHA, jobs }) }]);
+  assert.doesNotMatch(text, /No test report names/);
+  assert.match(text, /^- ❌ CI: php \(8\.3\): failed at step `PHPUnit \(unit suite\)` \(exit 2\)\n- ❌ CI: php \(8\.5\): failed at step `PHPUnit \(unit suite\)` \(exit 2\)\n  - Step `PHPUnit \(unit suite\)` \(exit 2\) \(php 8\.3, 8\.5\):\n    - `Tests: 4015, Assertions: 10649, Errors: 19, Skipped: 207\.`\n    - `1\) CloudflareApoEdgeRulesTest::test_turning_apo_on_removes_a_live_edge_rule_and_keeps_tiered_cache: fopen\(\/tmp\/xspeed\/tests\/Fixtures\/EdgeLockDatabase\.php\): Failed to open stream: No such file or directory`\n- ✅ CI: JS/m);
+  // One run alone: the reason under it; no reason at all: the dashboard pointer, as before.
+  const one = ciBlock([{ label: 'Pro', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [phpJob('8.3', { failure }), { label: 'js', status: 'failed' }] }) }]).text;
+  assert.match(one, /- ❌ CI: php \(8\.3\): failed at step `PHPUnit \(unit suite\)` \(exit 2\)\n  - `Tests: 4015/);
+  assert.match(one, /- ❌ js: failed\n  - No test report names the failing tests; the job's log is on the dashboard's CI tab\./);
+});
+
+test('the reason and where a test failed are kept with the job, scrubbed', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'ci-'));
+  const c = ci.createCi({ dir, now: () => 1000, prCiFor: () => [{ workflow: '.github/workflows/ci.yml' }], parse: (files) => files.map((f) => ({ path: f.path, doc: JSON.parse(f.text) })),
+    prepare: async () => ({ gitDir: '/bare', workflows: [{ path: '.github/workflows/ci.yml', text: JSON.stringify({ on: { workflow_dispatch: {} }, jobs: { js: ubuntu() } }) }] }),
+    runJob: async () => ({ status: 1, out: 'x', tests: { total: 2, passed: 1, failedCount: 1, failed: [{ file: 'a.php', name: 'A::b', message: 'boom\n-1\n+2', at: 'a.php:3' }] }, failure: { step: 'PHPUnit', exit: 1, lines: ['boom here', 42] } }),
+    scrub: (t) => t.replace('boom', '[scrubbed]') });
+  c.ensure('o/r', 1, SHA); await settle(); await settle();
+  const j = c.view(c.get('o/r', 1, SHA)).jobs[0];
+  assert.deepEqual(j.tests.failed, [{ file: 'a.php', name: 'A::b', message: '[scrubbed]\n-1\n+2', at: 'a.php:3' }]);
+  assert.deepEqual(j.failure, { step: 'PHPUnit', exit: 1, lines: ['[scrubbed] here'] });
+});
+
+test('the worker\'s result carries the failed step\'s reason from the job\'s log', needsYaml, async () => {
+  const s = server({ cells: '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a] ⭐ Run Main Install\\n[t/a]   | Your requirements could not be resolved to an installable set of packages.\\n[t/a]   ❌  Failure - Main Install [1s]\\n[t/a] 🏁  Job failed"}]' });
+  const r = await sandboxci.runSandboxCi(check(), prRepo({ '.github/workflows/test.yml': VITEST }), s.env);
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.failure, { step: 'Install', exit: null, lines: ['Composer: Your requirements could not be resolved to an installable set of packages.'] });
+});

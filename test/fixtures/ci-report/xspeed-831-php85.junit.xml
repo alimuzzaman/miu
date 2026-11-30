@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="unit" tests="8415" assertions="188802" errors="0" warnings="0" failures="3" skipped="63" time="0">
+    <testcase name="test_on_cluster_an_extension_attaches_with_the_hash_tagged_salt" class="XSpeed\Tests\Unit\ObjectCacheTopologyTest" classname="XSpeed.Tests.Unit.ObjectCacheTopologyTest" file="__ROOT__/tests/Unit/ObjectCacheTopologyTest.php" line="1" assertions="1" time="0.01">
+      <failure type="PHPUnit\Framework\ExpectationFailedException">XSpeed\Tests\Unit\ObjectCacheTopologyTest::test_on_cluster_an_extension_attaches_with_the_hash_tagged_salt
+runner output: 
+Deprecated: Method ReflectionMethod::setAccessible() is deprecated since 8.5, as it has no effect since PHP 8.1 in __ROOT__/tests/Support/object-cache-topology-runner.php on line 119
+{"connect_ms":3.2,"persistent":false,"client":"","ops":{"attach_id":{"id":"{xsattach}:0:options:attach-id"},"now_id":"{xsattach}:0:options:attach-id"},"extensions":[{"file":"miu-ci.i6BR3K\/tests\/Fixtures\/oc-extension-plugins\/xspeed-test-oc-attach-id\/extension.php","state":"loaded","reason":""}],"status":{"reason":"cluster_failed","disabled_by":"","backoff_until":1796028342,"write_refusal":"","detail":"Connection refused","backoff_reason":"","topology":{"mode":"cluster","node":"","replica":"","tls":false,"reads":"","replicas":0,"failover":""}},"ms":3.2}
+
+Failed asserting that null is of type "array".
+
+__ROOT__/tests/Unit/ObjectCacheTopologyTest.php:601
+</failure>
+    </testcase>
+    <testcase name="test_the_dropin_finds_its_classes_when_no_plugin_folder_is_called_xspeed" class="XSpeed\Tests\Unit\ObjectCacheTopologyTest" classname="XSpeed.Tests.Unit.ObjectCacheTopologyTest" file="__ROOT__/tests/Unit/ObjectCacheTopologyTest.php" line="1" assertions="1" time="0.01">
+      <failure type="PHPUnit\Framework\ExpectationFailedException">XSpeed\Tests\Unit\ObjectCacheTopologyTest::test_the_dropin_finds_its_classes_when_no_plugin_folder_is_called_xspeed
+runner output: 
+Deprecated: Method ReflectionMethod::setAccessible() is deprecated since 8.5, as it has no effect since PHP 8.1 in __ROOT__/tests/Support/object-cache-topology-runner.php on line 119
+{"connect_ms":2.1,"persistent":false,"client":"","ops":{"attach_id":null,"now_id":"{xsown}:0:options:attach-id"},"extensions":[],"status":{"reason":"cluster_failed","disabled_by":"","backoff_until":1796028342,"write_refusal":"","detail":"Connection refused","backoff_reason":"","topology":{"mode":"cluster","node":"","replica":"","tls":false,"reads":"","replicas":0,"failover":""}},"ms":2.2}
+
+Failed asserting that null is of type "array".
+
+__ROOT__/tests/Unit/ObjectCacheTopologyTest.php:638
+</failure>
+    </testcase>
+    <testcase name="test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete" class="XSpeed\Tests\Unit\PurgeAssetsInvalidatesPagesTest" classname="XSpeed.Tests.Unit.PurgeAssetsInvalidatesPagesTest" file="__ROOT__/tests/Unit/PurgeAssetsInvalidatesPagesTest.php" line="1" assertions="1" time="0.01">
+      <failure type="PHPUnit\Framework\ExpectationFailedException">XSpeed\Tests\Unit\PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete
+Failed asserting that file "/tmp/xspeed-tests-ad679fc84b75/xspeed-tests/wp-content/cache/xspeed/example.test/71860c77c6745379b0d44304d66b6a13.html" exists.
+
+__ROOT__/tests/Unit/PurgeAssetsInvalidatesPagesTest.php:294
+</failure>
+    </testcase>
+    <testcase name="test_a_passing_one" class="XSpeed\Tests\Unit\PassingTest" classname="XSpeed.Tests.Unit.PassingTest" file="__ROOT__/tests/Unit/PassingTest.php" line="1" assertions="1" time="0.01"/>
+  </testsuite>
+</testsuites>

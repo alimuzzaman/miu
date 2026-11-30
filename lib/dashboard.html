@@ -1942,7 +1942,14 @@ function ciJob(c, j) {
   const note = j.status === 'queued' ? (c.paused ? 'the queue is paused' : j.place ? ord(j.place) + ' in the CI line' : 'in the CI line') + (j.waitReason ? '; ' + j.waitReason : '') : j.reason || '';
   return '<div class="cirow"><span class="cist ' + esc(j.status) + '">' + (j.status === 'running' ? '<span class="spin" style="width:10px;height:10px"></span>' : '') + esc(CI_STATUS[j.status] || j.status) + '</span>' +
     '<span class="cil"><b>' + esc(j.label) + '</b><small>' + esc(j.workflow + (j.job ? ', job ' + j.job : '')) + (note ? ' · ' + esc(note) : '') + '</small></span>' +
-    '<span class="cid">' + esc(t) + '</span><span class="cilog">' + (j.hasLog ? '<a href="/api/ci/log?key=' + encodeURIComponent(c.key) + '&n=' + j.n + '" target="_blank" rel="noopener" data-ext>Log</a>' : '') + '</span></div>' + ciTests(j);
+    '<span class="cid">' + esc(t) + '</span><span class="cilog">' + (j.hasLog ? '<a href="/api/ci/log?key=' + encodeURIComponent(c.key) + '&n=' + j.n + '" target="_blank" rel="noopener" data-ext>Log</a>' : '') + '</span></div>' + ciTests(j) + ciFailure(j);
+}
+// Why a failed job failed, from its log, when no test report names a failing test (lib/sandboxci.mjs failureIn).
+function ciFailure(j) {
+  const f = j.failure;
+  if (j.status !== 'failed' || !f || j.tests?.failed?.length) return '';
+  return '<div class="h" style="margin:0 0 8px 12px">Step <span class="mono">' + esc(f.step) + '</span> failed' + (f.exit != null ? ' (exit ' + esc(String(f.exit)) + ')' : '') +
+    (f.lines?.length ? '<ul style="margin:4px 0 0 16px;padding:0">' + f.lines.map((l) => '<li><small class="mono">' + esc(l) + '</small></li>').join('') + '</ul>' : '') + '</div>';
 }
 // The failing tests the worker read from the job's own test report (the log keeps only its tail).
 function ciTests(j) {
@@ -1950,7 +1957,7 @@ function ciTests(j) {
   if (!t || (!t.failed?.length && !t.total)) return '';
   const count = t.failedCount ?? t.failed.length;
   const head = (t.total ? (t.passed ?? 0) + ' of ' + t.total + ' tests passed' : '') + (count ? (t.total ? ', ' : '') + count + ' failed' : '');
-  return '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + (t.failed?.length ? '<ul style="margin:4px 0 0 16px;padding:0">' + t.failed.map((f) => '<li><span class="mono">' + esc(f.name) + '</span>' + (f.file ? ' <small>' + esc(f.file) + '</small>' : '') + (f.message ? '<br><small>' + esc(f.message) + '</small>' : '') + '</li>').join('') + (count > t.failed.length ? '<li>and ' + (count - t.failed.length) + ' more</li>' : '') + '</ul>' : '') + '</div>';
+  return '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + (t.failed?.length ? '<ul style="margin:4px 0 0 16px;padding:0">' + t.failed.map((f) => '<li><span class="mono">' + esc(f.name) + '</span>' + (f.at || f.file ? ' <small>' + esc(f.at || f.file) + '</small>' : '') + (f.message ? '<br><small style="white-space:pre-wrap">' + esc(f.message) + '</small>' : '') + '</li>').join('') + (count > t.failed.length ? '<li>and ' + (count - t.failed.length) + ' more</li>' : '') + '</ul>' : '') + '</div>';
 }
 // A paired pull request's CI (Free, Pro, Hub), each at its own head.
 function ciLinked(c, x) {

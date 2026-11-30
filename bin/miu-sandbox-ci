@@ -717,11 +717,54 @@ def text(v, n):
 def short(f):
     f = f if isinstance(f, str) else ""
     return f[len(root) + 1:] if f.startswith(root + "/") else f
-def add(file, name, message):
+# A stack frame: PHPUnit's "path:line", or a JavaScript "at fn (path:line:col)" or "❯ path:line:col".
+FRAME_LINE = re.compile(r"\s+(?:at|❯)\s.*|\s*(?:phpvfscomposer://)?/?[^\s:]+:\d+\s*")
+FRAME = re.compile(r"(?:phpvfscomposer://)?((?:/|\./)?[\w@.+-]+(?:/[\w@.+-]+)*\.(?:php|inc|[cm]?[jt]sx?)):(\d+)")
+ASSERTION = re.compile(r"(?:Failed asserting|Expectation failed)")
+DIFF_HEAD = re.compile(r"(?:---|\+\+\+|@@)|[-+] (?:Expected|Received|expected|actual)\s*$|\+ actual - expected")
+DIFF = re.compile(r"[-+]|(?:Expected|Received|Actual):")
+def detail(raw, test_name, file):
+    """The failure's own message, a short expected/actual diff and where it
+    failed, from a JUnit failure (attribute and body) or a JSON report's
+    failure message. PHPUnit's body starts by repeating the test's name
+    (Class\\Name::test_x), which is not a message."""
+    # The job wrote it: a bounded part, so no line can make a pattern slow.
+    lines = [ANSI.sub("", l[:2000]).rstrip() for l in (raw if isinstance(raw, str) else "")[:200000].splitlines()[:400]]
+    while lines and (not lines[0].strip() or (test_name and re.fullmatch(r"[\w\\.]+::" + re.escape(test_name) + r"(?:\W.*)?", lines[0].strip()))):
+        lines.pop(0)
+    frame_at = next((i for i, l in enumerate(lines) if FRAME_LINE.fullmatch(l)), len(lines))
+    said = [l.strip() for l in lines[:frame_at] if l.strip()]
+    k = next((i for i, l in enumerate(said) if ASSERTION.match(l)), None)
+    if k is not None:
+        # A test's own words before PHPUnit's, when they are one short line (not a dump).
+        head = ([said[0][:200]] if k == 1 and len(said[0]) <= 160 else []) + [said[k][:300]]
+        rest = said[k + 1:]
+    else:
+        head, rest = said[:1], said[1:]
+    diff = [l[:160] for l in rest if DIFF.match(l) and not DIFF_HEAD.match(l)][:4]
+    own = short(file) if isinstance(file, str) else ""
+    at = None
+    for l in lines[frame_at:]:
+        m = FRAME.search(l)
+        if not m:
+            continue
+        p = short(m.group(1))
+        here = f"{p}:{m.group(2)}"
+        if own and p == own:
+            at = here
+            break
+        if at is None and "/vendor/" not in "/" + p and "/node_modules/" not in "/" + p and not p.startswith("/"):
+            at = here
+    return "\n".join(head + diff)[:500], at
+def add(file, name, message, test_name=None):
     global failed_count
     failed_count += 1
     if len(failed) < 50:
-        failed.append({"file": text(short(file), 200) or None, "name": text(name, 300) or "(unnamed test)", "message": text(message, 300) or None})
+        msg, at = detail(message, test_name, file)
+        f = {"file": text(short(file), 200) or None, "name": text(name, 300) or "(unnamed test)", "message": msg or None}
+        if at:
+            f["at"] = at[:220]
+        failed.append(f)
 for name in sorted(os.listdir(dfd)):
     if not re.fullmatch(r"[0-7]\.(json|xml)", name):
         continue
@@ -769,7 +812,11 @@ for name in sorted(os.listdir(dfd)):
                 bad = tc.find("failure")
                 bad = tc.find("error") if bad is None else bad
                 if bad is not None:
-                    add(tc.get("file"), "::".join(x for x in (tc.get("classname"), tc.get("name")) if x), bad.get("message") or bad.text)
+                    # Vitest puts the message in the attribute and the stack in the
+                    # body; PHPUnit gives only a body; jest-junit both, the same.
+                    said, body = bad.get("message") or "", bad.text or ""
+                    raw = body if said.strip() and said.strip().splitlines()[0] in body else "\n".join(x for x in (said, body) if x)
+                    add(tc.get("file"), "::".join(x for x in (tc.get("classname"), tc.get("name")) if x), raw, tc.get("name"))
                 elif tc.find("skipped") is None:
                     passed += 1
     except (ValueError, ET.ParseError, xml.parsers.expat.ExpatError, RecursionError, MemoryError, TypeError, AttributeError):
