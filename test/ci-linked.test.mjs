@@ -572,7 +572,7 @@ test('the same failing test across the PHP matrix is listed once, with the versi
   ];
   const { text } = ciBlock([{ label: 'Free', repo: 'WPDevelopers/xspeed', pr: 831, sha: SHA, rec: rec({ pr: 831, sha: SHA, jobs }) }]);
   assert.equal(text.split('PurgeAssetsInvalidatesPagesTest::test_purges').length, 2, text);
-  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-aacc0c6f1565\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS/m);
+  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed, 8329 passed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed, 8351 passed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed, 8349 passed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-aacc0c6f1565\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS/m);
   assert.doesNotMatch(text, /XSpeed\.Tests/);
 });
 
@@ -1106,4 +1106,55 @@ test('the comment calls a reason found without a failed step a possible cause', 
   const j = { label: 'js', workflow: '.github/workflows/ci.yml', job: 'js', status: 'failed', tests: null, failure: { step: null, exit: null, lines: ['PHP Fatal error: boom'] } };
   const text = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [j] }) }]).text;
   assert.match(text, /js: failed\n  - Possible cause \(from the end of the log\):\n    - `PHP Fatal error: boom`/);
+});
+
+// ---- fifth review of the CI report (Sol, 2026-11-30)
+
+test('each test count is kept on its own: a missing one is null, never 0, withheld or not', needsYaml, () => {
+  const cell = '[{"label":"a","status":"failed","exit_code":1,"output":"[t/a] 🏁  Job failed"}]';
+  const counts = (files, withheld) => {
+    const s = server({ cells: cell, job: writes(files) });
+    if (withheld) fs.writeFileSync(s.env.MIU_CI_SECRET_NAMES, 'o/r CI_DB_PASS\n');
+    const out = withheld ? workerRun(s, 'miu-ci-secrets 0 repo=o/r allow=CI_DB_PASS\n', { '.github/workflows/test.yml': SANDBOX_WORKFLOW }) : workerRun(s, 'miu-ci-secrets 0\n');
+    const t = sandboxci.testsIn(out.stdout);
+    return t && [t.total, t.passed, t.failedCount];
+  };
+  for (const withheld of [false, true]) {
+    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"testResults":[]}' }, withheld), [5, null, 0], 'a total and no passed count');
+    assert.deepEqual(counts({ '0.json': '{"numFailedTests":3}' }, withheld), [null, null, 3], 'only a failure count');
+    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"numPassedTests":5,"testResults":[]}', '1.json': '{"numFailedTests":2}' }, withheld), [null, null, 2], 'a report with no total or passed count makes those sums unknown');
+    assert.deepEqual(counts({ '0.json': '{"numTotalTests":5,"numPassedTests":5,"testResults":[]}', '1.json': '{"numTotalTests":2,"testResults":[]}' }, withheld), [7, null, 0], 'one report without a passed count makes the sum unknown');
+  }
+});
+
+test('the comment gives every count it has, zero too, and never makes one up', async () => {
+  const { ciBlock } = await cicomment();
+  const head = (status, tests, secrets = 'none') => ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [{ label: 'js', status, secrets, tests: tests && { failed: [], ...tests } }] }) }]).text.split('\n').find((l) => l.includes(' js: '));
+  for (const secrets of ['none', 'sandbox']) {
+    assert.equal(head('passed', { total: 5, passed: null, failedCount: 0 }, secrets), '- ✅ js: passed (5 tests)', 'no passed count: not "5 of 5"');
+    assert.equal(head('passed', { total: 5, passed: 5, failedCount: 0 }, secrets), '- ✅ js: passed (5 of 5 tests)');
+    assert.equal(head('passed', { total: null, passed: 3, failedCount: null }, secrets), '- ✅ js: passed (3 tests passed)');
+    assert.equal(head('failed', { total: null, passed: 5, failedCount: 0 }, secrets), '- ❌ js: failed, 0 tests failed, 5 passed');
+    assert.equal(head('failed', { total: 5, passed: 5, failedCount: 0 }, secrets), '- ❌ js: failed, 0 of 5 tests failed');
+    assert.equal(head('failed', { total: 10, passed: 7, failedCount: 1 }, secrets), '- ❌ js: failed, 1 of 10 tests failed, 7 passed', 'two skipped: passed is not implied');
+    assert.equal(head('failed', { total: null, passed: null, failedCount: 3 }, secrets), '- ❌ js: failed, 3 tests failed');
+    assert.equal(head('failed', { total: 4, passed: null, failedCount: null }, secrets), '- ❌ js: failed, 4 tests');
+  }
+});
+
+test('the end of a log with no clear prefix names the first failure that was not let through, not a cleanup\'s', () => {
+  const B = `[CI/${'x'.repeat(5000)}]`;
+  const log = [`${B} ⭐ Run Main Lint`, `${B}   | Error: lint, let through`, `${B}   ❌  Failure - Main Lint [1s]`, `${B} Failed but continue next step`, `${B} ⭐ Run Main Unit`, `${B}   | PHP Fatal error: boom`, `${B}   ❌  Failure - Main Unit [1s]`, `${B} ⭐ Run Post Cleanup`, `${B}   | Error: cleanup failed`, `${B}   ❌  Failure - Post Cleanup [1s]`, `${B} 🏁  Job failed`].join('\n');
+  assert.deepEqual(sandboxci.failureIn(log), { step: null, exit: null, lines: ['PHP Fatal error: boom'] });
+  // Miu's own step is never the cause.
+  const own = [`${B} ⭐ Run Post Miu-0123456789ab: keep the test reports`, `${B}   | Error: copy failed`, `${B}   ❌  Failure - Post Miu-0123456789ab: keep the test reports [1s]`, `${B} ⭐ Run Main Unit`, `${B}   | Error: the real one`, `${B}   ❌  Failure - Main Unit [1s]`].join('\n');
+  assert.deepEqual(sandboxci.failureIn(own, 'Miu-0123456789ab').lines, ['Error: the real one']);
+});
+
+test('an oversized last line of Sandbox\'s errors does not push out the lines before it', needsYaml, () => {
+  // 150 KiB with no line end, so it ends partway through a 64 KB read.
+  const s = server({ job: `echo "sb: first diagnostic" >&2; echo "sb: second diagnostic" >&2; head -c 153600 /dev/zero | tr '\\0' z >&2` });
+  const r = workerRun(s, 'miu-ci-secrets 0\n');
+  assert.match(r.stderr, /sb: first diagnostic\nsb: second diagnostic\n/);
+  assert.ok(!r.stderr.includes('zzzz'), 'the oversized line is dropped whole');
 });

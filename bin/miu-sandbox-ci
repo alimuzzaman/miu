@@ -825,8 +825,9 @@ for line in from_job:
 # line, so the line not yet ended is the window carried to the next chunk),
 # kept in memory only, and of them whole lines up to 64 KB, counted after
 # masking, as UTF-8, written once Sandbox is done (Miu reads the last line).
-# A line over 128 KB is dropped whole. With "sandbox", none of them: one
-# fixed line, when there were any.
+# A line over 64 KB, before or after masking, is dropped whole before it is
+# kept, so it never pushes out the lines before it. With "sandbox", none of
+# them: one fixed line, when there were any.
 REDACT_ERR='
 import base64, codecs, collections, os, re, sys
 CAP = 64 * 1024
@@ -847,6 +848,8 @@ kept, size = collections.deque(), 0
 def keep(line, end):
     global size
     b = red(line).encode("utf-8") + end
+    if len(b) > CAP:
+        return
     kept.append(b)
     size += len(b)
     while size > CAP:
@@ -870,7 +873,7 @@ while True:
                 skip = False
             else:
                 keep(l, b"\n")
-    if len(part) > 2 * CAP:
+    if len(part) > CAP:
         part, skip = "", True
 part += dec.decode(b"", True)
 if part and not skip:
@@ -917,8 +920,17 @@ try:
     dfd = os.open(os.path.join(root, ".miu-ci-reports"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 except OSError:
     sys.exit(0)
-total = passed = failed_count = 0
-counted, failed = False, []
+# Each count on its own: a report that does not give one makes the sum of
+# that count unknown (None), never 0. seen: some report gave something.
+sums = {"total": 0, "passed": 0, "failed": 0}
+unknown, seen, failed = set(), False, []
+def count(key, v):
+    global seen
+    if type(v) is int and v >= 0:
+        sums[key] += v
+        seen = True
+    else:
+        unknown.add(key)
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 def red(v):
     """The text with Miu's secret values taken out, before anything reads or
@@ -989,8 +1001,7 @@ def detail(said, body, test_name, file):
             mine = mine or here
     return "\n".join(head + diff)[:500], (mine or at) if asserted else at
 def add(file, name, said, body="", test_name=None):
-    global failed_count
-    failed_count += 1
+    count("failed", 1)
     if len(failed) < 50 and not WITHHOLD:
         file = red(file)
         msg, at = detail(red(said), red(body), test_name, file)
@@ -1017,13 +1028,18 @@ for name in sorted(os.listdir(dfd)):
         # rest is XML, whose parser reads its encoding (UTF-16 too) itself.
         if data.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"{":
             r = json.loads(data)
-            if not isinstance(r, dict) or not isinstance(r.get("testResults"), list):
+            if not isinstance(r, dict):
                 continue
-            if isinstance(r.get("numTotalTests"), int):
-                total += r["numTotalTests"]
-                passed += r.get("numPassedTests") if isinstance(r.get("numPassedTests"), int) else 0
-                counted = True
-            for tr in r["testResults"]:
+            results = r.get("testResults") if isinstance(r.get("testResults"), list) else None
+            nums = [r.get(k) for k in ("numTotalTests", "numPassedTests", "numFailedTests")]
+            if results is None and not any(type(v) is int for v in nums):
+                continue
+            count("total", nums[0])
+            count("passed", nums[1])
+            # Without the list of results, its own failure count; with it, each failure (add).
+            if results is None:
+                count("failed", nums[2])
+            for tr in results or []:
                 if not isinstance(tr, dict):
                     continue
                 cases = [a for a in tr.get("assertionResults") or [] if isinstance(a, dict) and a.get("status") == "failed"]
@@ -1051,8 +1067,7 @@ for name in sorted(os.listdir(dfd)):
             if local(doc) not in ("testsuites", "testsuite"):
                 continue
             for tc in (e for e in doc.iter() if local(e) == "testcase"):
-                total += 1
-                counted = True
+                count("total", 1)
                 bad = child(tc, "failure")
                 bad = child(tc, "error") if bad is None else bad
                 if bad is not None:
@@ -1061,10 +1076,11 @@ for name in sorted(os.listdir(dfd)):
                     # node --test both, the body wrapping it.
                     add(tc.get("file"), "::".join(x for x in (tc.get("classname"), tc.get("name")) if x), bad.get("message") or "", bad.text or "", tc.get("name"))
                 elif child(tc, "skipped") is None:
-                    passed += 1
+                    count("passed", 1)
     except (ValueError, ET.ParseError, xml.parsers.expat.ExpatError, RecursionError, MemoryError, TypeError, AttributeError):
         continue
-if counted or failed:
-    print("miu-ci-tests " + json.dumps({"total": total if counted else None, "passed": passed if counted else None, "failedCount": failed_count, "failed": failed, **({"withheld": True} if WITHHOLD else {})}))
+if seen:
+    known = lambda k: None if k in unknown else sums[k]
+    print("miu-ci-tests " + json.dumps({"total": known("total"), "passed": known("passed"), "failedCount": known("failed"), "failed": failed, **({"withheld": True} if WITHHOLD else {})}))
 TESTS
 exit "$rc"

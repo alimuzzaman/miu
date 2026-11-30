@@ -1371,7 +1371,7 @@ test('deploy-key copies left by a run that never finished are swept; a running o
 
 // ---- the QA run's fast checks (lib/fastchecks.mjs, which bin/qa-run runs)
 
-test('the QA run\'s fast checks: a withheld run gives fixed words to the run log and fast-checks.md, a normal one its output, both with the dev comparison', async () => {
+test('the QA run\'s fast checks: a withheld run gives fixed words to the run log and fast-checks.md, a normal one its output, both with the dev comparison', needsYaml, async () => {
   const MARK = 'mark-in-the-job-9182';
   const raw = (cls, cells) => `miu-ci-secrets-class ${cls}\n${JSON.stringify({ ok: false, cells })}\n`;
   const failed = (text) => ({ label: MARK, matrix: { php: MARK }, status: 'failed', exit_code: 1, error: MARK, output: `[t/a] ⭐ Run Main Unit\n[t/a]   | ${text}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed` });

@@ -1959,15 +1959,15 @@ const CI_WITHHELD = 'Details withheld: this job may have received CI secrets fro
 // The failing tests the worker read from the job's own test report (the log keeps only its tail).
 function ciTests(j) {
   const t = j.tests;
+  // Each count there is, zero too (a missing one is not 0).
+  const has = (v) => Number.isInteger(v) && v >= 0;
+  const count = t ? (has(t.failedCount) ? t.failedCount : t.failed?.length || null) : null;
+  const head = t ? [has(t.total) ? t.total + ' tests' : '', has(t.passed) ? t.passed + ' passed' : '', count != null ? count + ' failed' : ''].filter(Boolean).join(', ') : '';
   if (t && (t.withheld || j.withheld)) {
-    // Counts only, each one there is (a missing one is not 0): names and messages are not kept.
-    const has = (v) => Number.isInteger(v) && v >= 0;
-    const head = [has(t.total) ? t.total + ' tests' : '', has(t.passed) ? t.passed + ' passed' : '', has(t.failedCount) ? t.failedCount + ' failed' : ''].filter(Boolean).join(', ');
+    // Counts only: names and messages are not kept.
     return head ? '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + '</div>' : '';
   }
-  if (!t || (!t.failed?.length && !t.total)) return '';
-  const count = t.failedCount ?? t.failed.length;
-  const head = (t.total ? (t.passed ?? 0) + ' of ' + t.total + ' tests passed' : '') + (count ? (t.total ? ', ' : '') + count + ' failed' : '');
+  if (!t || (!t.failed?.length && !head)) return '';
   return '<div class="h" style="margin:0 0 8px 12px">' + esc(head) + (t.failed?.length ? '<ul style="margin:4px 0 0 16px;padding:0">' + t.failed.map((f) => '<li><span class="mono">' + esc(f.name) + '</span>' + (f.at || f.file ? ' <small>' + esc(f.at || f.file) + '</small>' : '') + (f.message ? '<br><small style="white-space:pre-wrap">' + esc(f.message) + '</small>' : '') + '</li>').join('') + (count > t.failed.length ? '<li>and ' + (count - t.failed.length) + ' more</li>' : '') + '</ul>' : '') + '</div>';
 }
 // A paired pull request's CI (Free, Pro, Hub), each at its own head.
