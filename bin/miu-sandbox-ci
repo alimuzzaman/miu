@@ -242,6 +242,16 @@ done
 # precedence over ci_secrets, and a value is never empty (above), so a forged
 # NAME=x line reaches only its own x, never the server's secret of that name.
 for l in ${secret_lines[@]+"${secret_lines[@]}"}; do allowed+=",${l%%=*}"; done
+# A name the job may get from Sandbox's own ci_secrets, with a value this
+# script never sees, so cannot take out of a report: the run's report details
+# (messages, diffs, places) are then withheld (the TESTS step below).
+sandbox_secrets=0
+for n in ${asked[@]+"${asked[@]}"}; do
+  [ -n "$n" ] && [ -n "${listed[$n]+x}" ] || continue
+  sent=0
+  for l in ${secret_lines[@]+"${secret_lines[@]}"}; do [ "${l%%=*}" = "$n" ] && sent=1; done
+  [ "$sent" = 1 ] || sandbox_secrets=1
+done
 
 # Miu's account runs pull request code in its fast checks, so it can call this
 # script with any tar. Before act sees the workflow, check what it asks of Docker.
@@ -699,25 +709,36 @@ run_ci() {
 }
 # The values Miu sent, one a line, on a descriptor of their own: never in an
 # argument or the environment. They come out of whatever leaves this script
-# from the job (Sandbox's output, the test reports) before anything there is
-# read or cut short. Values Sandbox keeps itself (ci_secrets) never reach this
-# script; act masks those in a step's output, not in a file the job writes.
+# from the job (Sandbox's output and errors, the test reports) before anything
+# there is read or cut short, with the forms Git puts a token in (Base64 in an
+# AUTHORIZATION: basic header). A value the job splits, encodes some other way
+# or transforms is not found: that is out of reach here. Values Sandbox keeps
+# itself (ci_secrets) never reach this script; act masks those in a step's
+# output, and a run that gets one publishes no report details (below).
 secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do printf '%s\n' "${l#*=}"; done; }
-# Sandbox's JSON lines are parsed, so an escaped value (A...) is found too.
+# Sandbox's JSON lines are parsed, so an escaped value (A...) is found too,
+# and written back ASCII-escaped. Sandbox's own keys stay as they are.
 REDACT='
-import io, json, os, sys
+import base64, io, json, os, re, sys
 from_job = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape")
 out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="surrogateescape", write_through=True)
-VALUES = sorted({v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6}, key=len, reverse=True)
+raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
+forms = set(raw)
+for v in raw:
+    forms.add(base64.b64encode(v.encode()).decode())
+    forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
+VALUES = sorted(forms, key=len, reverse=True)
+BASIC = re.compile(r"(AUTHORIZATION: basic )[A-Za-z0-9+/=]{8,}", re.I)
 GONE = "[secret removed]"
+PROTOCOL = {"ok", "code", "message", "error", "cells", "label", "status", "exit_code", "output", "matrix", "job", "jobs", "id", "preflight", "blocking", "workflow", "event", "duration", "started_at", "finished_at"}
 def red(s):
     for v in VALUES:
         if v in s:
             s = s.replace(v, GONE)
-    return s
+    return BASIC.sub(r"\1***", s) if "asic " in s or "ASIC " in s else s
 def cut(s):
     # Sandbox keeps the end of a long output: a value cut there leaves its tail first.
-    for v in VALUES:
+    for v in raw:
         for k in range(len(v) - 1, 3, -1):
             if s.startswith(v[-k:]):
                 return GONE + s[k:]
@@ -728,13 +749,13 @@ def walk(o, key=None):
     if isinstance(o, list):
         return [walk(x, key) for x in o]
     if isinstance(o, dict):
-        return {red(k): walk(v, k) for k, v in o.items()}
+        return {(k if k in PROTOCOL else red(k)): walk(v, k) for k, v in o.items()}
     return o
 for line in from_job:
     s = line.rstrip("\n")
     if s.startswith("{"):
         try:
-            s = json.dumps(walk(json.loads(s)), ensure_ascii=False)
+            s = json.dumps(walk(json.loads(s)))
         except (ValueError, RecursionError):
             s = red(s)
     else:
@@ -742,24 +763,38 @@ for line in from_job:
     out.write(s + "\n")
 '
 rc=0
+# pipefail: the job's exit code, unless the redaction itself failed. Sandbox's
+# errors go through the same filter, once the run is over.
+sb_err=$(mktemp "${TMPDIR:-/tmp}/miu-ci-err.XXXXXX")
 if [ ${#secret_lines[@]} -gt 0 ]; then
-  # pipefail: the job's exit code, unless the redaction itself failed.
-  printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$REDACT" 3< <(secret_values) || rc=$?
+  printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin 2>"$sb_err" | python3 -I -c "$REDACT" 3< <(secret_values) || rc=$?
 else
-  run_ci </dev/null || rc=$?
+  run_ci </dev/null 2>"$sb_err" | python3 -I -c "$REDACT" 3</dev/null || rc=$?
 fi
+python3 -I -c "$REDACT" 3< <(secret_values) <"$sb_err" >&2 || true
+rm -f "$sb_err"
+if [ "$sandbox_secrets" = 1 ]; then echo "miu-ci-withheld this job received CI secrets from Sandbox, which Miu cannot take out of its reports"; fi
 
 # The job's own test reports, as one line Miu reads (lib/sandboxci.mjs testsIn):
 # test counts and up to 50 failing tests. The job wrote these files, so
 # nothing in them is trusted: no link is followed, a file is read only when it
 # is a plain one of at most 32 MB, and XML with entities is not read.
-bounded 120 python3 -I - "$root" 3< <(secret_values) <<'TESTS' || true
+bounded 120 python3 -I - "$root" "$sandbox_secrets" 3< <(secret_values) <<'TESTS' || true
 import json, os, re, resource, stat, sys
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+import base64
 root = sys.argv[1]
-VALUES = sorted({v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6}, key=len, reverse=True)
+# Sandbox's own secrets may be in this job: names and counts only.
+WITHHOLD = sys.argv[2] == "1"
+raw_values = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
+forms = set(raw_values)
+for v in raw_values:
+    forms.add(base64.b64encode(v.encode()).decode())
+    forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
+VALUES = sorted(forms, key=len, reverse=True)
+BASIC = re.compile(r"(AUTHORIZATION: basic )[A-Za-z0-9+/=]{8,}", re.I)
 try:
     dfd = os.open(os.path.join(root, ".miu-ci-reports"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 except OSError:
@@ -774,7 +809,7 @@ def red(v):
     for s in VALUES:
         if s in v:
             v = v.replace(s, "[secret removed]")
-    return v
+    return BASIC.sub(r"\1***", v)
 def text(v, n):
     return (v.strip().splitlines() or [""])[0][:n]
 def short(f):
@@ -840,7 +875,7 @@ def add(file, name, said, body="", test_name=None):
     failed_count += 1
     if len(failed) < 50:
         file = red(file)
-        msg, at = detail(red(said), red(body), test_name, file)
+        msg, at = (None, None) if WITHHOLD else detail(red(said), red(body), test_name, file)
         f = {"file": text(short(file), 200) or None, "name": text(red(name), 300) or "(unnamed test)", "message": msg or None}
         if at:
             f["at"] = at[:220]
@@ -858,6 +893,15 @@ for name in sorted(os.listdir(dfd)):
         data = f.read((32 << 20) + 1)
     if len(data) > 32 << 20:
         continue
+    # The encoding first: a byte order mark, UTF-16 decoded to UTF-8 (its
+    # declaration then says no longer what the bytes are, so it goes).
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    elif data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            data = re.sub(rb"^\s*<\?xml[^>]{0,200}\?>", b"", data.decode("utf-16").encode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
     try:
         # By what the file holds, not its name: a reporter's destination can be any name.
         if data.lstrip()[:1] != b"<":
@@ -888,7 +932,11 @@ for name in sorted(os.listdir(dfd)):
             probe.StartDoctypeDeclHandler = no_entities
             probe.EntityDeclHandler = no_entities
             probe.Parse(data, True)
-            for tc in ET.fromstring(data).iter("testcase"):
+            doc = ET.fromstring(data)
+            # Only JUnit: any other XML with a testcase element in it is not a report.
+            if doc.tag.rsplit("}", 1)[-1] not in ("testsuites", "testsuite"):
+                continue
+            for tc in doc.iter("testcase"):
                 total += 1
                 counted = True
                 bad = tc.find("failure")
@@ -903,6 +951,6 @@ for name in sorted(os.listdir(dfd)):
     except (ValueError, ET.ParseError, xml.parsers.expat.ExpatError, RecursionError, MemoryError, TypeError, AttributeError):
         continue
 if counted or failed:
-    print("miu-ci-tests " + json.dumps({"total": total if counted else None, "passed": passed if counted else None, "failedCount": failed_count, "failed": failed}))
+    print("miu-ci-tests " + json.dumps({"total": total if counted else None, "passed": passed if counted else None, "failedCount": failed_count, "failed": failed, **({"withheld": True} if WITHHOLD else {})}))
 TESTS
 exit "$rc"
