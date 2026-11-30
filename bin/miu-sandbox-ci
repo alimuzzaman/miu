@@ -43,7 +43,7 @@ export LC_ALL=C.UTF-8 PYTHONUTF8=1
 # Sandbox ran, so no CI secret reached anything: its class is "none", said
 # first, and Miu shows the refusal's own words.
 class_said=
-said_none() { [ -n "$class_said" ] || echo "miu-ci-secrets-class none"; }
+said_none() { [ -n "$class_said" ] || echo "miu-ci-secrets-class v2 none"; }
 die() { said_none; echo "$*" >&2; exit 2; }
 [ $# -ge 4 ] || die "usage: sandbox-ci <workflow> <event> <timeout-seconds> <job> [matrix-key=value...]"
 workflow=$1 event=$2 seconds=$3 job=$4
@@ -252,12 +252,18 @@ for l in ${secret_lines[@]+"${secret_lines[@]}"}; do allowed+=",${l%%=*}"; done
 # "token": no such name, but Miu sent values (its GitHub token, by each name
 # the workflow uses for one), which Sandbox hands to act in its secret file
 # whether or not a step names them. "none": neither, so act got no secret at
-# all (Sandbox gives act no other: no gh login, no environment token). Only a
-# "none" run gives Miu any text from the job; any other gives its outcomes,
-# exit codes and test counts only. Said first, on the first line of this
-# script's output, before anything from the job: Miu takes a run whose first
-# line does not say "none" as withheld (lib/sandboxci.mjs secretsClassIn).
+# all: Sandbox gives act no environment token, and when its secret file has
+# no GITHUB_TOKEN act asks `gh auth token`, which here is a gh that answers
+# nothing (run_ci). Only a "none" run gives Miu any text from the job; any
+# other gives its outcomes, exit codes and test counts only. Said first, on
+# the first line of this script's output, before anything from the job, as
+# "v2": Miu takes a run whose first line does not say "v2 none" as withheld
+# (lib/sandboxci.mjs secretsClassIn), and also one it sent a value to.
 sandbox_secrets=0
+# act also reads $HOME/.actrc, which this script did not write and which can
+# give the job any secret or file. A Sandbox that runs act with a HOME of its
+# own does not read it, but this script cannot tell which Sandbox it has.
+if [ -e "$HOME/.actrc" ] || [ -L "$HOME/.actrc" ]; then sandbox_secrets=1; fi
 for n in ${asked[@]+"${asked[@]}"}; do
   [ -n "$n" ] && [ -n "${listed[$n]+x}" ] || continue
   sent=0
@@ -267,7 +273,7 @@ done
 if [ "$sandbox_secrets" = 1 ]; then secrets_class=sandbox
 elif [ ${#secret_lines[@]} -gt 0 ]; then secrets_class=token
 else secrets_class=none; fi
-echo "miu-ci-secrets-class $secrets_class"
+echo "miu-ci-secrets-class v2 $secrets_class"
 class_said=1
 
 # Miu's account runs pull request code in its fast checks, so it can call this
@@ -439,6 +445,13 @@ if [[ $act_help == *--container-options-policy* ]]; then
 fi
 unset act_help
 export XDG_CONFIG_HOME="$config"
+# act asks `gh auth token` for a token when its secret file has no GITHUB_TOKEN
+# (act 0.2.9x, cmd/root.go), and a Sandbox before fix/ci-act-isolated-home
+# writes none when Miu sent none. This gh, first on the PATH of sb ci run
+# only, answers with nothing, whatever gh login this account has.
+mkdir "$config/no-gh"
+printf '#!/bin/sh\nexit 1\n' > "$config/no-gh/gh"
+chmod 755 "$config/no-gh/gh"
 # Sandbox writes act's secret file to TMPDIR; here it is gone with the folder
 # even if Sandbox is stopped before it can delete it.
 export TMPDIR="$config"
@@ -724,7 +737,7 @@ sb_help=$(bounded 30 "$sb" ci run --help </dev/null 2>/dev/null || true)
 if [[ $sb_help == *--output-limit* ]]; then output_args=(--output-limit 2097152) output_cap=2097152; fi
 unset sb_help
 run_ci() {
-  bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
+  PATH="$config/no-gh:$PATH" bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
     --event "$event" --timeout "$seconds" --runtime none --job "$job" ${matrix_args[@]+"${matrix_args[@]}"} \
     "${artifact_differences[@]}" --as-runner --container-limit "memory=${run_mem_gb}g" --container-limit "cpus=${run_cpus}" --container-limit cgroup-parent=miu-ci.slice ${output_args[@]+"${output_args[@]}"} "$@"
 }
@@ -903,6 +916,32 @@ for v in raw:
 VALUES = sorted(forms, key=len, reverse=True)
 CLOSE = re.compile(r"^\[[^\n]*\]\s+🏁\s+Job (?:failed|succeeded)\s*$", re.M)
 NO_NODE = "exec: \"node\": executable file not found in $PATH"
+# act cannot start a JavaScript action in a container: image with no node:
+# these four lines of act, in this order (seen on act 0.2.97, 2026-11-30).
+# A step that prints the same error gives "docker exec cmd=[sh" and exit 1.
+# It counts as not run only when no step ran before it: no step started or
+# ended and no line of output came before the step that failed this way.
+P = r"\[[^\n]*\]\s+"
+NN = [re.compile(P + r"🐳\s+docker exec cmd=\[node "),
+      re.compile(P + r"\|\s*OCI runtime exec failed: exec failed: .*exec: \"node\": executable file not found in \$PATH"),
+      re.compile(P + r"❌\s+Failure - (?:Main|Pre) "),
+      re.compile(P + r"exitcode \x27127\x27: ")]
+STEP_RUN = re.compile(P + r"⭐\s+Run (?:Main|Pre) ")
+STEP_END = re.compile(P + r"(?:✅\s+Success|❌\s+Failure) - (?:Main|Pre|Post) ")
+ACT_SETUP = re.compile(P + r"(?:🐳|☁)\s")
+OUTPUT = re.compile(P + r"\|")
+def no_node(c):
+    ls = c.split("\n")
+    for i in range(len(ls) - 3):
+        if not all(NN[k].match(ls[i + k]) for k in range(4)):
+            continue
+        j = i - 1
+        while j >= 0 and ACT_SETUP.match(ls[j]):
+            j -= 1
+        if j < 0 or not STEP_RUN.match(ls[j]):
+            return False
+        return not any(STEP_RUN.match(l) or STEP_END.match(l) or OUTPUT.match(l) for l in ls[:j])
+    return False
 def cut(s):
     # Sandbox keeps the end of a long output: a value (or its Base64) cut
     # there leaves its tail first.
@@ -929,7 +968,13 @@ def edge(s):
 def flags(t):
     c = canon(t) if isinstance(t, str) else ""
     ends = {line.rstrip().rsplit(" ", 1)[-1] for line in CLOSE.findall(c)}
-    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": NO_NODE in c}
+    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": no_node(c)}
+# Sandbox stopped the cell at its time limit (ci.py, TimeoutExpired): failed,
+# no exit code, these words. Miu reads it as failed and timed out, never as
+# not run.
+def timed_out(c):
+    e = c.get("error")
+    return c.get("status") == "failed" and type(c.get("exit_code")) is not int and isinstance(e, str) and re.fullmatch(r"timed out after [0-9]+s", e) is not None
 def quiet_report(o):
     if not isinstance(o, dict):
         return None
@@ -942,11 +987,11 @@ def quiet_report(o):
             c = c if isinstance(c, dict) else {}
             e, t = c.get("exit_code"), c.get("output")
             r["cells"].append({"cell": i, "status": c.get("status") if c.get("status") in ("passed", "failed") else "other",
-                               "exit_code": e if type(e) is int else None, **flags(t)})
+                               "exit_code": e if type(e) is int else None, **flags(t), "miu_timed_out": timed_out(c)})
     if not r:
         return None
     # Only these keys and kinds, whatever came in.
-    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
+    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
     return r
 SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
@@ -979,7 +1024,7 @@ for line in from_job:
             if isinstance(o, dict) and isinstance(o.get("cells"), list) and isinstance(w, dict):
                 for c, wc in zip(o["cells"], w.get("cells") or []):
                     if isinstance(c, dict) and isinstance(wc, dict):
-                        wc.update(flags(c.get("output")))
+                        wc.update(flags(c.get("output")), miu_timed_out=timed_out(c))
             s = json.dumps(w)
         except (ValueError, RecursionError):
             s = safe(s).replace("\n", " ")

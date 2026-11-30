@@ -80,7 +80,9 @@ test('a taken-up job still keeps its time limit: its group is stopped', { timeou
   fs.writeFileSync(`${spool}.err`, '');
   const p = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
   const r = await adoptSandboxCi(check, { pid: p.pid, live: true, spool, startedAt: Date.now() - 10 * 60 * 1000, limitMs: 1000, pollMs: 50 });
-  assert.match(r.notRun, /time limit/);
+  // Timed out is failed, never "not run": the job may have run any of its steps.
+  assert.deepEqual([r.notRun, r.status, r.timedOut], [undefined, 1, true]);
+  assert.match(r.out, /timed out/);
   await new Promise((res) => (p.exitCode !== null || p.signalCode ? res() : p.on('exit', res)));
   assert.equal(p.signalCode, 'SIGTERM');
   await new Promise((res) => setTimeout(res, 200));
