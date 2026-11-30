@@ -346,17 +346,13 @@ test('the worker refuses a deploy, release or notification workflow or job, what
 });
 
 const PHP = 'on: workflow_dispatch\njobs:\n  php:\n    runs-on: ubuntu-22.04\n    container:\n      image: php:${{ matrix.php }}-cli\n    strategy:\n      matrix:\n        php: ["7.4", "8.3"]\n    steps:\n      - uses: actions/checkout@v4\n      - run: vendor/bin/phpunit --testsuite unit --log-junit /tmp/phpunit.xml\n';
-// The same job with no remote action, so no token is made and the run's text is shown.
-const PHP_PLAIN = PHP.replace('      - uses: actions/checkout@v4\n', '');
-// A remote action needs a token Miu makes for the pull request's repository.
-const withToken = { repo: 'o/r', mint: async () => ({ token: 'fixture-token' }), revoke: async () => {} };
 const plan83 = '{"jobs":[{"id":"php","cells":[{"matrix":{"php":"7.4"}},{"matrix":{"php":"8.3"}}]}]}';
 
 test('a container job whose image has no node gets this server\'s node, read only, and the CI caps; one with node keeps its own', needsYaml, async () => {
   const yaml = (t) => JSON.parse(spawnSync('python3', ['-c', 'import json,sys,yaml; print(json.dumps(yaml.safe_load(sys.stdin)))'], { input: t, encoding: 'utf8' }).stdout);
   // `docker run ... command -v node` exits 1: no node in the image.
   const none = server({ plan: plan83, docker: 'case "$1" in run) exit 3;; esac; exit 0' });
-  const r = await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP_PLAIN }), none.env);
+  const r = await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP }), none.env);
   assert.equal(r.status, 0, JSON.stringify(r));
   assert.match(none.docker(), /run --rm .*--entrypoint sh php:8\.3-cli -c command -v node >\/dev\/null 2>&1 && exit 0; exit 3/);
   const c = yaml(none.workflow()).jobs.php.container;
@@ -369,7 +365,7 @@ test('a container job whose image has no node gets this server\'s node, read onl
   assert.match(none.workflow(), /^'on': workflow_dispatch$/m, '`on` stays the trigger key, not YAML 1.1\'s true');
 
   const has = server({ plan: plan83 });
-  await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP_PLAIN }), has.env);
+  await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP }), has.env);
   assert.equal(yaml(has.workflow()).jobs.php.container.options, '--memory=2g --memory-swap=2g --cpus=2 --cgroup-parent=miu-ci.slice');
 });
 
@@ -430,7 +426,7 @@ test('the worker refuses deployment-like names and release events too', needsYam
 
 test('what the worker adds to the workflow leaves the job\'s checkout clean', needsYaml, async () => {
   const s = server({ plan: plan83, job: 'git -C "$project" status --porcelain > "$HOME/status"' });
-  await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP }), s.env, withToken);
+  await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP }), s.env);
   assert.match(s.workflow(), /--cgroup-parent=miu-ci\.slice/, 'the workflow was changed');
   assert.equal(fs.readFileSync(path.join(s.env.HOME, 'status'), 'utf8'), '', 'git status sees nothing');
 });
@@ -510,7 +506,7 @@ test('the worker asks Sandbox for each job\'s whole output when Sandbox can keep
 
 test('a container job trusts its workspace for git first, as actions/checkout does on GitHub', needsYaml, async () => {
   const s = server({ plan: plan83 });
-  await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP }), s.env, withToken);
+  await sandboxci.runSandboxCi(check('.github/workflows/test.yml', 'php', { php: '8.3' }), prRepo({ '.github/workflows/test.yml': PHP }), s.env);
   const steps = JSON.parse(spawnSync('python3', ['-c', 'import json,sys,yaml; print(json.dumps(yaml.safe_load(sys.stdin)))'], { input: s.workflow(), encoding: 'utf8' }).stdout).jobs.php.steps;
   assert.match(steps[0].name, /^Miu-[0-9a-f]{12}: trust the workspace for git$/);
   assert.equal(steps[0].shell, 'sh');

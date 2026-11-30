@@ -80,15 +80,6 @@ function sandboxHome({ stdout = '{"ok":true,"cells":[{"label":"a","status":"pass
 // The worker's first line: no CI secrets of Sandbox's own in this job.
 // Sandbox's result for an isolated run (sb ci run --isolated).
 const report = (cells) => 'miu-ci-secrets-class v2 none\n' + JSON.stringify({ ok: cells.every((c) => c.status === 'passed'), isolation: 'v1', cells }) + '\n';
-// A workflow that may use the GitHub token gets one Miu makes for the pull request's repository.
-const withToken = { repo: 'acme/r', mint: async () => ({ token: 'fixture-token' }), revoke: async () => {} };
-// The worker's own answer for a commit, with no token: a run with one shows
-// only fixed words, so the worker's reason is read here.
-function workerSays(dir, ref = 'HEAD') {
-  const tar = spawnSync('git', ['-C', dir, 'archive', ref]).stdout;
-  const r = spawnSync(WORKER, ['.github/workflows/test.yml', 'push', '60', 'a'], { input: Buffer.concat([Buffer.from('miu-ci-secrets 0\n'), tar]), env: server({ home: sandboxHome().home }).env, encoding: 'utf8' });
-  return `${r.stdout}${r.stderr}`;
-}
 // act 0.2.97 on xspeed-dev, 2026-11-30: a JavaScript action in a node-less
 // container: image as the first step (first), after a run: step (later), and a
 // run: step that prints the same error (printed).
@@ -356,12 +347,8 @@ const refusals = [
 for (const [name, workflow, why] of refusals) {
   test(`the worker refuses ${name}`, needsYaml, async () => {
     const sandbox = sandboxHome();
-    const dir = repo({ '.github/workflows/test.yml': workflow });
-    const r = await runSandboxCi(check, dir, server({ home: sandbox.home }).env, withToken);
-    assert.ok(r.notRun, JSON.stringify(r));
-    // A run that got a token (any action from elsewhere) shows fixed words only.
-    if (r.secrets === 'none') assert.match(r.notRun, why);
-    else assert.match(workerSays(dir), why);
+    const r = await runSandboxCi(check, repo({ '.github/workflows/test.yml': workflow }), server({ home: sandbox.home }).env);
+    assert.match(r.notRun, why);
     assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false);
   });
 }
@@ -592,8 +579,8 @@ for (const [name, job, why] of [
   const attempt = async (pr) => {
     const p = await prBranch({ '.github/workflows/test.yml': OK }, pr);
     const sandbox = sandboxHome();
-    const r = await runSandboxCi(check, p.dir, server({ home: sandbox.home }).env, { ref: p.run, trustedRef: p.base, ...withToken });
-    return { r, called: fs.existsSync(path.join(sandbox.home, 'argv')), p };
+    const r = await runSandboxCi(check, p.dir, server({ home: sandbox.home }).env, { ref: p.run, trustedRef: p.base });
+    return { r, called: fs.existsSync(path.join(sandbox.home, 'argv')) };
   };
   test('a secret name hidden behind a YAML escape is still found', needsYaml, async () => {
     for (const run of ['"echo ${{ secrets.\\x41WS_KEY }}"', '"echo ${{ secrets[\'\\u0041WS_KEY\'] }}"']) {
@@ -603,12 +590,8 @@ for (const [name, job, why] of [
     }
   });
   test('a secret name that export-subst writes into the archive is refused by the worker', needsYaml, async () => {
-    const { r, called, p } = await attempt({ '.gitattributes': '.github/workflows/*.yml export-subst\n', '.github/workflows/test.yml': step('"echo ${{ $Format:secrets%x2eAWS_KEY$ }}"') });
-    // The raw file names the secrets context as a whole, so the run got a token
-    // and shows fixed words; the worker's own reason, from the same archive:
-    assert.equal(r.secrets, 'token', JSON.stringify(r));
-    assert.ok(r.notRun, JSON.stringify(r));
-    assert.match(workerSays(p.dir, p.run), /refused: test\.yml: it names CI secrets its base branch's job does not: AWS_KEY/);
+    const { r, called } = await attempt({ '.gitattributes': '.github/workflows/*.yml export-subst\n', '.github/workflows/test.yml': step('"echo ${{ $Format:secrets%x2eAWS_KEY$ }}"') });
+    assert.match(r.notRun ?? '', /refused: test\.yml: it names CI secrets its base branch's job does not: AWS_KEY/, JSON.stringify(r));
     assert.equal(called, false);
   });
   test('a workflow too big to read is not run', needsYaml, async () => {
@@ -1518,20 +1501,23 @@ test('round 13 item 3: Miu reads no node the same way from a report without the 
   }
 });
 
-test('round 13 item 4: whole github or secrets contexts and actions from elsewhere count as token users', () => {
+test('round 13 item 4: a token is made only for a workflow that names one, a step act leaves out included', () => {
   const job = (steps, over = {}) => ({ jobs: { a: { steps, ...over } } });
   for (const doc of [
-    job([{ run: 'echo ${{ toJSON(github) }}' }]),
-    job([{ run: 'echo ${{ github[matrix.key] }}' }]),
-    job([{ run: 'echo ${{ github }}' }]),
-    job([{ run: 'echo ${{ toJSON(secrets) }}' }]),
-    job([{ if: 'toJSON(github) != 1', run: 'x' }]),
-    job([{ run: 'x' }], { if: "contains(toJSON(github), 'x')" }),
-    job([{ uses: 'actions/checkout@v4' }]),
-    job([{ uses: 'shivammathur/setup-php@v2', with: { 'php-version': '8.3' } }]),
+    job([{ run: 'echo ${{ github.token }}' }]),
+    job([{ run: "echo ${{ github['token'] }}" }]),
+    job([{ run: 'echo ${{ github["token"] }}' }]),
+    job([{ uses: 'actions/checkout@v4', with: { token: '${{ secrets.GITHUB_TOKEN }}' } }]),
+    job([{ if: '${{ !env.ACT }}', run: 'echo ${{ github.token }}' }]),
+    job([{ run: 'x' }], { env: { GH_TOKEN: '${{ secrets.github_token }}' } }),
+    { env: { T: '${{ github.token }}' }, jobs: { a: { steps: [{ run: 'x' }] } } },
   ]) assert.equal(reposNeeded(doc, 'a').token, true, JSON.stringify(doc));
+  // Not by itself: the context as a whole, or an action that may default to the token.
   for (const doc of [
     job([{ run: "echo ${{ github.sha }} ${{ github['ref'] }} ${{ secrets.FOO }}" }]),
     job([{ run: 'curl https://github.com/x; echo github' }]),
+    job([{ run: 'echo ${{ toJSON(github) }}' }]),
+    job([{ uses: 'actions/checkout@v4' }]),
+    job([{ uses: 'shivammathur/setup-php@v2', with: { 'php-version': '8.3' } }]),
   ]) assert.equal(reposNeeded(doc, 'a').token, false, JSON.stringify(doc));
 });
