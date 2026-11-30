@@ -1390,7 +1390,7 @@ test('the QA run\'s fast checks: a withheld run gives fixed words to the run log
   const w = await qaRun({ stdout: raw('sandbox', [failed(MARK)]), stderr: `sb: ${MARK}\n`, exit: 1 }, { stdout: 'miu-ci-secrets-class sandbox\n', stderr: `fatal: ${MARK}\n`, exit: 1 });
   for (const [where, text] of Object.entries(w)) assert.ok(!text.includes(MARK), `${where}: ${text}`);
   assert.match(w.file, /- CI: FAILED \(exit 1\), could not be compared with dev \(the CI worker stopped before Sandbox gave a result \(details withheld\)\)/);
-  assert.match(w.file, /_Not shown: this job may have received CI secrets from Sandbox/);
+  assert.match(w.file, /_Not shown: this job may have received a credential/);
   assert.match(w.log, /check CI: failed in \d+s\ncheck CI: running on dev to compare\ncheck CI: no comparison with dev/);
   // Withheld and not run on the PR: fixed words.
   const n = await qaRun({ stdout: 'miu-ci-secrets-class sandbox\n', stderr: `${MARK}\n`, exit: 2 }, {});
@@ -1404,4 +1404,25 @@ test('the QA run\'s fast checks: a withheld run gives fixed words to the run log
   assert.match(ok.log, /check CI: passes on dev/);
   const notRunNone = await qaRun({ stdout: 'miu-ci-secrets-class none\n', stderr: 'act not found\n', exit: 2 }, {});
   assert.match(notRunNone.file, /- CI: not run \(act not found\)/, 'a run with no secrets keeps its words');
+});
+
+test('the worker\'s output is read as UTF-8 text, so a character split across two chunks stays whole', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'split-'));
+  const out = Buffer.from(`miu-ci-secrets-class none\n${JSON.stringify({ ok: false, cells: [{ label: 'café', status: 'failed', exit_code: 1, output: '[t/a] ⭐ Run Main Unit\n[t/a]   | Error: café\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', miu_closed: ['failed'], miu_no_node: false }] })}\n`);
+  const at = out.indexOf(Buffer.from('é')) + 1;
+  fs.writeFileSync(path.join(dir, 'o1'), out.subarray(0, at));
+  fs.writeFileSync(path.join(dir, 'o2'), out.subarray(at));
+  const err = Buffer.from('sb: café\n');
+  fs.writeFileSync(path.join(dir, 'e1'), err.subarray(0, 7));
+  fs.writeFileSync(path.join(dir, 'e2'), err.subarray(7));
+  const worker = path.join(dir, 'worker');
+  script(worker, `cat > /dev/null\ncat "${dir}/o1"; cat "${dir}/e1" >&2; sleep 0.3; cat "${dir}/o2"; cat "${dir}/e2" >&2`);
+  const r = await runSandboxCi(check, repo(), server({ worker }).env);
+  assert.equal(r.status, 1, JSON.stringify(r));
+  assert.match(r.out, /## café \(exit 1\)/);
+  assert.deepEqual(r.failure.lines, ['Error: café']);
+  // Errors: the not-run reason keeps its é too.
+  script(worker, `cat > /dev/null\necho 'miu-ci-secrets-class none'; cat "${dir}/e1" >&2; sleep 0.3; cat "${dir}/e2" >&2; exit 3`);
+  const n = await runSandboxCi(check, repo(), server({ worker }).env);
+  assert.equal(n.notRun, 'sb: café');
 });

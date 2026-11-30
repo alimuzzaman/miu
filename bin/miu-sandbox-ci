@@ -247,12 +247,16 @@ done
 # precedence over ci_secrets, and a value is never empty (above), so a forged
 # NAME=x line reaches only its own x, never the server's secret of that name.
 for l in ${secret_lines[@]+"${secret_lines[@]}"}; do allowed+=",${l%%=*}"; done
-# A name the job may get from Sandbox's own ci_secrets, with a value this
-# script never sees, so cannot take out of anything the job wrote: the run
-# then gives Miu its status, exit codes and test counts only. Said first, on
-# the first line of this script's output, before anything from the job:
-# Miu takes a run whose first line does not say "none" as "sandbox"
-# (lib/sandboxci.mjs secretsClassIn).
+# The class says whether the job had a credential. "sandbox": a name the job
+# may get from Sandbox's own ci_secrets, with a value this script never sees.
+# "token": no such name, but Miu sent values (its GitHub token, by each name
+# the workflow uses for one), which Sandbox hands to act in its secret file
+# whether or not a step names them. "none": neither, so act got no secret at
+# all (Sandbox gives act no other: no gh login, no environment token). Only a
+# "none" run gives Miu any text from the job; any other gives its outcomes,
+# exit codes and test counts only. Said first, on the first line of this
+# script's output, before anything from the job: Miu takes a run whose first
+# line does not say "none" as withheld (lib/sandboxci.mjs secretsClassIn).
 sandbox_secrets=0
 for n in ${asked[@]+"${asked[@]}"}; do
   [ -n "$n" ] && [ -n "${listed[$n]+x}" ] || continue
@@ -260,7 +264,9 @@ for n in ${asked[@]+"${asked[@]}"}; do
   for l in ${secret_lines[@]+"${secret_lines[@]}"}; do [ "${l%%=*}" = "$n" ] && sent=1; done
   [ "$sent" = 1 ] || sandbox_secrets=1
 done
-if [ "$sandbox_secrets" = 1 ]; then secrets_class=sandbox; else secrets_class=none; fi
+if [ "$sandbox_secrets" = 1 ]; then secrets_class=sandbox
+elif [ ${#secret_lines[@]} -gt 0 ]; then secrets_class=token
+else secrets_class=none; fi
 echo "miu-ci-secrets-class $secrets_class"
 class_said=1
 
@@ -750,8 +756,8 @@ secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do 
 # found in the original is not one unbroken run of the canonical text (a
 # sequence took part of it), or when one found in the canonical text does
 # not come from one unbroken run of the original (it spanned a sequence or a
-# control). Otherwise the canonical text is masked and shown. Each Python
-# filter below starts with this; red() is its own masking of a canonical text.
+# control). Otherwise the canonical text is masked (redact) and shown. Each
+# Python filter below starts with this.
 CANON='
 import bisect as _bisect, re as _re
 _C1 = {0xDC80 + i: 0x80 + i for i in range(32)}
@@ -852,9 +858,29 @@ def checked(s):
     if not all(whole(1, a, b) for a, b in _spans(s)) or not all(whole(0, a, b) for a, b in _spans(c)):
         return None
     return c
+# Every known value, its Git forms, an installation token and a Basic
+# header value: each match from every rule found on the same unchanged text,
+# overlaps merged, then each merged span replaced once.
+GONE = "[secret removed]"
+BASIC = _re.compile(r"authorization\s*:\s*basic\s+([A-Za-z0-9+/=_-]{4,})", _re.I)
+def redact(s):
+    spans = sorted(list(_spans(s)) + [m.span(1) for m in BASIC.finditer(s)])
+    if not spans:
+        return s
+    out, at = [], 0
+    for a, b in spans:
+        if a < at:
+            if b > at:
+                at = b
+            continue
+        out.append(s[at:a] + GONE)
+        at = b
+    # A span that starts inside the one before it extends it (above).
+    out.append(s[at:])
+    return "".join(out)
 def safe(s):
     c = checked(s)
-    return UNSAFE if c is None else red(c)
+    return UNSAFE if c is None else redact(c)
 '
 # Sandbox's JSON lines are parsed, so an escaped value (\u0041...) is found too,
 # and written back ASCII-escaped. Keys where Sandbox's own schema puts them
@@ -875,15 +901,8 @@ for v in raw:
     forms.add(base64.b64encode(v.encode()).decode())
     forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
 VALUES = sorted(forms, key=len, reverse=True)
-BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
-GONE = "[secret removed]"
 CLOSE = re.compile(r"^\[[^\n]*\]\s+🏁\s+Job (?:failed|succeeded)\s*$", re.M)
 NO_NODE = "exec: \"node\": executable file not found in $PATH"
-def red(s):
-    for v in VALUES:
-        if v in s:
-            s = s.replace(v, GONE)
-    return ANY_TOKEN.sub(GONE, BASIC.sub(r"\1***", s))
 def cut(s):
     # Sandbox keeps the end of a long output: a value (or its Base64) cut
     # there leaves its tail first.
@@ -903,15 +922,14 @@ def edge(s):
     if ACT_START.match(first):
         return s
     return "[cut off: the start of the kept output is withheld]" + (" " + NO_NODE if NO_NODE in first else "") + nl + rest
-# What Miu reads of an output it does not see, as fixed words: the no-node
-# error, and each of act closing lines it holds (failed, succeeded or both),
-# so the outcome is the one the readable output gives.
-def outcome_words(s):
-    s = canon(s)
-    ends = {line.rstrip().rsplit(" ", 1)[-1] for line in CLOSE.findall(s)}
-    return ([NO_NODE] if NO_NODE in s else []) + ["[job] 🏁  Job " + e for e in ("failed", "succeeded") if e in ends]
-def quiet_output(s):
-    return "\n".join(["[details withheld: this job may have received CI secrets from Sandbox]"] + outcome_words(s))
+# The fixed outcome flags of each cell, in both classes: the closing lines act
+# wrote (failed, succeeded or both) and the no-node error, read from its
+# canonical output before any masking or withholding. Miu classifies the
+# cell from these and its status and exit code only.
+def flags(t):
+    c = canon(t) if isinstance(t, str) else ""
+    ends = {line.rstrip().rsplit(" ", 1)[-1] for line in CLOSE.findall(c)}
+    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": NO_NODE in c}
 def quiet_report(o):
     if not isinstance(o, dict):
         return None
@@ -924,22 +942,20 @@ def quiet_report(o):
             c = c if isinstance(c, dict) else {}
             e, t = c.get("exit_code"), c.get("output")
             r["cells"].append({"cell": i, "status": c.get("status") if c.get("status") in ("passed", "failed") else "other",
-                               "exit_code": e if type(e) is int else None, "output": quiet_output(t if isinstance(t, str) else "")})
+                               "exit_code": e if type(e) is int else None, **flags(t)})
     if not r:
         return None
     # Only these keys and kinds, whatever came in.
-    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "output"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
+    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
     return r
 SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
     if isinstance(o, str):
         if at[:2] == ("cells", "[]") and at[2:] == ("output",):
-            if QUIET:
-                return quiet_output(o)
             c = checked(o)
             if c is None:
-                return "\n".join([UNSAFE] + outcome_words(o))
-            return red(cut(edge(c) if len(o) >= KEPT else c))
+                return UNSAFE
+            return redact(cut(edge(c) if len(o) >= KEPT else c))
         if QUIET and at[:2] == ("cells", "[]") and at[2:] == ("error",):
             return "details withheld"
         return safe(o)
@@ -958,7 +974,13 @@ for line in from_job:
         s = json.dumps(q) if q else ""
     elif s.startswith("{"):
         try:
-            s = json.dumps(walk(json.loads(s)))
+            o = json.loads(s)
+            w = walk(o)
+            if isinstance(o, dict) and isinstance(o.get("cells"), list) and isinstance(w, dict):
+                for c, wc in zip(o["cells"], w.get("cells") or []):
+                    if isinstance(c, dict) and isinstance(wc, dict):
+                        wc.update(flags(c.get("output")))
+            s = json.dumps(w)
         except (ValueError, RecursionError):
             s = safe(s).replace("\n", " ")
     else:
@@ -985,12 +1007,6 @@ for v in raw:
     forms.add(base64.b64encode(v.encode()).decode())
     forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
 VALUES = sorted(forms, key=len, reverse=True)
-BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
-def red(s):
-    for v in VALUES:
-        if v in s:
-            s = s.replace(v, "[secret removed]")
-    return ANY_TOKEN.sub("[secret removed]", BASIC.sub(r"\1***", s))
 kept, size = collections.deque(), 0
 def keep(raw, end):
     global size
@@ -1059,7 +1075,6 @@ for v in raw_values:
     forms.add(base64.b64encode(v.encode()).decode())
     forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
 VALUES = sorted(forms, key=len, reverse=True)
-BASIC = re.compile(r"(AUTHORIZATION: basic )[A-Za-z0-9+/=]{8,}", re.I)
 try:
     dfd = os.open(os.path.join(root, ".miu-ci-reports"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 except OSError:
@@ -1079,14 +1094,8 @@ def count(key, v):
         unknown.add(key)
 def red(v):
     """The text with Miu's secret values taken out, before anything reads or
-    cuts it: so no part of a value is left at a cut (CANON: checked)."""
-    v = checked(v if isinstance(v, str) else "")
-    if v is None:
-        return UNSAFE
-    for s in VALUES:
-        if s in v:
-            v = v.replace(s, "[secret removed]")
-    return ANY_TOKEN.sub("[secret removed]", BASIC.sub(r"\1***", v))
+    cuts it: so no part of a value is left at a cut (CANON: safe)."""
+    return safe(v if isinstance(v, str) else "")
 def text(v, n):
     return (v.strip().splitlines() or [""])[0][:n]
 def short(f):
