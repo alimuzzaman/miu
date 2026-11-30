@@ -39,7 +39,12 @@ set -euo pipefail
 # so both see the same lines.
 export LC_ALL=C.UTF-8 PYTHONUTF8=1
 
-die() { echo "$*" >&2; exit 2; }
+# A refusal before the secrets class is said (below) comes before any job or
+# Sandbox ran, so no CI secret reached anything: its class is "none", said
+# first, and Miu shows the refusal's own words.
+class_said=
+said_none() { [ -n "$class_said" ] || echo "miu-ci-secrets-class none"; }
+die() { said_none; echo "$*" >&2; exit 2; }
 [ $# -ge 4 ] || die "usage: sandbox-ci <workflow> <event> <timeout-seconds> <job> [matrix-key=value...]"
 workflow=$1 event=$2 seconds=$3 job=$4
 shift 4
@@ -175,7 +180,7 @@ for index in range(most):
         sys.exit(0)
 sys.exit(f"not run: all {most} Sandbox CI slots on this server are in use; try again later")
 SLOTS
-) || exit 2
+) || { said_none; exit 2; }
 [[ $slot =~ ^[0-9]+$ ]] || die "not run: could not take a Sandbox CI slot"
 exec 9>>"$slots/$slot.lock"
 python3 -I -c '
@@ -257,6 +262,7 @@ for n in ${asked[@]+"${asked[@]}"}; do
 done
 if [ "$sandbox_secrets" = 1 ]; then secrets_class=sandbox; else secrets_class=none; fi
 echo "miu-ci-secrets-class $secrets_class"
+class_said=1
 
 # Miu's account runs pull request code in its fast checks, so it can call this
 # script with any tar. Before act sees the workflow, check what it asks of Docker.
@@ -531,6 +537,8 @@ node_bin=${MIU_CI_NODE_BIN:-/opt/miu/node/bin/node}
 step_mark=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 [[ $step_mark =~ ^[0-9a-f]{12}$ ]] || die "not run: no random mark for Miu's own steps"
 export MIU_STEP_MARK=$step_mark
+# What the worker changed for the run is said only when no text of the run is withheld.
+export MIU_SECRETS_CLASS=$secrets_class
 bounded 1200 python3 -I - "$root/$workflow" "$job" "$node_bin" "$run_mem_gb" "$run_cpus" "$@" <<'PREPARE'
 import os, re, subprocess, sys
 import yaml
@@ -631,10 +639,11 @@ if changed:
     with open(path + ".miu", "w", encoding="utf-8") as f:
         yaml.safe_dump(doc, f, sort_keys=False, allow_unicode=True, width=1 << 16)
     os.replace(path + ".miu", path)
-for n in notes:
-    print(f"miu-ci-note {n}")
+if os.environ.get("MIU_SECRETS_CLASS") == "none":
+    for n in notes:
+        print(f"miu-ci-note {n}")
 PREPARE
-unset MIU_STEP_MARK
+unset MIU_STEP_MARK MIU_SECRETS_CLASS
 echo "miu-ci-mark Miu-$step_mark"
 
 # The job's network. act puts a job on the host's own network unless told
@@ -668,7 +677,7 @@ SERVICES
 net=${MIU_CI_NET:-miu-ci}
 net_stamp=${MIU_CI_NET_STAMP:-/run/miu-ci-net/ok}
 if [ -n "$services" ]; then
-  echo "miu-ci-note job $services has services, so it ran on this server's own network, not on $net (act gives such a job a network of its own)"
+  if [ "$secrets_class" = none ]; then echo "miu-ci-note job $services has services, so it ran on this server's own network, not on $net (act gives such a job a network of its own)"; fi
 else
   net_why="the CI network $net is not set up (root runs: systemctl restart miu-ci-net), so no job runs"
   [ -f "$net_stamp" ] && [ ! -L "$net_stamp" ] || die "refused: $net_why"
@@ -721,11 +730,13 @@ run_ci() {
 # itself (ci_secrets) never reach this script: a run that may get one gives
 # Miu no text from the job at all (secrets_class above).
 secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do printf '%s\n' "${l#*=}"; done; }
-# Sandbox's JSON lines are parsed, so an escaped value (A...) is found too,
+# Sandbox's JSON lines are parsed, so an escaped value (\u0041...) is found too,
 # and written back ASCII-escaped. Keys where Sandbox's own schema puts them
 # (the report, a cell, preflight) stay; any other key is data. With "sandbox"
-# a cell keeps its status and exit code, and of its output only act's closing
-# line and the no-node error (Miu's outcome reads both); nothing else of the job.
+# the report is made anew from fixed words and numbers only: the refusal code,
+# and each cell by its place, with its status (passed, failed or other), exit
+# code, and of its output act's closing line and the no-node error, as fixed
+# words (Miu's outcome reads both). No label, matrix, note, error or id.
 REDACT='
 import base64, io, json, os, re, sys
 from_job = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape")
@@ -761,6 +772,24 @@ def quiet_output(s):
     if CLOSE.search(s):
         keep.append("[job] 🏁  Job " + ("failed" if CLOSE.findall(s)[-1].rstrip().endswith("failed") else "succeeded"))
     return "\n".join(keep)
+def quiet_report(o):
+    if not isinstance(o, dict):
+        return None
+    r = {}
+    if o.get("code") == "ci_preflight_blocked":
+        r["code"] = "ci_preflight_blocked"
+    if isinstance(o.get("cells"), list):
+        r["cells"] = []
+        for i, c in enumerate(o["cells"]):
+            c = c if isinstance(c, dict) else {}
+            e, t = c.get("exit_code"), c.get("output")
+            r["cells"].append({"cell": i, "status": c.get("status") if c.get("status") in ("passed", "failed") else "other",
+                               "exit_code": e if type(e) is int else None, "output": quiet_output(t if isinstance(t, str) else "")})
+    if not r:
+        return None
+    # Only these keys and kinds, whatever came in.
+    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "output"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
+    return r
 SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
     if isinstance(o, str):
@@ -776,22 +805,31 @@ def walk(o, at=()):
     return o
 for line in from_job:
     s = line.rstrip("\n")
-    if s.startswith("{"):
+    if QUIET:
+        try:
+            q = quiet_report(json.loads(s)) if s.startswith("{") else None
+        except (ValueError, RecursionError):
+            q = None
+        s = json.dumps(q) if q else ""
+    elif s.startswith("{"):
         try:
             s = json.dumps(walk(json.loads(s)))
         except (ValueError, RecursionError):
-            s = "" if QUIET else red(s)
+            s = red(s)
     else:
-        s = "" if QUIET else red(s)
+        s = red(s)
     if s:
         out.write(s + "\n")
 '
 # Sandbox's errors: streamed through the same masking, kept in memory only,
-# and of them the last 64 KB written once Sandbox is done (Miu reads the last
-# line). A first line cut by that cap goes whole, so no part of a value is left.
+# and of them at most the last 64 KB, counted after masking, as UTF-8, written
+# once Sandbox is done (Miu reads the last line). A first line cut by that cap
+# goes whole, so no part of a value is left. With "sandbox", none of them:
+# one fixed line, when there were any.
 REDACT_ERR='
 import base64, os, re, sys
 CAP = 64 * 1024
+QUIET = sys.argv[1] != "none"
 raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
 forms = set(raw)
 for v in raw:
@@ -814,7 +852,14 @@ if cut:
     text = text.split("\n", 1)[1] if "\n" in text else ""
 for v in VALUES:
     text = text.replace(v, "[secret removed]")
-sys.stderr.write(BASIC.sub(r"\1***", text))
+data = BASIC.sub(r"\1***", text).encode("utf-8")
+if len(data) > CAP:
+    data = data[-CAP:]
+    data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+if QUIET:
+    data = b"sandbox-ci: Sandbox wrote errors; withheld\n" if tail else b""
+sys.stderr.buffer.write(data)
+sys.stderr.buffer.flush()
 '
 rc=0
 # pipefail: the job's exit code, unless the masking itself failed.
@@ -824,7 +869,7 @@ rc=0
   else
     run_ci </dev/null | python3 -I -c "$REDACT" "$secrets_class" 3</dev/null || rc=$?
   fi
-} 2> >(python3 -I -c "$REDACT_ERR" 3< <(secret_values))
+} 2> >(python3 -I -c "$REDACT_ERR" "$secrets_class" 3< <(secret_values))
 # The errors' filter has written its tail before this script goes on.
 wait "$!" 2>/dev/null || true
 

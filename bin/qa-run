@@ -39,7 +39,7 @@ import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../li
 import { sudoRunner } from '../lib/prstackctl.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
-import { runSandboxCi, fastCheckOutput } from '../lib/sandboxci.mjs';
+import { runSandboxCi, fastCheckOutput, notRunReason } from '../lib/sandboxci.mjs';
 import { readCiRecord } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
@@ -680,15 +680,16 @@ async function runFastChecks() {
     fastLines.set(c.label, `- ${c.label}: running`); writeFast(false);
     const t0 = Date.now();
     const r = await runCheck(c, prSrc);
-    if (r.notRun) { fastLines.set(c.label, `- ${c.label}: not run (${r.notRun})`); log(`check ${c.label}: not run, ${r.notRun}`); writeFast(false); continue; }
+    // A Sandbox CI job whose text is withheld gives fixed words only (lib/sandboxci.mjs).
+    if (r.notRun) { const why = c.sandbox_ci ? notRunReason(r) : r.notRun; fastLines.set(c.label, `- ${c.label}: not run (${why})`); log(`check ${c.label}: not run, ${why}`); writeFast(false); continue; }
     let line = `- ${c.label}: ${r.status === 0 ? 'passed' : `FAILED (exit ${r.status})`}`;
     log(`check ${c.label}: ${r.status === 0 ? 'passed' : 'failed'} in ${secs(t0)}`);
     if (r.status !== 0 && slotInfo[devLabel]) {
       log(`check ${c.label}: running on dev to compare`);
       // The PR's check folder is its own, so it stays as the check left it.
       let d;
-      try { devSrc = checkSlot(devLabel); d = await runCheck(c, devSrc); } catch (e) { d = { notRun: `the dev checkout failed: ${String(e.message).split('\n')[0].slice(0, 200)}` }; }
-      line += d.notRun ? `, could not be compared with dev (${d.notRun})` : d.status === 0 ? ', passes on dev, so this PR introduced it' : ', also fails on dev, so it is not from this PR';
+      try { devSrc = checkSlot(devLabel); d = await runCheck(c, devSrc); } catch (e) { d = { notRun: `the dev checkout failed: ${String(e.message).split('\n')[0].slice(0, 200)}`, secrets: 'none' }; }
+      line += d.notRun ? `, could not be compared with dev (${c.sandbox_ci ? notRunReason(d) : d.notRun})` : d.status === 0 ? ', passes on dev, so this PR introduced it' : ', also fails on dev, so it is not from this PR';
       log(`check ${c.label}: ${d.notRun ? 'no comparison with dev' : d.status === 0 ? 'passes on dev' : 'also fails on dev'}`);
     }
     fastLines.set(c.label, [line, '', fastCheckOutput(r), ''].join('\n'));

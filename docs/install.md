@@ -78,6 +78,8 @@ The installer makes the file empty (owned by root, mode `644`) when there is non
 
 The list is the limit, not the repository check. The CI script runs as the Sandbox account through `miu`'s sudo rule, and `miu` also runs pull request code in fast checks, so a pull request's code could call the script and name another repository. Every name on the list is one that any pull request Miu tests here could read. List only what you would give all of them.
 
+The CI script never sees a listed secret's value, so it cannot take that value out of what the job writes. A run that may get one is shown by its status, exit codes and test counts only, and a fixed reason when it does not run: in the result comment, on the dashboard, in its log and in `context/fast-checks.md`. A CI record from an older release counts as such a run until it runs again. Fast-check files and comments written before then are not rewritten: while the list is empty, no run can get one of Sandbox's own secrets. On a server whose list ever held a name, check those older files and comments by hand.
+
 ### A repository the App may not read: a deploy key
 
 A private dependency (a Composer or npm package on GitHub) that the App is not installed on can be read with a read-only deploy key instead. The installer makes a system account for this, `miu-mirror`, with no login shell. It holds nothing but the deploy keys and its mirrors, in `/var/lib/miu-mirror`. Sandbox's account never touches a key.

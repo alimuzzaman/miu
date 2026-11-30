@@ -436,10 +436,10 @@ for (const [name, sb, expected] of [
   ['the same on an older runc', { exit: 1, stdout: report([{ label: 'a', status: 'failed', exit_code: 1, output: '[t/a]   | OCI runtime exec failed: exec failed: container_linux.go:380: starting container process caused: exec: "node": executable file not found in $PATH: unknown\n[t/a] 🏁  Job failed' }]) }, /a: act runs a JavaScript action/],
   ['a cell that timed out', { exit: 1, stdout: report([{ label: 'a', status: 'failed', error: 'timed out after 900s' }]) }, /timed out/],
   ['a run with no cells', { stdout: report([]) }, /no jobs/i],
-  ['a CLI that dies before running anything', { exit: 1, stderr: 'act not found\n' }, /act not found/],
-  ['output that is not a report', { exit: 1, stdout: 'Traceback\n' }, /no result/i],
-  ['a workflow the runner refuses', { exit: 1, stdout: JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: [{ id: 'artifact-paths' }] } }) + '\n' }, /artifact-paths/],
-  ['a workflow the runner refuses, by id as Sandbox lists them', { exit: 1, stdout: JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: ['act.oidc-unavailable', 'sandbox.artifact-x'] } }) + '\n' }, /Sandbox refused this workflow: act\.oidc-unavailable, sandbox\.artifact-x$/],
+  ['a CLI that dies before running anything', { exit: 1, stdout: 'miu-ci-secrets-class none\n', stderr: 'act not found\n' }, /act not found/],
+  ['output that is not a report', { exit: 1, stdout: 'miu-ci-secrets-class none\nTraceback\n' }, /no result/i],
+  ['a workflow the runner refuses', { exit: 1, stdout: 'miu-ci-secrets-class none\n' + JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: [{ id: 'artifact-paths' }] } }) + '\n' }, /artifact-paths/],
+  ['a workflow the runner refuses, by id as Sandbox lists them', { exit: 1, stdout: 'miu-ci-secrets-class none\n' + JSON.stringify({ ok: false, code: 'ci_preflight_blocked', preflight: { blocking: ['act.oidc-unavailable', 'sandbox.artifact-x'] } }) + '\n' }, /Sandbox refused this workflow: act\.oidc-unavailable, sandbox\.artifact-x$/],
 ]) {
   test(`not run, not failed: ${name}`, async () => {
     const r = await runSandboxCi(check, repo(), fakeWorker(sb).env);
@@ -681,7 +681,7 @@ test('ref sends that commit from a bare clone, and every job\'s output comes bac
   assert.match(files, /code\.php/);
   assert.doesNotMatch(files, /later\.php/);
   assert.match(r.log, /## a \(passed, exit 0\)\nstep one/);
-  assert.deepEqual(await runSandboxCi(check, bare, server({ worker }).env, { ref: 'main; rm -rf /' }), { notRun: 'not a commit to run' });
+  assert.deepEqual(await runSandboxCi(check, bare, server({ worker }).env, { ref: 'main; rm -rf /' }), { notRun: 'not a commit to run', secrets: 'none' });
 });
 
 // ---- a token for the repositories a run reaches
@@ -783,7 +783,7 @@ test('the pull request cannot widen its token through its own composer.json: a n
   const sandbox = sandboxHome();
   const { dir, base } = proRepo({ prComposer: JSON.stringify({ repositories: [{ type: 'vcs', url: 'https://github.com/Acme/secret-plans' }] }) });
   const r = await runSandboxCi(proCheck, dir, server({ home: sandbox.home }).env, { repo: 'Acme/pro', trustedRef: base, mint: app.mint, revoke: app.revoke });
-  assert.deepEqual(r, { notRun: 'no access to Acme/secret-plans: the pull request needs it and its base branch does not' });
+  assert.deepEqual(r, { notRun: 'no access to Acme/secret-plans: the pull request needs it and its base branch does not', secrets: 'none' });
   assert.deepEqual(app.calls.mint, []);
   assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false);
 });
@@ -811,7 +811,7 @@ test('no access to a repository it needs: not run, and says which', needsYaml, a
   const sandbox = sandboxHome();
   const { dir, base } = proRepo();
   const r = await runSandboxCi(proCheck, dir, server({ home: sandbox.home }).env, { repo: 'Acme/pro', trustedRef: base, ...fakeApp({ missing: ['Acme/licensing'] }) });
-  assert.deepEqual(r, { notRun: 'no access to Acme/licensing: install the Miu GitHub App there, or give this server a deploy key for it (docs/install.md; a deploy key serves Composer, npm and git, not actions/checkout)' });
+  assert.deepEqual(r, { notRun: 'no access to Acme/licensing: install the Miu GitHub App there, or give this server a deploy key for it (docs/install.md; a deploy key serves Composer, npm and git, not actions/checkout)', secrets: 'none' });
   assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false);
   const failed = await runSandboxCi(proCheck, dir, server({ home: sandbox.home }).env, { repo: 'Acme/pro', trustedRef: base, mint: async () => { throw new Error('GitHub: HTTP 500'); }, revoke: async () => {} });
   assert.match(failed.notRun, /^could not get access to Acme\/free, Acme\/pro/);
@@ -1247,7 +1247,7 @@ test('the deploy-key copy is made before any token: a helper that fails leaves n
   const failing = fakeMirror();
   script(failing.MIU_CI_MIRROR_HELPER, 'echo "not run: this server has no deploy key for Acme/licensing" >&2; exit 2');
   const r = await runSandboxCi(proCheck, dir, { ...s.env, ...failing, MIU_CI_MIRRORS_CONF: keyList('Acme/licensing /k SHA256:x\n') }, { repo: 'Acme/pro', trustedRef: base, mint: app.mint, revoke: app.revoke });
-  assert.deepEqual(r, { notRun: 'not run: this server has no deploy key for Acme/licensing' });
+  assert.deepEqual(r, { notRun: 'not run: this server has no deploy key for Acme/licensing', secrets: 'none' });
   assert.deepEqual(app.calls.mint, []);
   assert.equal(s.head(), '');
 });
