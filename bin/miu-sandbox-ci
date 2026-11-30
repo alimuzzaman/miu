@@ -735,9 +735,21 @@ done
 output_args=() output_cap=6000
 sb_help=$(bounded 30 "$sb" ci run --help </dev/null 2>/dev/null || true)
 if [[ $sb_help == *--output-limit* ]]; then output_args=(--output-limit 2097152) output_cap=2097152; fi
+# A Sandbox with --isolated runs act with an environment of its own (an
+# allow-list, empty HOME, XDG and Docker config, no gh or Git credentials, an
+# empty GITHUB_TOKEN) and says "isolation": "v1" in its result. Miu shows a
+# job's text only then (lib/sandboxci.mjs resultOf). Such an act reads no
+# act config file, so this script's options for act go as --act-arg.
+isolated=
+if [[ $sb_help == *--isolated* && $sb_help == *--act-arg* ]]; then isolated=1; fi
 unset sb_help
 run_ci() {
-  PATH="$config/no-gh:$PATH" bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
+  local iso=() l
+  if [ -n "$isolated" ]; then
+    iso=(--isolated)
+    while IFS= read -r l; do [ -z "$l" ] || iso+=("--act-arg=$l"); done < "$config/act/actrc"
+  fi
+  PATH="$config/no-gh:$PATH" bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json ${iso[@]+"${iso[@]}"} \
     --event "$event" --timeout "$seconds" --runtime none --job "$job" ${matrix_args[@]+"${matrix_args[@]}"} \
     "${artifact_differences[@]}" --as-runner --container-limit "memory=${run_mem_gb}g" --container-limit "cpus=${run_cpus}" --container-limit cgroup-parent=miu-ci.slice ${output_args[@]+"${output_args[@]}"} "$@"
 }
@@ -920,25 +932,30 @@ NO_NODE = "exec: \"node\": executable file not found in $PATH"
 # these four lines of act, in this order (seen on act 0.2.97, 2026-11-30).
 # A step that prints the same error gives "docker exec cmd=[sh" and exit 1.
 # It counts as not run only when no step ran before it: no step started or
-# ended and no line of output came before the step that failed this way.
-P = r"\[[^\n]*\]\s+"
+# ended and no line of output came before the step that failed this way, all
+# five lines (the step start too) carry one job prefix and name one step, and
+# Sandbox kept the whole output (flags: shorter than its cap).
+P = r"(\[[^\n]*\])\s+"
 NN = [re.compile(P + r"🐳\s+docker exec cmd=\[node "),
       re.compile(P + r"\|\s*OCI runtime exec failed: exec failed: .*exec: \"node\": executable file not found in \$PATH"),
-      re.compile(P + r"❌\s+Failure - (?:Main|Pre) "),
+      re.compile(P + r"❌\s+Failure - (Main|Pre) (.*) \[[^\]\n]*\]\s*$"),
       re.compile(P + r"exitcode \x27127\x27: ")]
 STEP_RUN = re.compile(P + r"⭐\s+Run (?:Main|Pre) ")
+STEP_OF = re.compile(P + r"⭐\s+Run (Main|Pre) (.*?)\s*$")
 STEP_END = re.compile(P + r"(?:✅\s+Success|❌\s+Failure) - (?:Main|Pre|Post) ")
 ACT_SETUP = re.compile(P + r"(?:🐳|☁)\s")
 OUTPUT = re.compile(P + r"\|")
 def no_node(c):
     ls = c.split("\n")
     for i in range(len(ls) - 3):
-        if not all(NN[k].match(ls[i + k]) for k in range(4)):
+        m = [NN[k].match(ls[i + k]) for k in range(4)]
+        if not all(m):
             continue
         j = i - 1
         while j >= 0 and ACT_SETUP.match(ls[j]):
             j -= 1
-        if j < 0 or not STEP_RUN.match(ls[j]):
+        start = STEP_OF.match(ls[j]) if j >= 0 else None
+        if not start or {x.group(1) for x in m} != {start.group(1)} or (m[2].group(2), m[2].group(3)) != (start.group(2), start.group(3)):
             return False
         return not any(STEP_RUN.match(l) or STEP_END.match(l) or OUTPUT.match(l) for l in ls[:j])
     return False
@@ -968,7 +985,7 @@ def edge(s):
 def flags(t):
     c = canon(t) if isinstance(t, str) else ""
     ends = {line.rstrip().rsplit(" ", 1)[-1] for line in CLOSE.findall(c)}
-    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": no_node(c)}
+    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": isinstance(t, str) and len(t) < KEPT and no_node(c)}
 # Sandbox stopped the cell at its time limit (ci.py, TimeoutExpired): failed,
 # no exit code, these words. Miu reads it as failed and timed out, never as
 # not run.
@@ -981,6 +998,8 @@ def quiet_report(o):
     r = {}
     if o.get("code") == "ci_preflight_blocked":
         r["code"] = "ci_preflight_blocked"
+    if o.get("isolation") == "v1":
+        r["isolation"] = "v1"
     if isinstance(o.get("cells"), list):
         r["cells"] = []
         for i, c in enumerate(o["cells"]):
@@ -991,7 +1010,7 @@ def quiet_report(o):
     if not r:
         return None
     # Only these keys and kinds, whatever came in.
-    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
+    assert set(r) <= {"code", "cells", "isolation"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
     return r
 SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
@@ -1088,6 +1107,9 @@ sys.stderr.buffer.write(data)
 sys.stderr.buffer.flush()
 '
 rc=0
+# From here a job may run: before this line nothing of it did, so Miu may
+# show this script's own reasons (lib/sandboxci.mjs resultOf).
+echo "miu-ci-started"
 # pipefail: the job's exit code, unless the masking itself failed.
 {
   if [ ${#secret_lines[@]} -gt 0 ]; then
@@ -1098,6 +1120,9 @@ rc=0
 } 2> >(python3 -I -c "$CANON$REDACT_ERR" "$secrets_class" 3< <(secret_values))
 # The errors' filter has written its tail before this script goes on.
 wait "$!" 2>/dev/null || true
+# This script's own watchdog stopped sb ci run (timeout: 124, or 137 after
+# KILL): a fixed timeout, in every class, never "not run".
+case $rc in 124|137) echo "miu-ci-timed-out" ;; esac
 
 # The job's own test reports, as one line Miu reads (lib/sandboxci.mjs testsIn):
 # test counts and up to 50 failing tests. The job wrote these files, so

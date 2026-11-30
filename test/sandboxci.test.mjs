@@ -68,16 +68,27 @@ function fakeWorker({ stdout = '', stderr = '', exit = 0, sleep = 0, ignoreTerm 
 }
 
 // The real worker, with a stand-in `sb` that keeps what it was given.
+// Like Sandbox: with --isolated, a result that is an object says "isolation": "v1".
 function sandboxHome({ stdout = '{"ok":true,"cells":[{"label":"a","status":"passed","exit_code":0,"output":"[t/a]   🏁  Job succeeded"}]}', plan = '{"jobs":[{"id":"a","cells":[{"matrix":{}}]}]}' } = {}) {
   const home = fs.mkdtempSync(path.join(tmp, 'home-'));
   const sb = path.join(home, 'sandbox/sb-src/sb');
   fs.mkdirSync(path.dirname(sb), { recursive: true });
-  script(sb, `if [ "$2" = plan ]; then echo '${plan}'; exit 0; fi\nif [ "$3" = --help ]; then exit 0; fi\nprintf '%s\\n' "$@" > "${home}/argv"\ncat > "${home}/stdin"\necho "$TMPDIR" > "${home}/tmpdir"\nproject="$6"\necho "$project" > "${home}/project"\nfind "$project" -path "$project/.git" -prune -o -type f -print | sed "s#^$project/##" | LC_ALL=C sort > "${home}/files"\ngit -C "$project" rev-parse --is-inside-work-tree > "${home}/git"\ncat "$XDG_CONFIG_HOME/act/actrc" > "${home}/actrc"\necho '${stdout}'`);
+  script(sb, `if [ "$2" = plan ]; then echo '${plan}'; exit 0; fi\nif [ "$3" = --help ]; then echo '--isolated --act-arg'; exit 0; fi\nprintf '%s\\n' "$@" > "${home}/argv"\ncat > "${home}/stdin"\necho "$TMPDIR" > "${home}/tmpdir"\nproject="$6"\necho "$project" > "${home}/project"\nfind "$project" -path "$project/.git" -prune -o -type f -print | sed "s#^$project/##" | LC_ALL=C sort > "${home}/files"\ngit -C "$project" rev-parse --is-inside-work-tree > "${home}/git"\ncat "$XDG_CONFIG_HOME/act/actrc" > "${home}/actrc"\niso=; for a in "$@"; do [ "$a" != --isolated ] || iso=1; done\nif [ -n "$iso" ]; then echo '${stdout}' | sed 's/^{/{"isolation":"v1",/'; else echo '${stdout}'; fi`);
   return { home, read: (f) => fs.readFileSync(path.join(home, f), 'utf8').trim() };
 }
 
 // The worker's first line: no CI secrets of Sandbox's own in this job.
-const report = (cells) => 'miu-ci-secrets-class v2 none\n' + JSON.stringify({ ok: cells.every((c) => c.status === 'passed'), cells }) + '\n';
+// Sandbox's result for an isolated run (sb ci run --isolated).
+const report = (cells) => 'miu-ci-secrets-class v2 none\n' + JSON.stringify({ ok: cells.every((c) => c.status === 'passed'), isolation: 'v1', cells }) + '\n';
+// A workflow that may use the GitHub token gets one Miu makes for the pull request's repository.
+const withToken = { repo: 'acme/r', mint: async () => ({ token: 'fixture-token' }), revoke: async () => {} };
+// The worker's own answer for a commit, with no token: a run with one shows
+// only fixed words, so the worker's reason is read here.
+function workerSays(dir, ref = 'HEAD') {
+  const tar = spawnSync('git', ['-C', dir, 'archive', ref]).stdout;
+  const r = spawnSync(WORKER, ['.github/workflows/test.yml', 'push', '60', 'a'], { input: Buffer.concat([Buffer.from('miu-ci-secrets 0\n'), tar]), env: server({ home: sandboxHome().home }).env, encoding: 'utf8' });
+  return `${r.stdout}${r.stderr}`;
+}
 // act 0.2.97 on xspeed-dev, 2026-11-30: a JavaScript action in a node-less
 // container: image as the first step (first), after a run: step (later), and a
 // run: step that prints the same error (printed).
@@ -345,8 +356,12 @@ const refusals = [
 for (const [name, workflow, why] of refusals) {
   test(`the worker refuses ${name}`, needsYaml, async () => {
     const sandbox = sandboxHome();
-    const r = await runSandboxCi(check, repo({ '.github/workflows/test.yml': workflow }), server({ home: sandbox.home }).env);
-    assert.match(r.notRun, why);
+    const dir = repo({ '.github/workflows/test.yml': workflow });
+    const r = await runSandboxCi(check, dir, server({ home: sandbox.home }).env, withToken);
+    assert.ok(r.notRun, JSON.stringify(r));
+    // A run that got a token (any action from elsewhere) shows fixed words only.
+    if (r.secrets === 'none') assert.match(r.notRun, why);
+    else assert.match(workerSays(dir), why);
     assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false);
   });
 }
@@ -577,8 +592,8 @@ for (const [name, job, why] of [
   const attempt = async (pr) => {
     const p = await prBranch({ '.github/workflows/test.yml': OK }, pr);
     const sandbox = sandboxHome();
-    const r = await runSandboxCi(check, p.dir, server({ home: sandbox.home }).env, { ref: p.run, trustedRef: p.base });
-    return { r, called: fs.existsSync(path.join(sandbox.home, 'argv')) };
+    const r = await runSandboxCi(check, p.dir, server({ home: sandbox.home }).env, { ref: p.run, trustedRef: p.base, ...withToken });
+    return { r, called: fs.existsSync(path.join(sandbox.home, 'argv')), p };
   };
   test('a secret name hidden behind a YAML escape is still found', needsYaml, async () => {
     for (const run of ['"echo ${{ secrets.\\x41WS_KEY }}"', '"echo ${{ secrets[\'\\u0041WS_KEY\'] }}"']) {
@@ -588,8 +603,12 @@ for (const [name, job, why] of [
     }
   });
   test('a secret name that export-subst writes into the archive is refused by the worker', needsYaml, async () => {
-    const { r, called } = await attempt({ '.gitattributes': '.github/workflows/*.yml export-subst\n', '.github/workflows/test.yml': step('"echo ${{ $Format:secrets%x2eAWS_KEY$ }}"') });
-    assert.match(r.notRun ?? '', /refused: test\.yml: it names CI secrets its base branch's job does not: AWS_KEY/, JSON.stringify(r));
+    const { r, called, p } = await attempt({ '.gitattributes': '.github/workflows/*.yml export-subst\n', '.github/workflows/test.yml': step('"echo ${{ $Format:secrets%x2eAWS_KEY$ }}"') });
+    // The raw file names the secrets context as a whole, so the run got a token
+    // and shows fixed words; the worker's own reason, from the same archive:
+    assert.equal(r.secrets, 'token', JSON.stringify(r));
+    assert.ok(r.notRun, JSON.stringify(r));
+    assert.match(workerSays(p.dir, p.run), /refused: test\.yml: it names CI secrets its base branch's job does not: AWS_KEY/);
     assert.equal(called, false);
   });
   test('a workflow too big to read is not run', needsYaml, async () => {
@@ -614,8 +633,11 @@ test('another job\'s secrets, and a step act leaves out, do not refuse the job t
   const wf = 'jobs:\n  js:\n    runs-on: ubuntu-latest\n    steps:\n      - if: ${{ !env.ACT }}\n        uses: actions/checkout@v4\n        with: { repository: Acme/free, token: "${{ secrets.FREE_REPO_TOKEN || github.token }}" }\n      - run: id\n  php:\n    runs-on: ubuntu-latest\n    steps: [{ run: id, env: { A: "${{ secrets.FREE_REPO_TOKEN || github.token }}" } }]\n  ship:\n    runs-on: ubuntu-latest\n    steps: [{ run: id, env: { P: "${{ secrets.SVN_PASSWORD }}" } }]\n';
   const p = await prBranch({ '.github/workflows/test.yml': wf }, { 'code.php': '<?php // changed\n' });
   const sandbox = sandboxHome({ plan: '{"jobs":[{"id":"js","cells":[{"matrix":{}}]}]}' });
-  const r = await runSandboxCi({ label: 'CI', sandbox_ci: { workflow: '.github/workflows/test.yml', job: 'js' } }, p.dir, server({ home: sandbox.home }).env, { ref: p.run, trustedRef: p.base });
+  // The skipped step still counts as a token user (round 13): js gets one that reads no code.
+  const app = fakeApp();
+  const r = await runSandboxCi({ label: 'CI', sandbox_ci: { workflow: '.github/workflows/test.yml', job: 'js' } }, p.dir, server({ home: sandbox.home }).env, { ref: p.run, trustedRef: p.base, repo: 'Acme/pro', mint: app.mint, revoke: app.revoke });
   assert.equal(r.status, 0, JSON.stringify(r));
+  assert.deepEqual(app.calls.opts[0].permissions, { metadata: 'read' });
 });
 
 test('a secret the base job gives only to a deploy-class action is not one a run step may name', needsYaml, async () => {
@@ -686,7 +708,7 @@ test('ref sends that commit from a bare clone, and every job\'s output comes bac
   assert.match(files, /code\.php/);
   assert.doesNotMatch(files, /later\.php/);
   assert.match(r.log, /## a \(passed, exit 0\)\nstep one/);
-  assert.deepEqual(await runSandboxCi(check, bare, server({ worker }).env, { ref: 'main; rm -rf /' }), { notRun: 'not a commit to run', secrets: 'none' });
+  assert.deepEqual(await runSandboxCi(check, bare, server({ worker }).env, { ref: 'main; rm -rf /' }), { notRun: 'not a commit to run', secrets: 'none', isolation: 'nothing-ran' });
 });
 
 // ---- a token for the repositories a run reaches
@@ -788,7 +810,7 @@ test('the pull request cannot widen its token through its own composer.json: a n
   const sandbox = sandboxHome();
   const { dir, base } = proRepo({ prComposer: JSON.stringify({ repositories: [{ type: 'vcs', url: 'https://github.com/Acme/secret-plans' }] }) });
   const r = await runSandboxCi(proCheck, dir, server({ home: sandbox.home }).env, { repo: 'Acme/pro', trustedRef: base, mint: app.mint, revoke: app.revoke });
-  assert.deepEqual(r, { notRun: 'no access to Acme/secret-plans: the pull request needs it and its base branch does not', secrets: 'none' });
+  assert.deepEqual(r, { notRun: 'no access to Acme/secret-plans: the pull request needs it and its base branch does not', secrets: 'none', isolation: 'nothing-ran' });
   assert.deepEqual(app.calls.mint, []);
   assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false);
 });
@@ -816,7 +838,7 @@ test('no access to a repository it needs: not run, and says which', needsYaml, a
   const sandbox = sandboxHome();
   const { dir, base } = proRepo();
   const r = await runSandboxCi(proCheck, dir, server({ home: sandbox.home }).env, { repo: 'Acme/pro', trustedRef: base, ...fakeApp({ missing: ['Acme/licensing'] }) });
-  assert.deepEqual(r, { notRun: 'no access to Acme/licensing: install the Miu GitHub App there, or give this server a deploy key for it (docs/install.md; a deploy key serves Composer, npm and git, not actions/checkout)', secrets: 'none' });
+  assert.deepEqual(r, { notRun: 'no access to Acme/licensing: install the Miu GitHub App there, or give this server a deploy key for it (docs/install.md; a deploy key serves Composer, npm and git, not actions/checkout)', secrets: 'none', isolation: 'nothing-ran' });
   assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false);
   const failed = await runSandboxCi(proCheck, dir, server({ home: sandbox.home }).env, { repo: 'Acme/pro', trustedRef: base, mint: async () => { throw new Error('GitHub: HTTP 500'); }, revoke: async () => {} });
   assert.match(failed.notRun, /^could not get access to Acme\/free, Acme\/pro/);
@@ -1252,7 +1274,7 @@ test('the deploy-key copy is made before any token: a helper that fails leaves n
   const failing = fakeMirror();
   script(failing.MIU_CI_MIRROR_HELPER, 'echo "not run: this server has no deploy key for Acme/licensing" >&2; exit 2');
   const r = await runSandboxCi(proCheck, dir, { ...s.env, ...failing, MIU_CI_MIRRORS_CONF: keyList('Acme/licensing /k SHA256:x\n') }, { repo: 'Acme/pro', trustedRef: base, mint: app.mint, revoke: app.revoke });
-  assert.deepEqual(r, { notRun: 'not run: this server has no deploy key for Acme/licensing', secrets: 'none' });
+  assert.deepEqual(r, { notRun: 'not run: this server has no deploy key for Acme/licensing', secrets: 'none', isolation: 'nothing-ran' });
   assert.deepEqual(app.calls.mint, []);
   assert.equal(s.head(), '');
 });
@@ -1377,7 +1399,7 @@ test('deploy-key copies left by a run that never finished are swept; a running o
 
 test('the QA run\'s fast checks: a withheld run gives fixed words to the run log and fast-checks.md, a normal one its output, both with the dev comparison', needsYaml, async () => {
   const MARK = 'mark-in-the-job-9182';
-  const raw = (cls, cells) => `miu-ci-secrets-class v2 ${cls}\n${JSON.stringify({ ok: false, cells })}\n`;
+  const raw = (cls, cells) => `miu-ci-secrets-class v2 ${cls}\n${JSON.stringify({ ok: false, isolation: 'v1', cells })}\n`;
   const failed = (text) => ({ label: MARK, matrix: { php: MARK }, status: 'failed', exit_code: 1, error: MARK, output: `[t/a] ⭐ Run Main Unit\n[t/a]   | ${text}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed` });
   const passed = { label: 'a', status: 'passed', exit_code: 0, output: '[t/a]   🏁  Job succeeded' };
   async function qaRun(pr, dev) {
@@ -1412,7 +1434,7 @@ test('the QA run\'s fast checks: a withheld run gives fixed words to the run log
 
 test('the worker\'s output is read as UTF-8 text, so a character split across two chunks stays whole', async () => {
   const dir = fs.mkdtempSync(path.join(tmp, 'split-'));
-  const out = Buffer.from(`miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, cells: [{ label: 'café', status: 'failed', exit_code: 1, output: '[t/a] ⭐ Run Main Unit\n[t/a]   | Error: café\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', miu_closed: ['failed'], miu_no_node: false }] })}\n`);
+  const out = Buffer.from(`miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, isolation: 'v1', cells: [{ label: 'café', status: 'failed', exit_code: 1, output: '[t/a] ⭐ Run Main Unit\n[t/a]   | Error: café\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed', miu_closed: ['failed'], miu_no_node: false }] })}\n`);
   const at = out.indexOf(Buffer.from('é')) + 1;
   fs.writeFileSync(path.join(dir, 'o1'), out.subarray(0, at));
   fs.writeFileSync(path.join(dir, 'o2'), out.subarray(at));
@@ -1461,8 +1483,8 @@ test('round 12 S1: reposNeeded sees github.token and secrets.GITHUB_TOKEN anywhe
     { jobs: { a: { needs: 'b', steps: [{ run: 'x' }] }, b: { steps: [{ run: 'echo ${{ github.token }}' }] } } },
   ]) assert.equal(reposNeeded(doc, 'a').token, true, JSON.stringify(doc));
   assert.equal(reposNeeded(job([{ run: 'echo $GITHUB_SHA ${{ github.sha }}' }]), 'a').token, false);
-  // A step act leaves out uses nothing.
-  assert.equal(reposNeeded(job([{ if: '${{ !env.ACT }}', uses: 'actions/checkout@v4', with: { token: '${{ github.token }}' } }, { run: 'id' }]), 'a').token, false);
+  // A step act leaves out counts too (round 13): ACT is not provably set from the workflow.
+  assert.equal(reposNeeded(job([{ if: '${{ !env.ACT }}', run: 'echo ${{ github.token }}' }, { run: 'id' }]), 'a').token, true);
 });
 
 test('round 12 M1: no node is "not run" only when no step ran before it; a step that prints the error, or one after another step, is a failure', async () => {
@@ -1484,4 +1506,32 @@ test('round 12 M1: a cell Sandbox stopped at its time limit failed and timed out
   // Only Sandbox's own words for its time limit count.
   const other = resultOf({ stdout: `miu-ci-secrets-class v2 none\n${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', error: 'timed out after 900s, said the job' }] })}\n`, stderr: '' });
   assert.equal(other.timedOut, undefined);
+});
+
+// ---- round 13 (Sol's review of 5984dc6)
+
+test('round 13 item 3: Miu reads no node the same way from a report without the worker\'s flags', async () => {
+  const cut = `${NONODE.first}\n${'[nonode.yml/first]   ☁  git clone https://example.invalid/x\n'.repeat(120)}`;
+  for (const [output, notRun] of [[NONODE.first, true], [cut, false], [NONODE.first.replace('Failure - Main Cache Composer', 'Failure - Main Other'), false]]) {
+    const r = await runSandboxCi(check, repo(), fakeWorker({ exit: 1, stdout: report([{ label: 'a', status: 'failed', exit_code: 1, output }]) }).env);
+    assert.equal(r.notRun !== undefined, notRun, output.slice(-80));
+  }
+});
+
+test('round 13 item 4: whole github or secrets contexts and actions from elsewhere count as token users', () => {
+  const job = (steps, over = {}) => ({ jobs: { a: { steps, ...over } } });
+  for (const doc of [
+    job([{ run: 'echo ${{ toJSON(github) }}' }]),
+    job([{ run: 'echo ${{ github[matrix.key] }}' }]),
+    job([{ run: 'echo ${{ github }}' }]),
+    job([{ run: 'echo ${{ toJSON(secrets) }}' }]),
+    job([{ if: 'toJSON(github) != 1', run: 'x' }]),
+    job([{ run: 'x' }], { if: "contains(toJSON(github), 'x')" }),
+    job([{ uses: 'actions/checkout@v4' }]),
+    job([{ uses: 'shivammathur/setup-php@v2', with: { 'php-version': '8.3' } }]),
+  ]) assert.equal(reposNeeded(doc, 'a').token, true, JSON.stringify(doc));
+  for (const doc of [
+    job([{ run: "echo ${{ github.sha }} ${{ github['ref'] }} ${{ secrets.FOO }}" }]),
+    job([{ run: 'curl https://github.com/x; echo github' }]),
+  ]) assert.equal(reposNeeded(doc, 'a').token, false, JSON.stringify(doc));
 });
