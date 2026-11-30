@@ -712,9 +712,10 @@ for d in pattern-unsupported runner-temp-unsupported missing-semantics options-u
 done
 # The whole of each job's output, where Sandbox can keep it: without this it
 # keeps the last 6000 characters. An older Sandbox refuses the option.
-output_args=()
+# output_cap: the characters Sandbox keeps of each output (its own default is 6000).
+output_args=() output_cap=6000
 sb_help=$(bounded 30 "$sb" ci run --help </dev/null 2>/dev/null || true)
-if [[ $sb_help == *--output-limit* ]]; then output_args=(--output-limit 2097152); fi
+if [[ $sb_help == *--output-limit* ]]; then output_args=(--output-limit 2097152) output_cap=2097152; fi
 unset sb_help
 run_ci() {
   bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
@@ -733,21 +734,80 @@ run_ci() {
 # Miu no text from the job at all (secrets_class above).
 secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do printf '%s\n' "${l#*=}"; done; }
 # One form of all text from the job and Sandbox, made before any masking and
-# never changed after it, so what is masked is what Miu shows: a carriage
-# return is a line end (no text is dropped; a progress bar is lines); every
-# escape sequence goes, in its 7-bit (ESC) and 8-bit (C1) forms: CSI, a
-# string one (OSC, DCS, SOS, PM, APC) up to its BEL or ST or its line's end,
-# never further, and two-character ones (ESC 7, ESC 8 ...); then every other
-# control but line end and tab: C0, DEL and C1. A byte that is not UTF-8 in
-# 0x80-0x9F counts as that C1 control. Each Python filter below starts with it.
+# never changed after it, so what is masked is what Miu shows. An ECMA-48
+# parser, one character at a time (linear, no backtracking): in ground
+# state, text is kept, a line end and a tab too, a carriage return becomes a
+# line end, and every other control (C0, DEL, C1) is dropped. ESC or a C1
+# introducer starts a sequence, and nothing of a sequence is kept: an escape
+# ends at its final byte (ESC 7, ESC ( B), a CSI at its final byte
+# 0x40-0x7E, a string (OSC, DCS, SOS, PM, APC) at BEL or ST; every sequence
+# ends at the end of its line too. A control inside a sequence is part of
+# it; an ESC inside an escape or CSI starts a new one. A byte that is not
+# UTF-8 in 0x80-0x9F counts as that C1 control. Each Python filter below
+# starts with it.
 CANON='
 import re as _re
 _C1 = {0xDC80 + i: 0x80 + i for i in range(32)}
-_SEQ = _re.compile(r"(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
 _CTL = _re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_STR = "\x90\x98\x9d\x9e\x9f"
 def canon(s):
-    s = s.translate(_C1).replace("\r\n", "\n").replace("\r", "\n")
-    return _CTL.sub("", _SEQ.sub("", s))
+    s = s.translate(_C1)
+    if not _CTL.search(s):
+        return s
+    # st: 0 ground, 1 escape, 2 escape intermediate, 3 CSI, 4 string, 5 ESC in a string
+    out, i, n, st = [], 0, len(s), 0
+    while i < n:
+        if st == 0:
+            m = _CTL.search(s, i)
+            if m is None:
+                out.append(s[i:])
+                break
+            j = m.start()
+            out.append(s[i:j])
+            c, i = s[j], j + 1
+            if c == "\x1b":
+                st = 1
+            elif c == "\x9b":
+                st = 3
+            elif c in _STR:
+                st = 4
+            elif c == "\r" and (i >= n or s[i] != "\n"):
+                out.append("\n")
+            continue
+        c = s[i]
+        i += 1
+        if c == "\n":
+            out.append(c)
+            st = 0
+        elif st >= 4:
+            if c == "\x07" or c == "\x9c" or (st == 5 and c == "\\"):
+                st = 0
+            else:
+                st = 5 if c == "\x1b" else 4
+        elif c == "\x1b":
+            st = 1
+        elif c == "\x9b":
+            st = 3
+        elif c in _STR:
+            st = 4
+        else:
+            o = ord(c)
+            if o < 0x20 or 0x7F <= o <= 0x9F:
+                pass
+            elif st == 3:
+                if 0x40 <= o <= 0x7E:
+                    st = 0
+            elif st == 1 and c == "[":
+                st = 3
+            elif st == 1 and c in "]PX^_":
+                st = 4
+            elif 0x20 <= o <= 0x2F:
+                st = 2
+            elif 0x30 <= o <= 0x7E:
+                st = 0
+            else:
+                st, i = 0, i - 1
+    return "".join(out)
 '
 # Sandbox's JSON lines are parsed, so an escaped value (\u0041...) is found too,
 # and written back ASCII-escaped. Keys where Sandbox's own schema puts them
@@ -761,6 +821,7 @@ import base64, io, json, os, re, sys
 from_job = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape")
 out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="surrogateescape", write_through=True)
 QUIET = sys.argv[1] != "none"
+KEPT = int(sys.argv[2])
 raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
 forms = set(raw)
 for v in raw:
@@ -785,9 +846,11 @@ def cut(s):
             if s.startswith(v[-k:]):
                 return GONE + s[k:]
     return s
-# Sandbox keeps the end of a long output, so its first line may start partway
-# through one: unless it is a line act wrote, it is withheld, as a value or
-# an escape sequence cut there cannot be told apart from text.
+# Sandbox keeps the last KEPT characters of an output and does not mark the
+# cut, so an output that long may start partway through a line: then that
+# first line is withheld unless act wrote it, as a value or an escape
+# sequence cut there cannot be told apart from text. A shorter output was
+# not cut, and keeps its first line.
 ACT_START = re.compile(r"\[[^\n]*?\][ \t]+(?:\||⭐|✅|❌|🏁|🐳|☁|🧪|💬|⚙|🚀|🚧|❓|❗|💾|⚠|exitcode |Failed but continue)")
 def edge(s):
     first, nl, rest = s.partition("\n")
@@ -824,7 +887,7 @@ SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
     if isinstance(o, str):
         if at[:2] == ("cells", "[]") and at[2:] == ("output",):
-            return quiet_output(o) if QUIET else red(cut(edge(canon(o))))
+            return quiet_output(o) if QUIET else red(cut(edge(canon(o)) if len(o) >= KEPT else canon(o)))
         if QUIET and at[:2] == ("cells", "[]") and at[2:] == ("error",):
             return "details withheld"
         return red(o)
@@ -916,9 +979,9 @@ rc=0
 # pipefail: the job's exit code, unless the masking itself failed.
 {
   if [ ${#secret_lines[@]} -gt 0 ]; then
-    printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$CANON$REDACT" "$secrets_class" 3< <(secret_values) || rc=$?
+    printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3< <(secret_values) || rc=$?
   else
-    run_ci </dev/null | python3 -I -c "$CANON$REDACT" "$secrets_class" 3</dev/null || rc=$?
+    run_ci </dev/null | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3</dev/null || rc=$?
   fi
 } 2> >(python3 -I -c "$CANON$REDACT_ERR" "$secrets_class" 3< <(secret_values))
 # The errors' filter has written its tail before this script goes on.
@@ -1031,6 +1094,14 @@ def detail(said, body, test_name, file):
         if own and p == own:
             mine = mine or here
     return "\n".join(head + diff)[:500], (mine or at) if asserted else at
+# A JSON report's test row counts only with one of these statuses and a name.
+STATUSES = {"passed", "failed", "pending", "skipped", "todo", "disabled", "focused"}
+def name_of(a):
+    if isinstance(a.get("fullName"), str) and a["fullName"].strip():
+        return a["fullName"]
+    titles = [t for t in (a.get("ancestorTitles") if isinstance(a.get("ancestorTitles"), list) else []) if isinstance(t, str) and t]
+    title = a.get("title")
+    return " > ".join(titles + [title]) if isinstance(title, str) and title.strip() else None
 def add(file, name, said, body="", test_name=None, counts=True, load=False):
     global seen
     seen = True
@@ -1074,24 +1145,39 @@ for name in sorted(os.listdir(dfd)):
             count("passed", nums[1])
             # The failure count is the reporter's own, or else the failed
             # tests in its results only when they are all there (as many
-            # tests as its total says); otherwise unknown.
-            files = [tr for tr in results or [] if isinstance(tr, dict)]
-            tried = sum(len([a for a in tr.get("assertionResults") or [] if isinstance(a, dict)]) for tr in files)
-            bad = 0
-            for tr in files:
-                cases = [a for a in tr.get("assertionResults") or [] if isinstance(a, dict) and a.get("status") == "failed"]
-                bad += len(cases)
-                if not cases and tr.get("status") == "failed":
-                    load_errors += 1
-                    add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "", counts=False, load=True)
-                for a in cases:
-                    titles = [t for t in (a.get("ancestorTitles") or []) if isinstance(t, str)] + [a.get("title") if isinstance(a.get("title"), str) else ""]
-                    msg = (a.get("failureMessages") or [""])[0]
-                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), "", msg if isinstance(msg, str) else "", counts=False)
-            if type(nums[2]) is int and nums[2] >= 0:
+            # rows with a status and a name as its total says); otherwise
+            # unknown. The counts it gives stand whatever its rows hold.
+            own_failed = type(nums[2]) is int and nums[2] >= 0
+            complete = results is not None and type(nums[0]) is int and nums[0] >= 0
+            tried = bad = 0
+            try:
+                for tr in results or []:
+                    if not isinstance(tr, dict):
+                        complete = False
+                        continue
+                    rows = tr.get("assertionResults")
+                    if rows is not None and not isinstance(rows, list):
+                        complete = False
+                        continue
+                    named = [(a, name_of(a)) for a in rows or [] if isinstance(a, dict) and a.get("status") in STATUSES]
+                    named = [(a, nm) for a, nm in named if nm]
+                    if len(named) != len(rows or []):
+                        complete = False
+                    tried += len(named)
+                    cases = [(a, nm) for a, nm in named if a["status"] == "failed"]
+                    bad += len(cases)
+                    if not cases and tr.get("status") == "failed" and not any(isinstance(a, dict) and a.get("status") == "failed" for a in rows or []):
+                        load_errors += 1
+                        add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "", counts=False, load=True)
+                    for a, nm in cases:
+                        msg = (a.get("failureMessages") or [""])[0] if isinstance(a.get("failureMessages"), list) else ""
+                        add(tr.get("name"), nm, "", msg if isinstance(msg, str) else "", counts=False)
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                complete = False
+            if own_failed:
                 count("failed", nums[2])
             else:
-                count("failed", bad if results is not None and type(nums[0]) is int and tried == nums[0] else None)
+                count("failed", bad if complete and tried == nums[0] else None)
         else:
             if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
                 continue
