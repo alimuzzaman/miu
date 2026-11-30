@@ -733,37 +733,56 @@ run_ci() {
 # itself (ci_secrets) never reach this script: a run that may get one gives
 # Miu no text from the job at all (secrets_class above).
 secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do printf '%s\n' "${l#*=}"; done; }
-# One form of all text from the job and Sandbox, made before any masking and
-# never changed after it, so what is masked is what Miu shows. An ECMA-48
-# parser, one character at a time (linear, no backtracking): in ground
-# state, text is kept, a line end and a tab too, a carriage return becomes a
-# line end, and every other control (C0, DEL, C1) is dropped. ESC or a C1
-# introducer starts a sequence, and nothing of a sequence is kept: an escape
-# ends at its final byte (ESC 7, ESC ( B), a CSI at its final byte
-# 0x40-0x7E, a string (OSC, DCS, SOS, PM, APC) at BEL or ST; every sequence
-# ends at the end of its line too. A control inside a sequence is part of
-# it; an ESC inside an escape or CSI starts a new one. A byte that is not
-# UTF-8 in 0x80-0x9F counts as that C1 control. Each Python filter below
-# starts with it.
+# Every text from the job and Sandbox (a JSON string, a line) is one field,
+# and a field is shown only in a form where no token can hide. Its canonical
+# form comes from an ECMA-48 parser, one character at a time (linear): in
+# ground state, text is kept, a line end and a tab too, a carriage return
+# becomes a line end, and every other control (C0, DEL, C1) is dropped. ESC
+# or a C1 introducer starts a sequence, and nothing of a sequence is kept:
+# an escape ends at its final byte (ESC 7, ESC ( B), a CSI at its final byte
+# 0x40-0x7E, a string (OSC, DCS, SOS, PM, APC) at BEL or ST. A control inside
+# a sequence is part of it; an ESC inside an escape or CSI starts a new one.
+# A byte that is not UTF-8 in 0x80-0x9F counts as that C1 control. The parser
+# keeps a map from each canonical character back to the original.
+# A field with controls is withheld whole (UNSAFE) when a sequence is left
+# open (ended by a line end or the end of the text, not its own terminator:
+# real colour codes always end), when a token form or an installation token
+# found in the original is not one unbroken run of the canonical text (a
+# sequence took part of it), or when one found in the canonical text does
+# not come from one unbroken run of the original (it spanned a sequence or a
+# control). Otherwise the canonical text is masked and shown. Each Python
+# filter below starts with this; red() is its own masking of a canonical text.
 CANON='
-import re as _re
+import bisect as _bisect, re as _re
 _C1 = {0xDC80 + i: 0x80 + i for i in range(32)}
 _CTL = _re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _STR = "\x90\x98\x9d\x9e\x9f"
-def canon(s):
-    s = s.translate(_C1)
-    if not _CTL.search(s):
-        return s
+UNSAFE = "[withheld: unsafe terminal controls]"
+ANY_TOKEN = _re.compile(r"ghs_[A-Za-z0-9]{20,}|eC1hY2Nlc3MtdG9rZW46[A-Za-z0-9+/=]{20,}|Z2hzX[A-Za-z0-9+/=]{20,}")
+def scan(s):
+    # The canonical text, its runs [canonical start, original start, length],
+    # and whether a sequence was left open.
+    out, runs, size = [], [], [0]
+    def keep(t, at):
+        if not t:
+            return
+        r = runs[-1] if runs else None
+        if r and r[0] + r[2] == size[0] and r[1] + r[2] == at:
+            r[2] += len(t)
+        else:
+            runs.append([size[0], at, len(t)])
+        out.append(t)
+        size[0] += len(t)
     # st: 0 ground, 1 escape, 2 escape intermediate, 3 CSI, 4 string, 5 ESC in a string
-    out, i, n, st = [], 0, len(s), 0
+    i, n, st, left_open = 0, len(s), 0, False
     while i < n:
         if st == 0:
             m = _CTL.search(s, i)
             if m is None:
-                out.append(s[i:])
+                keep(s[i:], i)
                 break
             j = m.start()
-            out.append(s[i:j])
+            keep(s[i:j], i)
             c, i = s[j], j + 1
             if c == "\x1b":
                 st = 1
@@ -772,13 +791,13 @@ def canon(s):
             elif c in _STR:
                 st = 4
             elif c == "\r" and (i >= n or s[i] != "\n"):
-                out.append("\n")
+                keep("\n", j)
             continue
         c = s[i]
         i += 1
         if c == "\n":
-            out.append(c)
-            st = 0
+            keep(c, i - 1)
+            st, left_open = 0, True
         elif st >= 4:
             if c == "\x07" or c == "\x9c" or (st == 5 and c == "\\"):
                 st = 0
@@ -807,7 +826,35 @@ def canon(s):
                 st = 0
             else:
                 st, i = 0, i - 1
-    return "".join(out)
+    return "".join(out), runs, left_open or st != 0
+def canon(s):
+    return scan(s.translate(_C1))[0]
+def _spans(text):
+    for v in VALUES:
+        k = text.find(v)
+        while k >= 0:
+            yield k, k + len(v)
+            k = text.find(v, k + 1)
+    for m in ANY_TOKEN.finditer(text):
+        yield m.span()
+def checked(s):
+    # The canonical text of a field, or None when it is not safe to show.
+    s = s.translate(_C1)
+    if not _CTL.search(s):
+        return s
+    c, runs, left_open = scan(s)
+    if left_open:
+        return None
+    keys = ([r[0] for r in runs], [r[1] for r in runs])
+    def whole(at, a, b):
+        k = _bisect.bisect_right(keys[at], a) - 1
+        return k >= 0 and runs[k][at] <= a and b <= runs[k][at] + runs[k][2]
+    if not all(whole(1, a, b) for a, b in _spans(s)) or not all(whole(0, a, b) for a, b in _spans(c)):
+        return None
+    return c
+def safe(s):
+    c = checked(s)
+    return UNSAFE if c is None else red(c)
 '
 # Sandbox's JSON lines are parsed, so an escaped value (\u0041...) is found too,
 # and written back ASCII-escaped. Keys where Sandbox's own schema puts them
@@ -833,11 +880,10 @@ GONE = "[secret removed]"
 CLOSE = re.compile(r"^\[[^\n]*\]\s+🏁\s+Job (?:failed|succeeded)\s*$", re.M)
 NO_NODE = "exec: \"node\": executable file not found in $PATH"
 def red(s):
-    s = canon(s)
     for v in VALUES:
         if v in s:
             s = s.replace(v, GONE)
-    return BASIC.sub(r"\1***", s)
+    return ANY_TOKEN.sub(GONE, BASIC.sub(r"\1***", s))
 def cut(s):
     # Sandbox keeps the end of a long output: a value (or its Base64) cut
     # there leaves its tail first.
@@ -857,14 +903,15 @@ def edge(s):
     if ACT_START.match(first):
         return s
     return "[cut off: the start of the kept output is withheld]" + (" " + NO_NODE if NO_NODE in first else "") + nl + rest
-def quiet_output(s):
+# What Miu reads of an output it does not see, as fixed words: the no-node
+# error, and each of act closing lines it holds (failed, succeeded or both),
+# so the outcome is the one the readable output gives.
+def outcome_words(s):
     s = canon(s)
-    keep = ["[details withheld: this job may have received CI secrets from Sandbox]"]
-    if NO_NODE in s:
-        keep.append(NO_NODE)
-    if CLOSE.search(s):
-        keep.append("[job] 🏁  Job " + ("failed" if CLOSE.findall(s)[-1].rstrip().endswith("failed") else "succeeded"))
-    return "\n".join(keep)
+    ends = {line.rstrip().rsplit(" ", 1)[-1] for line in CLOSE.findall(s)}
+    return ([NO_NODE] if NO_NODE in s else []) + ["[job] 🏁  Job " + e for e in ("failed", "succeeded") if e in ends]
+def quiet_output(s):
+    return "\n".join(["[details withheld: this job may have received CI secrets from Sandbox]"] + outcome_words(s))
 def quiet_report(o):
     if not isinstance(o, dict):
         return None
@@ -887,14 +934,19 @@ SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
     if isinstance(o, str):
         if at[:2] == ("cells", "[]") and at[2:] == ("output",):
-            return quiet_output(o) if QUIET else red(cut(edge(canon(o)) if len(o) >= KEPT else canon(o)))
+            if QUIET:
+                return quiet_output(o)
+            c = checked(o)
+            if c is None:
+                return "\n".join([UNSAFE] + outcome_words(o))
+            return red(cut(edge(c) if len(o) >= KEPT else c))
         if QUIET and at[:2] == ("cells", "[]") and at[2:] == ("error",):
             return "details withheld"
-        return red(o)
+        return safe(o)
     if isinstance(o, list):
         return [walk(x, at + ("[]",)) for x in o]
     if isinstance(o, dict):
-        return {(k if at in SCHEMA else red(k)): walk(v, at + (k,)) for k, v in o.items()}
+        return {(k if at in SCHEMA else safe(k)): walk(v, at + (k,)) for k, v in o.items()}
     return o
 for line in from_job:
     s = line.rstrip("\n")
@@ -908,9 +960,9 @@ for line in from_job:
         try:
             s = json.dumps(walk(json.loads(s)))
         except (ValueError, RecursionError):
-            s = red(s).replace("\n", " ")
+            s = safe(s).replace("\n", " ")
     else:
-        s = red(s).replace("\n", " ")
+        s = safe(s).replace("\n", " ")
     if s.startswith("miu-ci-"):
         s = "> " + s
     if s:
@@ -935,17 +987,16 @@ for v in raw:
 VALUES = sorted(forms, key=len, reverse=True)
 BASIC = re.compile(r"(AUTHORIZATION:\s*basic\s+)[A-Za-z0-9+/=]{8,}", re.I)
 def red(s):
-    s = canon(s)
     for v in VALUES:
         if v in s:
             s = s.replace(v, "[secret removed]")
-    return BASIC.sub(r"\1***", s)
+    return ANY_TOKEN.sub("[secret removed]", BASIC.sub(r"\1***", s))
 kept, size = collections.deque(), 0
 def keep(raw, end):
     global size
     if len(raw) + len(end) > CAP:
         return
-    b = red(raw.decode("utf-8", "surrogateescape")).encode("utf-8", "replace") + end
+    b = safe(raw.decode("utf-8", "surrogateescape")).encode("utf-8", "replace") + end
     if len(b) > CAP:
         return
     kept.append(b)
@@ -1028,12 +1079,14 @@ def count(key, v):
         unknown.add(key)
 def red(v):
     """The text with Miu's secret values taken out, before anything reads or
-    cuts it: so no part of a value is left at a cut."""
-    v = canon(v if isinstance(v, str) else "")
+    cuts it: so no part of a value is left at a cut (CANON: checked)."""
+    v = checked(v if isinstance(v, str) else "")
+    if v is None:
+        return UNSAFE
     for s in VALUES:
         if s in v:
             v = v.replace(s, "[secret removed]")
-    return BASIC.sub(r"\1***", v)
+    return ANY_TOKEN.sub("[secret removed]", BASIC.sub(r"\1***", v))
 def text(v, n):
     return (v.strip().splitlines() or [""])[0][:n]
 def short(f):
@@ -1159,7 +1212,7 @@ for name in sorted(os.listdir(dfd)):
                     if rows is not None and not isinstance(rows, list):
                         complete = False
                         continue
-                    named = [(a, name_of(a)) for a in rows or [] if isinstance(a, dict) and a.get("status") in STATUSES]
+                    named = [(a, name_of(a)) for a in rows or [] if isinstance(a, dict) and isinstance(a.get("status"), str) and a["status"] in STATUSES]
                     named = [(a, nm) for a, nm in named if nm]
                     if len(named) != len(rows or []):
                         complete = False
