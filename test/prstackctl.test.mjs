@@ -224,3 +224,104 @@ test('a stack about to be evicted stays when demand read again just before the r
   assert.ok(!s.calls.some((c) => c[0] === 'remove'), 'the stack now in use stays');
   assert.ok(!s.calls.some((c) => c[0] === 'add' && c[1] === `wp-pr-free-${CAP + 1}`), 'and the add it made room for waits');
 });
+
+// A paused follow builds nothing, ever (Sandbox: sb host follow status). Hub
+// #373 (2026-11-30) waited 45 minutes on pr-hub-373, paused since 2026-11-26
+// (reason owner, by a removal by hand that left no stack), until a person
+// resumed it. lib/prstacks.mjs PAUSED says what Miu does per reason.
+const pausedStatus = (reason, extra = {}) => ({ code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: true, pause_reason: reason, applied: { hub: 'h1', free: 'a', pro: 'b' }, ...extra }] }) });
+const gone = { code: 1, out: '{"ok":false,"code":"stack_not_found"}' };
+const there = { code: 0, out: JSON.stringify({ ok: true, slug: 'pr-hub-88', created_at: 'x', copy_id: 'y', ports: { mailpit: 18100 } }) };
+async function followingHub(answers, liveKeys = new Set(['WPDevelopers/xspeed-hub#88'])) {
+  const s = setup({ answers });
+  s.st.want('WPDevelopers/xspeed-hub', 88, 'hub', hubPr(88));
+  const open = new Map([['WPDevelopers/xspeed-hub#88', 'hsha88']]);
+  await s.st.scan({ open, liveKeys }); // the add
+  s.tick(6 * 60 * 1000);
+  await s.st.scan({ open, liveKeys }); // the status, paused
+  return { ...s, open, liveKeys, verbs: () => s.calls.map((c) => c[0]) };
+}
+
+test('healthy follow: no ports, no resume, no removal (unchanged)', async () => {
+  const s = await followingHub({ status: { code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: false, pause_reason: null, applied: { hub: 'h1' } }] }) } });
+  assert.deepEqual(s.verbs(), ['mem', 'add', 'status']);
+  const v = s.st.view('WPDevelopers/xspeed-hub#88');
+  assert.equal(v.state, 'following');
+  assert.equal(v.ready, true);
+  assert.equal(v.stuck, null);
+});
+
+test('paused stack_reaped: the follow is removed, and the stack is added again while its PR wants it', async () => {
+  const s = await followingHub({ status: pausedStatus('stack_reaped') });
+  assert.deepEqual(s.verbs(), ['mem', 'add', 'status', 'remove'], 'no ports check: a reaped stack is gone');
+  assert.equal(s.st.view('WPDevelopers/xspeed-hub#88').state, 'removed');
+  assert.match(s.st.view('WPDevelopers/xspeed-hub#88').text, /Sandbox reaped its stack/);
+  s.st.want('WPDevelopers/xspeed-hub', 88, 'hub', hubPr(88));
+  await s.st.scan({ open: s.open, liveKeys: s.liveKeys });
+  assert.deepEqual(s.calls.at(-1), ['add', 'pr-hub-88', 'full', 'free=dev', 'pro=dev', 'hub=feat/h88']);
+  assert.equal(s.st.view('WPDevelopers/xspeed-hub#88').state, 'following');
+});
+
+test('paused stack_removed with the stack gone: removed and added again', async () => {
+  const s = await followingHub({ status: pausedStatus('stack_removed'), ports: gone });
+  assert.deepEqual(s.verbs(), ['mem', 'add', 'status', 'ports', 'remove']);
+  assert.equal(s.st.view('WPDevelopers/xspeed-hub#88').why, 'stack_removed');
+  s.st.want('WPDevelopers/xspeed-hub', 88, 'hub', hubPr(88));
+  await s.st.scan({ open: s.open, liveKeys: s.liveKeys });
+  assert.equal(s.verbs().at(-1), 'add');
+});
+
+test('paused stack_removed, but the stack is back: resumed, never taken down', async () => {
+  const s = await followingHub({ status: pausedStatus('stack_removed'), ports: there });
+  assert.deepEqual(s.calls.slice(2), [['status', 'pr-hub-88'], ['ports', 'pr-hub-88'], ['resume', 'pr-hub-88']]);
+  assert.ok(!s.verbs().includes('remove'));
+});
+
+test('paused after an incomplete removal (owner, no stack left): removed and added again, not waited on', async () => {
+  const s = await followingHub({ status: pausedStatus('owner'), ports: gone });
+  assert.deepEqual(s.verbs(), ['mem', 'add', 'status', 'ports', 'remove']);
+  const v = s.st.view('WPDevelopers/xspeed-hub#88');
+  assert.equal(v.state, 'removed');
+  assert.match(v.text, /paused with no stack left/);
+});
+
+test('paused by owner with the stack there: resumed when a PR needs it, left alone when none does', async () => {
+  const used = await followingHub({ status: pausedStatus('owner'), ports: there });
+  assert.deepEqual(used.verbs().slice(-2), ['ports', 'resume']);
+  assert.equal(used.st.view('WPDevelopers/xspeed-hub#88').paused, false);
+  const idle = await followingHub({ status: pausedStatus('owner'), ports: there }, new Set());
+  assert.ok(!idle.verbs().includes('resume') && !idle.verbs().includes('remove'), 'a person may hold it on purpose');
+  const v = idle.st.view('WPDevelopers/xspeed-hub#88');
+  assert.equal(v.ready, false);
+  assert.match(v.stuck, /Miu resumes the follow when a pull request needs it/);
+});
+
+test('paused for a reason Miu does not know: nothing is changed, and the follow and its remedy are named', async () => {
+  const s = await followingHub({ status: pausedStatus('sandbox_update_hold') });
+  assert.deepEqual(s.verbs(), ['mem', 'add', 'status'], 'no ports, resume or remove');
+  const v = s.st.view('WPDevelopers/xspeed-hub#88');
+  assert.equal(v.state, 'following');
+  assert.equal(v.ready, false);
+  assert.match(v.stuck, /follow pr-hub-88 is paused \(sandbox_update_hold\)/);
+  assert.match(v.stuck, /sb host follow resume --name pr-hub-88 --here/);
+  assert.match(v.text, /^Paused: follow pr-hub-88/);
+});
+
+test('a resume that fails, or a stack that cannot be read, is reported and nothing is removed', async () => {
+  const r = await followingHub({ status: pausedStatus('owner'), ports: there, resume: { code: 1, out: '{"ok":false,"code":"follow_not_found"}' } });
+  assert.match(r.st.view('WPDevelopers/xspeed-hub#88').stuck, /resume failed \(follow_not_found\)/);
+  const p = await followingHub({ status: pausedStatus('owner'), ports: { code: 1, out: '{"ok":false,"code":"stack_list_unreadable"}' } });
+  assert.match(p.st.view('WPDevelopers/xspeed-hub#88').stuck, /could not tell whether its stack is still there \(stack_list_unreadable\)/);
+  assert.ok(![...r.verbs(), ...p.verbs()].includes('remove'));
+});
+
+test('a paused follow that never applied does not hold up other adds as "building"', async () => {
+  const s = setup({ answers: { status: { code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: true, pause_reason: 'sandbox_update_hold', applied: null }] }) } } });
+  s.st.want('WPDevelopers/xspeed', 1, 'free', pr(1));
+  const open = new Map([['WPDevelopers/xspeed#1', 'sha1'], ['WPDevelopers/xspeed#2', 'sha2']]);
+  await s.st.scan({ open });
+  s.tick(6 * 60 * 1000);
+  s.st.want('WPDevelopers/xspeed', 2, 'free', pr(2));
+  await s.st.scan({ open });
+  assert.ok(s.calls.some((c) => c[0] === 'add' && c[1] === 'wp-pr-free-2'));
+});

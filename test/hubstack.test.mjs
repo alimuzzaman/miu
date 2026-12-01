@@ -157,3 +157,32 @@ test('each stack\'s WordPress gets a wp-admin session on its own; one refused is
   assert.ok(asked.every((a) => /^[A-Za-z0-9]{43}\n$/.test(a.input) && !a.args.join(' ').includes(a.input.trim())));
   assert.ok(!JSON.stringify(hubs).includes(asked[0].input.trim()), 'hubs.json never holds a token');
 });
+
+// Hub #373 (2026-11-30): pr-hub-373's follow was paused (owner) with no stack,
+// and the run waited its whole 45 minutes for a build that never came.
+test('waitApplied on a paused follow: an unknown reason stops at once, a known one after the grace, never the whole timeout', async () => {
+  const c = clock();
+  let asked = 0;
+  const paused = (reason, applied = { hub: 'new' }) => async () => { asked++; return status(applied, { paused: true, pause_reason: reason }); };
+  const unknown = await waitApplied({ run: paused('sandbox_update_hold'), name: 'pr-hub-373', want: { hub: 'new' }, ...c });
+  assert.equal(unknown.ok, false, 'applied heads match, but a paused follow is not ready');
+  assert.match(unknown.why, /follow pr-hub-373 is paused \(sandbox_update_hold\)/);
+  assert.match(unknown.why, /sb host follow resume --name pr-hub-373 --here/);
+  assert.equal(asked, 1);
+  const t0 = c.now();
+  const owner = await waitApplied({ run: paused('owner', { hub: 'old' }), name: 'pr-hub-373', want: { hub: 'new' }, ...c });
+  assert.equal(owner.ok, false);
+  assert.match(owner.why, /still paused after 12 minutes/);
+  assert.ok(c.now() - t0 <= 13 * 60 * 1000, 'bounded by the grace, not the 45-minute timeout');
+});
+
+test('waitApplied: a pause the dashboard settles goes on to the build; a rebuild ends the wait at once', async () => {
+  const c = clock();
+  const resumed = [status({ hub: 'old' }, { paused: true, pause_reason: 'owner' }), status({ hub: 'old' }), status({ hub: 'new' })];
+  const ok = await waitApplied({ run: async () => resumed.shift(), name: 'pr-hub-373', want: { hub: 'new' }, ...c });
+  assert.equal(ok.ok, true);
+  const rebuilt = [status({ hub: 'old' }, { paused: true, pause_reason: 'stack_removed' }), { code: 1, out: '{"ok":false,"code":"follow_not_found"}' }];
+  const r = await waitApplied({ run: async () => rebuilt.shift(), name: 'pr-hub-373', want: { hub: 'new' }, planned: { state: 'following' }, ...c });
+  assert.equal(r.ok, false);
+  assert.match(r.why, /being built again/);
+});

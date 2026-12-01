@@ -254,3 +254,12 @@ test('session changes on one stack run one at a time, so an end is never undone 
   assert.equal(s.length, 6);
   for (let i = 0; i < s.length; i += 2) assert.deepEqual([s[i][0], s[i + 1][0]], ['start', 'end'], 'each exec ends before the next starts');
 });
+
+test('resume: the follow alone, by a name it made; nothing else', () => {
+  const h = harness();
+  const r = h.run('resume', 'pr-hub-373');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(h.calls(), [['host', 'follow', 'resume', '--name', 'pr-hub-373', '--here', '--json']]);
+  for (const args of [['dev'], ['pr-hub-1', 'x'], [], ['../pr-hub-1']]) assert.equal(h.run('resume', ...args).status, 2, args.join(' '));
+  assert.equal(h.calls().length, 1, 'Sandbox was not called for a refused name');
+});

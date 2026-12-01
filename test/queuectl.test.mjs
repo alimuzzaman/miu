@@ -227,6 +227,8 @@ test('the hold lasts until every stack the run waited for is ready, at the head 
   assert.equal(stackHold(queue, of, 3), null);
   assert.equal(stackComing({ state: 'following', applied: true }), false);
   assert.equal(stackComing({ state: 'removed' }), false);
+  assert.equal(stackComing({ state: 'following', applied: false, paused: true, stuck: 'follow pr-hub-1 is paused (x): ...' }), false, 'a pause Miu cannot settle is not coming');
+  assert.equal(stackComing({ state: 'following', applied: false, paused: true, pauseReason: 'owner' }), true, 'one it is settling still is');
 });
 
 test('an old mark with one name still holds', () => {

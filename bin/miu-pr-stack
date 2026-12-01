@@ -12,6 +12,7 @@
 #   pr-stack status <stack>                        the follow's status, JSON
 #   pr-stack ports <stack>                         the stack's ports and incarnation, JSON
 #   pr-stack remove <stack>                        follow and stack, gone
+#   pr-stack resume <stack>                        a paused follow, going again
 #   pr-stack wp-session <stack> <run>              a session for miu-qa on the stack's WordPress, JSON
 #   pr-stack wp-session-end <stack> <run>          that run's session, ended
 #
@@ -113,7 +114,7 @@ wp_eval() { # wp_eval <container> <run> <php>; stdin goes through
   "$docker" exec -i -u 33:33 -w /var/www/html -e HOME=/tmp -e "MIU_RUN=$2" "$1" wp eval --skip-plugins --skip-themes "$3"
 }
 
-[ $# -ge 1 ] || die "usage: pr-stack mem | add <stack> <wp|full> free=<b> pro=<b> [hub=<b>] | status <stack> | ports <stack> | remove <stack> | wp-session <stack> <run> | wp-session-end <stack> <run>"
+[ $# -ge 1 ] || die "usage: pr-stack mem | add <stack> <wp|full> free=<b> pro=<b> [hub=<b>] | status <stack> | ports <stack> | remove <stack> | resume <stack> | wp-session <stack> <run> | wp-session-end <stack> <run>"
 verb=$1; shift
 case $verb in
   mem)
@@ -196,6 +197,13 @@ print(json.dumps({"ok": True, "slug": name, "created_at": s.get("created_at"), "
       [ ! -L "$work" ] && [ -d "$work" ] || die "$work is not a plain folder; left as it is"
       rm -rf -- "$work"
     fi
+    ;;
+  resume)
+    # A follow paused by someone else (lib/prstackctl.mjs settlePause, only
+    # while its stack is there). Resume changes no stack: the follower builds
+    # what its branches have, as it does after any commit.
+    [ $# -eq 1 ] && name_ok "$1" || die "usage: pr-stack resume <stack>"
+    here follow resume --name "$1"
     ;;
   wp-session|wp-session-end)
     [ $# -eq 2 ] && name_ok "$1" && [[ $1 != wp-* ]] && run_ok "$2" || die "usage: pr-stack $verb <full stack> <run>"
