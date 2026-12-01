@@ -2,7 +2,6 @@
 // and still set after the dashboard restarts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,8 +17,8 @@ fs.writeFileSync(path.join(profilesDir, 'project.json'), JSON.stringify({ owner:
 const port = 40000 + Math.floor(Math.random() * 20000);
 const env = { ...process.env, HOME: tmp, MIU_PROFILES: profilesDir, MIU_AUTH: '', MIU_HOST: '127.0.0.1', MIU_SANDBOX_USER: '', MIU_SANDBOX_WORKER: '' };
 
-function startDashboard(overrides = {}, runsDir = runs) {
-  const child = spawn(process.execPath, [path.join(ROOT, 'bin/qa-dashboard'), '--port', String(port), '--runs', runsDir], { env: { ...env, ...overrides }, stdio: ['ignore', 'pipe', 'pipe'] });
+function startDashboard() {
+  const child = spawn(process.execPath, [path.join(ROOT, 'bin/qa-dashboard'), '--port', String(port), '--runs', runs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`no start in 20 s:\n${out}`)), 20000);
@@ -91,55 +90,4 @@ test('the CLI says so when no dashboard answers', { timeout: 30000 }, () => {
   const r = spawnSync(process.execPath, [path.join(ROOT, 'bin/miu-queue'), 'status', '--runs', lone], { encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /is the dashboard running/);
-});
-
-test('only signed-in admins can manage Gmail through the dashboard', { timeout: 30000 }, async () => {
-  const store = fs.mkdtempSync(path.join(tmp, 'mcp-'));
-  const users = path.join(store, 'users.json');
-  const roles = ['owner', 'member'];
-  fs.writeFileSync(users, JSON.stringify({ users: roles.map((role) => ({ id: role, role })) }));
-  fs.writeFileSync(path.join(store, '.sessions.json'), JSON.stringify(Object.fromEntries(roles.map((role) => [
-    createHash('sha256').update(role + '-test-session').digest('hex'),
-    { uid: role, exp: Date.now() + 60000 },
-  ]))));
-  const origin = 'https://miu.example.test';
-  const dash = await startDashboard({
-    MIU_USERS_FILE: users, MIU_PUBLIC_URL: origin,
-    MIU_GMAIL_CLIENT_ID: 'fake-id', MIU_GMAIL_CLIENT_SECRET: 'fake-secret',
-    MIU_GMAIL_QA_EMAIL: 'qa@example.test', MIU_AGENT_USER: 'synthetic-qa-agent',
-  }, store);
-  function request(route, { role, method = 'GET', sameOrigin = true } = {}) {
-    return fetch(`http://127.0.0.1:${port}${route}`, {
-      method, redirect: 'manual',
-      headers: {
-        ...(role ? { Cookie: 'miu_session=' + role + '-test-session' } : {}),
-        ...(method === 'POST' ? { 'X-QA-Dashboard': '1', Origin: sameOrigin ? origin : 'https://other.example.test' } : {}),
-      },
-    });
-  }
-  try {
-    assert.equal((await request('/api/mcp')).status, 401);
-    assert.equal((await request('/api/mcp', { role: 'member' })).status, 403);
-    const listing = await (await request('/api/mcp', { role: 'owner' })).json();
-    assert.deepEqual(listing.servers.map((entry) => entry.id), ['rexenv', 'gmail']);
-    assert.equal(listing.servers[1].configured, true);
-    assert.ok(!JSON.stringify(listing).includes('fake-secret'));
-    const route = '/api/mcp/gmail/authorize';
-    assert.equal((await request(route, { role: 'member', method: 'POST' })).status, 403);
-    assert.equal((await request(route, { role: 'owner', method: 'POST', sameOrigin: false })).status, 403);
-    const result = await (await request(route, { role: 'owner', method: 'POST' })).json();
-    const grant = new URL(result.url);
-    assert.equal(grant.origin, 'https://accounts.google.com');
-    assert.equal(grant.searchParams.get('redirect_uri'), origin + '/auth/mcp/gmail/callback');
-    assert.ok(!result.url.includes('fake-secret'));
-    const finish = '/auth/mcp/gmail/callback?code=do-not-reflect&state=' + grant.searchParams.get('state');
-    for (const role of [undefined, 'member']) {
-      const response = await request(finish, { role });
-      assert.equal(response.status, 303);
-      assert.equal(response.headers.get('location'), '/?gmail=expired#settings/ai');
-      assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
-    }
-    const denied = await request('/auth/mcp/gmail/callback?error=access_denied&state=' + grant.searchParams.get('state'), { role: 'owner' });
-    assert.equal(denied.headers.get('location'), '/?gmail=denied#settings/ai');
-  } finally { await stop(dash); }
 });

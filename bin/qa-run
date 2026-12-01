@@ -23,6 +23,8 @@ import { validate, computeVerdict, renderComment, renderFull, loadLedger, screen
 import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
 import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, partnerSettled, LABELS, setLabelNames, noteLocalImages } from '../lib/publish.mjs';
 import { runAgent } from '../lib/agent.mjs';
+import { codexBinary } from '../lib/codex.mjs';
+import { prepareQaLicense } from '../lib/qa-license-otp.mjs';
 import { engineOf, ENGINES } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
 import { AGENT_USER, AGENT_QASITE, shareRunDir, rmAny, agentBasePath } from '../lib/agentuser.mjs';
@@ -702,6 +704,30 @@ fs.writeFileSync(path.join(runDir, 'docs/methodology.md'), instr('methodology'))
 writeGuardHosts();
 fs.cpSync(GUARD, path.join(runDir, 'env/qa-network-guard'), { recursive: true });
 write('profile.json', profile);
+// A license is additional coverage. Unavailable OTPs never park a QA run.
+if (process.env.MIU_QA_LICENSE_OTP === '1' && !dryRun && !flag('--skip-agent') &&
+    qaSites?.pr && qaSites?.dev && ROLES.pro?.slug) {
+  const statuses = {};
+  try {
+    const login = authFor('codex', 'plan');
+    const bin = codexBinary();
+    const env = applyAuth(process.env, login);
+    for (const side of ['pr', 'dev']) {
+      const pro = qaSites[side].runs?.[ROLES.pro.slug];
+      if (!pro || pro === 'none') continue;
+      statuses[side] = await prepareQaLicense({ site: qaSites[side], side, bin, env, enabled: true });
+      log(`QA license ${side}: ${statuses[side]}`);
+    }
+    write('qa-license.json', statuses);
+  } catch {
+    log('Optional QA license setup unavailable');
+  }
+  if (statuses.pr !== 'active' || statuses.dev !== 'active') {
+    infra.push({ what: 'Optional QA license activation did not complete on both sites',
+      impact: 'Keep testing. Do not compare behavior that requires both sides to be licensed.',
+      blocking: false });
+  }
+}
 write('infra-before-agent.json', infra);
 const binDir = path.join(runDir, 'bin');
 fs.mkdirSync(binDir, { recursive: true });

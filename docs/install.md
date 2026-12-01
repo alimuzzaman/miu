@@ -176,25 +176,36 @@ sudo userdel -r miu-agent; sudo userdel -r miu
 sudo apt-get remove rexenv
 ```
 
-## Gmail authorization in MCP settings
+## MCP settings
 
-Under **Settings → AI & agents → MCP settings**, a signed-in admin can authorize
-a dedicated QA Gmail mailbox, test the connection, or remove it from Miu.
+Under **Settings → AI & agents → MCP settings**, Miu lists RexEnv as a
+managed tool for QA sites. Install and authorize Gmail through `/plugins` in
+interactive Codex using Miu's Codex account. **Test Gmail connection** reuses
+that authorization to check the Inbox label. The dashboard reports the result
+without returning label data or starting a QA run. Automated QA agents keep
+their own MCP settings.
 
-Use a Miu installation with a separate QA agent account. Create a Google OAuth
-web client with the Gmail API enabled. Register the
-callback URL shown in the modal. It is the HTTPS value of `MIU_PUBLIC_URL`
-followed by `/auth/mcp/gmail/callback`. Configure the dashboard service with
-`MIU_GMAIL_CLIENT_ID`, `MIU_GMAIL_CLIENT_SECRET`, and `MIU_GMAIL_QA_EMAIL`. The
-last value is the exact Gmail address set aside for QA. Keep the client secret
-in the server's secret store. After restarting the dashboard, select
-**Authorize Gmail** and sign in to that mailbox at Google.
+### Optional QA license activation
 
-The status and connection test use the Gmail account profile. Miu stores the
-read-only refresh credential in `~/.config/miu/mcp/gmail.json` (mode 0600).
-**Remove from Miu** removes that saved credential. To revoke the grant at
-Google, remove the app in the QA account's Google connections.
+Set `MIU_QA_LICENSE_OTP=1` on the Miu service to try license activation for
+both warm WordPress QA sites after they are reset and before the agent starts.
+Report-only runs and runs without Pro skip this step. Failure is recorded as
+a coverage gap. The rest of testing continues.
 
-Gmail authorization is separate from the QA agent's MCP tools. This setting
-does not give QA agents access to mail or automate OTP entry. RexEnv appears
-as a managed server.
+Install a trusted executable at `/usr/local/lib/miu/qa-license`. Miu requires
+the executable and its parent directories to be root-owned and neither
+group- nor world-writable. The helper receives one JSON request on stdin:
+
+- `{action: "start", target: {id, domain, side}}` begins activation. Return
+  `{status: "active"}` if the site has a verified license. If the licensing
+  service sends mail, return `{status: "otp_required", reference, sender, recipient}`.
+  The reference must be unique to this attempt and appear in the email subject.
+- `{action: "submit", target, reference, otp}` completes that same attempt.
+  Return `{status: "active"}` only after verifying the site's license.
+
+The helper must bind attempts to the named QA site and use the approved
+license broker. It must keep license keys away from PR code. Miu polls the
+authorized Gmail plugin for up to 30 seconds for a fresh message matching the
+sender, recipient and reference. The email must contain a text part with one
+labeled six-digit code. Miu sends the code only to the helper on stdin and
+records status only. This does not change the QA site's network guard.

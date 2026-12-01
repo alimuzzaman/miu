@@ -21,7 +21,8 @@ import { project, profiles, roles, profileOf } from '../lib/project.mjs';
 import { addProfile, saveProfile, profileText } from '../lib/newprofile.mjs';
 import { MODELS, ENGINES, EFFORTS, engineOf } from '../lib/engines.mjs';
 import * as conn from '../lib/connections.mjs';
-import { createGmailConnection } from '../lib/gmail.mjs';
+import { codexBinary } from '../lib/codex.mjs';
+import { checkGmailPlugin } from '../lib/gmail-plugin.mjs';
 import { rmAny } from '../lib/agentuser.mjs';
 import { listInstructions, saveInstruction } from '../lib/instructions.mjs';
 import * as cloud from '../lib/cloudinary.mjs';
@@ -48,8 +49,7 @@ import { runSandboxCi, adoptSandboxCi, sweepMirrorCopies, drainCi, lockDirOf } f
 import { ensureRepo } from '../lib/worktrees.mjs';
 import { createStacks, sudoRunner, WORKER as STACK_WORKER } from '../lib/prstackctl.mjs';
 
-const gmail = createGmailConnection();
-// Only the dashboard uses the OAuth client. It starts QA and CI subprocesses.
+// A deployment may still carry the old Gmail OAuth secret. Keep it out of QA subprocesses.
 delete process.env.MIU_GMAIL_CLIENT_SECRET;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1867,6 +1867,7 @@ async function githubAppCallback(url, res) {
 // ---- sign-in and request safety
 const authCfg = () => auth.authConfig({ port: PORT, host: HOST });
 const sessions = auth.sessionStore(RUNS);
+let gmailCheck;
 const escHtml = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // A request from this machine without a proxy in between (set-up only).
 const isLocal = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && !req.headers['x-forwarded-for'];
@@ -1984,8 +1985,7 @@ const server = http.createServer((req, res) => {
   securityHeaders(res);
   const json = (o) => { res.writeHead(o ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
   const cfg = authCfg();
-  const sessionId = auth.readCookie(req);
-  const session = sessions.get(sessionId);
+  const session = sessions.get(auth.readCookie(req));
   // Who this is and what they may do: the account's role, read fresh on each
   // request so a change of role or a removal takes effect at once. With
   // sign-in off (this machine, no accounts yet) the person at the keyboard is
@@ -1994,24 +1994,6 @@ const server = http.createServer((req, res) => {
   const role = !cfg.required ? 'owner' : me?.role ?? null;
   if (me) users.touch(me.id);
   const admin = users.atLeast(role, 'admin');
-  if (url.pathname === '/auth/mcp/gmail/callback' && req.method === 'GET') {
-    const done = (result) => {
-      res.writeHead(303, { Location: '/?gmail=' + result + '#settings/ai',
-        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
-      res.end();
-    };
-    // Handle this before the sign-in page can carry the OAuth code into a return URL.
-    if (!me || !admin) return done('expired');
-    const stillAdmin = () => {
-      const current = sessions.get(sessionId);
-      return current?.uid === me.id && users.atLeast(users.get(me.id)?.role, 'admin');
-    };
-    gmail.finish(cfg.publicUrl, sessionId, {
-      state: url.searchParams.get('state'), code: url.searchParams.get('code'),
-      error: url.searchParams.get('error'),
-    }, stillAdmin).then(done, () => done('failed'));
-    return;
-  }
   // ---- sign-in routes
   if (url.pathname === '/auth/setup') {
     if (users.hasUsers()) { res.writeHead(302, { Location: '/' }); return res.end(); }
@@ -2091,16 +2073,6 @@ const server = http.createServer((req, res) => {
     if (url.pathname === '/api/github-user') return json(ghuser.loginState());
     if (url.pathname === '/api/suggest') { ruleSuggestions().then(json, (e) => json({ error: e.message })); return; }
     if (url.pathname === '/api/screenshots') { shotsUsage().then(json, (e) => json({ error: e.message })); return; }
-    if (url.pathname === '/api/mcp') {
-      try {
-        return json({ servers: [
-          { id: 'rexenv', auth: 'managed' },
-          { id: 'gmail', auth: 'oauth', ...(me ? gmail.status(cfg.publicUrl) : {}), signedIn: !!me },
-        ] });
-      } catch {
-        return json({ error: 'Miu cannot read its saved Gmail connection.' });
-      }
-    }
     if (url.pathname === '/api/connections') {
       // A sign-in the service refused in a run shows as not connected, whatever the CLI says.
       const modes = getConfig().connections ?? {};
@@ -2193,15 +2165,14 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/github-user/connect') { ghuser.startLogin().then(json, (e) => json({ error: e.message })); return; }
       if (url.pathname === '/api/github-user/disconnect') return json(ghuser.disconnect());
       if (url.pathname === '/api/github-user/push-token') { ghuser.savePushToken(data.token, repos()).then(json, (e) => json({ error: e.message })); return; }
-      if (/^\/api\/mcp\/gmail\/(authorize|test|disconnect)$/.test(url.pathname)) {
-        if (!me || !admin) return deny('Sign in as a Miu admin to manage Gmail.');
-        try {
-          if (url.pathname.endsWith('/authorize')) return json(gmail.start(cfg.publicUrl, sessionId));
-          if (url.pathname.endsWith('/disconnect')) return json(gmail.disconnect());
-          gmail.test().then(json, () => json({ error: 'Gmail could not verify the connection. Authorize the QA mailbox again.' }));
-        } catch {
-          return json({ error: 'The Gmail connection could not be changed. Check the server setup and try again.' });
-        }
+      if (url.pathname === '/api/mcp/gmail/test') {
+        const login = conn.authFor('codex', 'plan');
+        if (!login.env.CODEX_HOME) return json({ ok: false, error: 'Sign in to Codex in AI & agents first.' });
+        gmailCheck ??= checkGmailPlugin(codexBinary(), conn.applyAuth(process.env, login))
+          .catch(() => ({ ok: false })).finally(() => { gmailCheck = undefined; });
+        gmailCheck.then((result) => json(result.ok ? result : {
+          ok: false, error: 'Gmail could not verify the Inbox label. Check Gmail authorization in Codex.',
+        }));
         return;
       }
       // AI connections. A secret comes in once and only its last four characters go back out.
@@ -2306,7 +2277,7 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(405); res.end();
 });
-const ADMIN_ONLY = /^\/(api\/config|api\/profiles(\/save)?|github-app\/profile|api\/instructions|api\/github-user(\/[\w-]+)?|api\/app-secret|api\/connections(\/[\w-]+)?|api\/mcp(\/gmail\/[\w-]+)?|github-app(\/callback)?)$/;
+const ADMIN_ONLY = /^\/(api\/config|api\/profiles(\/save)?|github-app\/profile|api\/instructions|api\/github-user(\/[\w-]+)?|api\/app-secret|api\/connections(\/[\w-]+)?|api\/mcp\/gmail\/test|github-app(\/callback)?)$/;
 process.on('uncaughtException', (e) => console.error('dashboard error (kept running):', e));
 {
   const cfg = authCfg();
