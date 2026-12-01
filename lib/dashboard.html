@@ -335,6 +335,14 @@ input.credit.wide { width: 260px; max-width: 100%; }
 .dlgbar { display: flex; justify-content: flex-end; gap: 8px; }
 .btn.primary.danger { background: var(--bad); border-color: var(--bad); color: #1a0d0e; }
 .dlgbar #dlgNo[hidden] { display: none; }
+.mcp-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#mcpSettings { box-sizing: border-box; width: min(520px, calc(100% - 32px)); max-height: calc(100% - 32px); color: var(--ink); }
+#mcpSettings::backdrop { background: rgba(0,0,0,.55); }
+.mcp-server { padding: 14px 0; border-top: 1px solid var(--line2); }
+.mcp-server p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.mcp-server .dlgbar { justify-content: flex-start; flex-wrap: wrap; margin-top: 10px; }
+#mcpStatus { color: var(--ink2); font-size: 13px; margin: 8px 0; }
+#mcpStatus:empty { display: none; }
 .filters { margin: 14px 0 6px; position: sticky; top: 0; z-index: 5; background: var(--main); padding: 8px 0 6px; }
 .fbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .fsearch { flex: 1 1 280px; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; background: var(--raise); border: 1px solid var(--line2); border-radius: 9px; color: var(--muted); }
@@ -658,6 +666,12 @@ h3.h small { color: var(--muted); font-weight: 400; font-size: 13px; }
 <div class="menu fmenu" id="fmenu" hidden></div>
 <div class="tip" id="tip" role="tooltip" hidden></div>
 <div class="dlg" id="dlg" hidden><div class="dlgbox" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h2 id="dlgT"></h2><p id="dlgB"></p><div class="dlgbar"><button class="btn" id="dlgNo"></button><button class="btn primary" id="dlgYes"></button></div></div></div>
+<dialog id="mcpSettings" class="dlgbox" aria-labelledby="mcpTitle">
+  <h2 id="mcpTitle">MCP settings</h2>
+  <div id="mcpServers" aria-busy="false"></div>
+  <div id="mcpStatus" role="status"></div>
+  <form method="dialog" class="dlgbar"><button class="btn" autofocus>Done</button></form>
+</dialog>
 <div class="ov" id="ov" role="dialog" aria-modal="true"><div class="obar"><span id="ovCap"></span><div><a class="btn" id="ovOpen" target="_blank" rel="noopener">Open original</a><button class="btn" data-ov="close">Close</button></div></div><div class="stage" id="ovStage"></div><button class="ovnav prev" data-ov="prev" aria-label="Previous"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button><button class="ovnav next" data-ov="next" aria-label="Next"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button><div class="ovcount" id="ovCount"></div></div>
 
 <script>
@@ -1238,6 +1252,99 @@ document.addEventListener('click', async (e) => {
   loadConns(true);
 });
 
+/* ---------- MCP settings ---------- */
+const mcpDialog = $('#mcpSettings');
+const mcpServers = $('#mcpServers');
+const mcpStatus = $('#mcpStatus');
+const mcpResults = {
+  connected: 'Gmail authorized.',
+  denied: 'Google authorization canceled.',
+  expired: 'Authorization expired. Sign in and try again.',
+  failed: 'Gmail authorization failed. Choose the designated QA mailbox and check the Google OAuth settings.',
+};
+let mcpBusy = false;
+
+async function loadMcpSettings() {
+  mcpServers.setAttribute('aria-busy', 'true');
+  try {
+    const response = await fetch('/api/mcp');
+    const data = await response.json();
+    if (!response.ok || !Array.isArray(data.servers)) throw new Error();
+    const gmail = data.servers.find((server) => server.id === 'gmail');
+    const rexenv = data.servers.some((server) => server.id === 'rexenv');
+    mcpServers.innerHTML = (rexenv
+      ? '<section class="mcp-server"><b>RexEnv</b><p>Managed by Miu for QA sites.</p></section>'
+      : '') + (gmail ? '<section class="mcp-server"><b>Gmail</b><p>' +
+      (gmail.connected ? 'Authorized for ' + esc(gmail.email) :
+        gmail.configured ? 'Awaiting authorization' : 'Google OAuth setup required') + '</p>' +
+      '<p>Read-only access to the designated QA mailbox. QA agents have no inbox access.</p>' +
+      (!gmail.configured && gmail.redirectUri
+        ? '<p>Google callback URL <code>' + esc(gmail.redirectUri) + '</code></p>' : '') +
+      (!gmail.signedIn
+        ? '<p>Sign in as a Miu admin to authorize Gmail.</p>' : !gmail.configured
+        ? '<p>' + (gmail.isolatedAgent
+          ? 'Set the Gmail OAuth client and QA mailbox in Miu’s server config. Use an HTTPS public URL.'
+          : 'Gmail authorization requires a separate QA agent account.') + '</p>' : '') +
+      (gmail.signedIn && (gmail.configured || gmail.saved)
+        ? '<div class="dlgbar">' +
+        (gmail.configured ? '<button class="btn primary" data-mcp-gmail="authorize">' +
+          (gmail.connected ? 'Authorize again' : 'Authorize Gmail') + '</button>' : '') +
+        (gmail.connected ? '<button class="btn" data-mcp-gmail="test">Test connection</button>' : '') +
+        (gmail.saved ? '<button class="btn" data-mcp-gmail="disconnect">Remove from Miu</button>' : '') +
+        '</div>' : '') + '</section>' : '');
+  } catch {
+    mcpServers.textContent = 'MCP settings could not be loaded.';
+  } finally {
+    mcpServers.setAttribute('aria-busy', 'false');
+  }
+}
+
+function openMcpSettings(message = '') {
+  if (!mcpDialog.open) {
+    mcpServers.textContent = 'Loading MCP settings…';
+    mcpDialog.showModal();
+  }
+  mcpStatus.textContent = message;
+  return loadMcpSettings();
+}
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest?.('[data-mcp-open]')) openMcpSettings();
+});
+mcpDialog.addEventListener('click', async (e) => {
+  const action = e.target.closest?.('[data-mcp-gmail]')?.dataset.mcpGmail;
+  if (!action || mcpBusy) return;
+  mcpBusy = true;
+  mcpStatus.textContent = action === 'test' ? 'Checking Gmail…' : 'Working…';
+  const controls = [...mcpDialog.querySelectorAll('[data-mcp-gmail]')];
+  controls.forEach((button) => { button.disabled = true; });
+  try {
+    const result = await post('/api/mcp/gmail/' + action, {});
+    if (result.error) { mcpStatus.textContent = result.error; return; }
+    if (action === 'authorize') {
+      const url = new URL(result.url);
+      if (url.origin !== 'https://accounts.google.com') throw new Error();
+      location.assign(url.href);
+      return;
+    }
+    if (!result.ok) throw new Error();
+    mcpStatus.textContent = action === 'test' ? 'Gmail can read the QA mailbox profile.' : 'Gmail removed from Miu.';
+    if (action === 'disconnect') { await loadMcpSettings(); mcpDialog.querySelector('form button').focus(); }
+  } catch {
+    mcpStatus.textContent = 'Could not complete the Gmail action. Try again.';
+  } finally {
+    mcpBusy = false;
+    controls.forEach((button) => { button.disabled = false; });
+  }
+});
+const mcpReturn = new URL(location.href);
+const mcpResult = mcpReturn.searchParams.get('gmail');
+if (mcpResult && Object.hasOwn(mcpResults, mcpResult)) {
+  mcpReturn.searchParams.delete('gmail');
+  history.replaceState(history.state, '', mcpReturn);
+  openMcpSettings(mcpResults[mcpResult]);
+}
+
 /* ---------- settings page ---------- */
 // AI connections first, then what Miu tests and where it reports.
 // Settings is split into sections, one shown at a time, each with its own
@@ -1298,7 +1405,8 @@ function renderSettings(force) {
     srow({ cfg: 'testConflicts', on: cfg.testConflicts, title: 'Test pull requests with merge conflicts', help: cfg.testConflicts ? 'Miu tests the branch as it is. The result may change once the conflicts are resolved.' : 'Miu asks the author to resolve the conflicts and tests the next commit.' }) +
     '</div></div>' + rulesPanel(cfg),
       }[tab]();
-      return '<h2 class="shead">AI &amp; agents</h2>' +
+      return '<div class="mcp-heading"><h2 class="shead">AI &amp; agents</h2>' +
+    '<button class="btn" data-mcp-open aria-haspopup="dialog">MCP settings</button></div>' +
     '<p class="ssub">How Miu reaches each model: an account sign-in billed to its plan, an API key billed per token, or off.</p>' +
     connsPanel() + storageNote() +
     '<nav class="stabs" aria-label="AI &amp; agents">' + AI_TABS.map(([id, label]) => '<a class="stab' + (id === tab ? ' on' : '') + '" href="#settings/ai/' + id + '"' + (id === tab ? ' aria-current="page"' : '') + '>' + esc(label) + (id === 'rules' || id === 'fixes' ? (() => { const on = id === 'rules' ? cfg.autoTest : cfg.fix?.on; return '<span class="tpill' + (on ? ' on' : '') + '">' + (on ? 'On' : 'Off') + '</span>'; })() : '') + '</a>').join('') + '</nav>' + pane;

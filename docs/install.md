@@ -175,3 +175,26 @@ sudo rm -rf /srv/miu /srv/miu-releases /srv/miu-data /opt/miu /etc/miu /usr/loca
 sudo userdel -r miu-agent; sudo userdel -r miu
 sudo apt-get remove rexenv
 ```
+
+## Gmail authorization in MCP settings
+
+Under **Settings → AI & agents → MCP settings**, a signed-in admin can authorize
+a dedicated QA Gmail mailbox, test the connection, or remove it from Miu.
+
+Use a Miu installation with a separate QA agent account. Create a Google OAuth
+web client with the Gmail API enabled. Register the
+callback URL shown in the modal. It is the HTTPS value of `MIU_PUBLIC_URL`
+followed by `/auth/mcp/gmail/callback`. Configure the dashboard service with
+`MIU_GMAIL_CLIENT_ID`, `MIU_GMAIL_CLIENT_SECRET`, and `MIU_GMAIL_QA_EMAIL`. The
+last value is the exact Gmail address set aside for QA. Keep the client secret
+in the server's secret store. After restarting the dashboard, select
+**Authorize Gmail** and sign in to that mailbox at Google.
+
+The status and connection test use the Gmail account profile. Miu stores the
+read-only refresh credential in `~/.config/miu/mcp/gmail.json` (mode 0600).
+**Remove from Miu** removes that saved credential. To revoke the grant at
+Google, remove the app in the QA account's Google connections.
+
+Gmail authorization is separate from the QA agent's MCP tools. This setting
+does not give QA agents access to mail or automate OTP entry. RexEnv appears
+as a managed server.
