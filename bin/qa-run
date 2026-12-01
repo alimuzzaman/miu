@@ -57,10 +57,23 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i > -1 ? argv[i + 1] :
 
 const repo = opt('--repo', process.env.QA_REPO);
 const pr = Number(opt('--pr', process.env.QA_PR));
-if (!repo || !pr) { console.error('usage: qa-run --repo OWNER/NAME --pr N [--dry-run]'); process.exit(2); }
+if (!repo || !pr) { console.error('usage: qa-run --repo OWNER/NAME --pr N [--dry-run | --no-labels --github-app SLUG]'); process.exit(2); }
 const dryRun = flag('--dry-run');
 const manual = flag('--manual-queue-start');
+const noLabels = flag('--no-labels');
+const appSlug = opt('--github-app');
+if ((noLabels && (dryRun || manual || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(appSlug ?? ''))) ||
+    (!noLabels && flag('--github-app'))) {
+  console.error('Use --no-labels with --github-app SLUG for a direct CLI run.');
+  process.exit(2);
+}
+const appAuthor = noLabels ? `${appSlug}[bot]` : undefined;
+if (noLabels) await gh.requireGitHubApp(appSlug);
 const runDir = path.resolve(opt('--run-dir', path.join(process.env.RUNNER_TEMP ?? path.join(ROOT, 'runs'), `${repo.split('/')[1]}-${pr}-${Date.now()}`)));
+if (noLabels && ['qa-run.json', 'labels-before.json'].some((f) => fs.existsSync(path.join(runDir, f)))) {
+  console.error('Use a fresh run directory with --no-labels.');
+  process.exit(2);
+}
 const ctx = path.join(runDir, 'context');
 fs.mkdirSync(ctx, { recursive: true });
 // Pinned, not an alias, so a CLI update can't change the model under a run.
@@ -68,7 +81,7 @@ fs.mkdirSync(ctx, { recursive: true });
 let model = opt('--model', process.env.QA_MODEL ?? 'claude-opus-5-5');
 // The label names from Settings, by role (lib/labels.mjs); a bad value keeps the defaults.
 try { setLabelNames(JSON.parse(opt('--labels', 'null'))); } catch { /* defaults */ }
-fs.writeFileSync(path.join(runDir, 'qa-run.json'), JSON.stringify({ pid: process.pid, model, repo, pr, started: new Date().toISOString() }));
+fs.writeFileSync(path.join(runDir, 'qa-run.json'), JSON.stringify({ pid: process.pid, model, repo, pr, started: new Date().toISOString(), ...(noLabels ? { githubApp: appSlug } : {}) }));
 const profile = profileOf(repo);
 if (!profile) { console.error(`No test profile for ${repo}: add one to the profiles folder (see docs/profiles.md).`); process.exit(2); }
 // The project's own notes and live hosts, appended to the agent's instructions.
@@ -348,13 +361,13 @@ log('triage', JSON.stringify(triage));
     log(`conflict: ${repo}#${pr} cannot merge into ${prData.baseRefName}${conflicts.length ? ` (${conflicts.length} file(s): ${conflicts.slice(0, 5).join(', ')})` : ''}; not testing`);
     fs.writeFileSync(path.join(runDir, 'conflict.json'), JSON.stringify({ kind: 'conflict', sha, base: prData.baseRefName, files: conflicts, at: new Date().toISOString() }, null, 2));
     if (manual) log('Manual run with a merge conflict. The result stays on the dashboard.');
-    else if (!dryRun) await withAppToken(() => askToResolve({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, files: conflicts, log }), log);
+    else if (!dryRun && !noLabels) await withAppToken(() => askToResolve({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, files: conflicts, log }), log);
     process.exit(0);
   }
   if (!flag('--force') && trial?.noChange) {
     log(`already in ${prData.baseRefName}: merging ${repo}#${pr} changes nothing; not testing`);
     fs.writeFileSync(path.join(runDir, 'conflict.json'), JSON.stringify({ kind: 'already_in_base', sha, base: prData.baseRefName, files: [], at: new Date().toISOString() }, null, 2));
-    if (!dryRun) await withAppToken(() => askToClose({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, log }), log);
+    if (!dryRun && !noLabels) await withAppToken(() => askToClose({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, log }), log);
     process.exit(0);
   }
 }
@@ -371,6 +384,10 @@ const members = [
 // A settled partner (lib/publish.mjs partnerSettled) is tested as code only:
 // the run never writes a status, a label or a comment to it.
 for (const m of members.slice(1)) {
+  if (noLabels) {
+    m.readOnly = true;
+    continue;
+  }
   try { m.readOnly = partnerSettled(await getLabels(m.repo, m.pr)); }
   catch (e) { m.readOnly = true; log(`labels not read on ${m.key}, so the run leaves it alone:`, e.message.split('\n')[0]); }
   if (m.readOnly) log(`${m.key}: has a person's result or a test running, so this run tests its code and writes nothing to it`);
@@ -383,7 +400,7 @@ const waivers = { members: members.map(({ key, repo: r, pr: n, label }) => ({ ke
 if (waivers.waivers.length) { write('waivers.json', waivers.waivers.map(({ id, key, kind, title, rule, severity, by, reason }) => ({ id, pr: key, kind, title, rule, severity, by, reason }))); log(`waivers: ${waivers.waivers.map((w) => `${w.key} ${w.id}`).join(', ')}`); }
 // Labels each PR had before, so an inconclusive or stopped run can put them back.
 const labelsBefore = {};
-if (!dryRun && !manual) await withAppToken(async (asApp) => {
+if (!dryRun && !manual && !noLabels) await withAppToken(async (asApp) => {
   log(`github: writing as ${asApp ? 'the Miu App' : 'the local gh login'}`);
   for (const m of writable) {
     try { await setStatus({ repo: m.repo, sha: m.sha, verdict: 'pending', url: runUrl }); } catch (e) { log(`status not set on ${m.key}:`, e.message.split('\n')[0]); }
@@ -755,7 +772,7 @@ async function waitAndExit(reasons) {
   const what = reasons.map((r) => r.what);
   fs.writeFileSync(path.join(runDir, 'waiting.json'), JSON.stringify({ at: new Date().toISOString(), reasons: what }, null, 2));
   log(`waiting: not testing until this is fixed: ${what.join(' | ')}`);
-  try {
+  if (!noLabels) try {
     const before = JSON.parse(fs.readFileSync(path.join(runDir, 'labels-before.json'), 'utf8'));
     for (const b of before.members?.length ? before.members : [before]) {
       await setLabels(b.repo, b.pr, { add: (b.labels ?? []).filter((l) => l !== LABELS.ongoing), remove: [LABELS.ongoing] }).catch((e) => log(`labels ${b.repo}#${b.pr}: ${e.message}`));
@@ -1044,7 +1061,7 @@ if (waitToPost) {
     log('Manual run waiting for CI before posting. The report is on the dashboard.');
   } catch (e) { log(`Could not queue posting after CI: ${e.message}. The result stays on the dashboard.`); }
 }
-if (publishNow) await withAppToken(async (asApp) => {
+async function publish(asApp) {
   const ciNow = ciBlock(manual ? ciList : ciEntries(ciMembers, lookup, (r) => readCiRecords(CI_DIR, r)));
   // Every PR of the run, each step on its own (lib/publish.mjs postMember): a
   // failure in one must not stop the others, and the labels always move off
@@ -1052,26 +1069,30 @@ if (publishNow) await withAppToken(async (asApp) => {
   // nothing to judge (no criteria of its own or shared) gets its labels back.
   const posted = [];
   for (const m of memberResults) {
-    if (m.readOnly) { log(`${m.key}: settled partner, nothing posted`); continue; }
+    if (m.readOnly) { log(`${m.key}: read-only partner, nothing posted`); continue; }
     // An image that did not reach Cloudinary is a note on GitHub, not a broken link.
     const gone = (f) => (!fs.existsSync(path.join(runDir, 'evidence', f)) ? 'it was not saved during the run' : cloudinaryUrl() ? 'the upload failed' : 'Cloudinary is not set up');
-    const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: manual ? null : labelsBefore[m.key] ?? [], ci: ciNow.text, log });
+    const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: manual ? null : labelsBefore[m.key] ?? [], ci: ciNow.text, appAuthor, log });
     if (r.failed) process.exitCode = 1;
     if (r.stale) log(`${m.key}: head moved to ${r.now.slice(0, 7)} during the run`);
     if (r.url) log(`posted ${r.url}`);
-    log(`labels ${m.key}: ${(r.labels ?? []).join(', ') || 'none'}`);
+    if (!noLabels) log(`labels ${m.key}: ${(r.labels ?? []).join(', ') || 'none'}`);
     posted.push({ key: m.key, repo: m.repo, pr: m.pr, url: r.url, verdict: m.verdict, stale: r.stale, tested: m.sha, now: r.now, labels: r.labels });
   }
   const mine = posted[0];
-  if (ciNow.pending && posted.some((x) => commentId(x.url))) {
+  if (!noLabels && ciNow.pending && posted.some((x) => commentId(x.url))) {
     try { savePending(pendingDir, path.basename(runDir), { members: ciMembers, text: ciNow.text, releaseAt: ciNow.releaseAt, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
     catch (e) { log(`ci: the comments' CI section will not be updated: ${e.message}`); }
   }
   if (mine?.url) {
-    fs.writeFileSync(path.join(runDir, 'posted.json'), JSON.stringify({ url: mine.url, at: new Date().toISOString(), as: asApp ? 'Miu App' : 'local gh login', verdict: own.verdict, stale: mine.stale, tested: sha, now: mine.now, report: note?.url ?? null, ...(pairList.length ? { members: posted } : {}) }, null, 2));
-    if (flag('--slack')) { try { const r = await notify({ verdict: own.verdict, repo, pr, title: prData.title, round, url: mine.url, stale: mine.stale }); log(r.ok ? 'slack: notice sent' : `slack: ${r.skipped}`); } catch (e) { log(`slack failed: ${e.message}`); } }
+    fs.writeFileSync(path.join(runDir, 'posted.json'), JSON.stringify({ url: mine.url, at: new Date().toISOString(), as: asApp ? 'Miu App' : 'local gh login', ...(appAuthor ? { github_app: appAuthor } : {}), verdict: own.verdict, stale: mine.stale, tested: sha, now: mine.now, report: note?.url ?? null, ...(pairList.length ? { members: posted } : {}) }, null, 2));
+    if (!noLabels && flag('--slack')) { try { const r = await notify({ verdict: own.verdict, repo, pr, title: prData.title, round, url: mine.url, stale: mine.stale }); log(r.ok ? 'slack: notice sent' : `slack: ${r.skipped}`); } catch (e) { log(`slack failed: ${e.message}`); } }
   }
-}, log);
+}
+if (publishNow) {
+  if (noLabels) await publish(true);
+  else await withAppToken(publish, log);
+}
 if (dryRun) {
   log(`dry run: comment at ${path.join(runDir, 'comment.md')}`);
 }

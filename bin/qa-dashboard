@@ -1600,7 +1600,7 @@ function cleanupRun(dir, why) {
     }).catch((e) => console.error('rexenv clean-up after stop:', e.message));
   }
   // A stopped run claims nothing: give the PR back the labels it had.
-  const before = readJson(path.join(dir, 'labels-before.json'));
+  const before = m.githubApp ? null : readJson(path.join(dir, 'labels-before.json'));
   // A paired run put "Test Ongoing" on every PR of the pair.
   const back = before?.members ?? (before?.labels ? [before] : []);
   if (back.length) {
@@ -1732,7 +1732,7 @@ async function setReview(name, { key, state, title }, reviewer = localName) {
   fs.writeFileSync(path.join(dir, 'reviews.json'), JSON.stringify(reviews, null, 2));
   const posted = readJson(path.join(dir, 'posted.json'));
   let pr = null;
-  if (posted?.url) {
+  if (posted?.url && !posted.github_app) {
     const repo = posted.url.split('/').slice(3, 5).join('/');
     const id = posted.url.match(/issuecomment-(\d+)/)?.[1];
     if (id) {

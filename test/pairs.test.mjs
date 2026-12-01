@@ -16,7 +16,7 @@ mock.module('../lib/project.mjs', { namedExports: { roles: () => roles } });
 mock.module('../lib/github.mjs', {
   namedExports: {
     validRepo: (repo) => Object.values(roles).some((role) => role.repo === repo),
-    restAll: async (path) => repos[path.split('/').slice(1, 3).join('/')] ?? [],
+    pullsForPairing: async (repo) => (repos[repo] ?? []).map((p) => ({ ...p, headRefName: p.head.ref })),
   },
 });
 const { findPartners, testTogether } = await import('../lib/pairs.mjs');
