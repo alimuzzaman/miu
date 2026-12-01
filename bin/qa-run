@@ -24,7 +24,7 @@ import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
 import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, partnerSettled, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { codexBinary } from '../lib/codex.mjs';
-import { prepareQaLicense } from '../lib/qa-license-otp.mjs';
+import { grantQaLicense, clearQaLicense } from '../lib/qa-license-reset.mjs';
 import { engineOf, ENGINES } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
 import { AGENT_USER, AGENT_QASITE, shareRunDir, rmAny, agentBasePath } from '../lib/agentuser.mjs';
@@ -36,6 +36,7 @@ import { notify } from '../lib/slack.mjs';
 import * as gh from '../lib/github.mjs';
 import { askToResolve, askToClose } from '../lib/conflict.mjs';
 import { findPartners, roleOf, keyOf } from '../lib/pairs.mjs';
+import { refusal as prStackRefusal } from '../lib/prstacks.mjs';
 import { startStub } from '../lib/stub-renderer.mjs';
 import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../lib/hubstack.mjs';
 import { sudoRunner } from '../lib/prstackctl.mjs';
@@ -566,6 +567,10 @@ if (mode === 'full') {
     if (needWp) {
       const t0 = Date.now();
       qaSites = await ensureSites(log);
+      await clearQaLicense(CACHE, async (side) => {
+        mount(side, Object.fromEntries(['free', 'pro'].filter((role) => ROLES[role]).map((role) => [ROLES[role].slug, null])));
+        await reset(side);
+      });
       const runs = {
         pr: Object.fromEntries(['free', 'pro'].filter((r) => ROLES[r]).map((r) => [ROLES[r].slug, srcs[`${r}-pr`] ?? srcs[`${r}-dev`]])),
         dev: Object.fromEntries(['free', 'pro'].filter((r) => ROLES[r]).map((r) => [ROLES[r].slug, srcs[`${r}-dev`]])),
@@ -710,26 +715,25 @@ fs.writeFileSync(path.join(runDir, 'docs/methodology.md'), instr('methodology'))
 writeGuardHosts();
 fs.cpSync(GUARD, path.join(runDir, 'env/qa-network-guard'), { recursive: true });
 write('profile.json', profile);
-// A license is additional coverage. Unavailable OTPs never park a QA run.
+// Only a run admitted here can ask qasite to activate after a reset.
 if (process.env.MIU_QA_LICENSE_OTP === '1' && !dryRun && !flag('--skip-agent') &&
-    qaSites?.pr && qaSites?.dev && ROLES.pro?.slug) {
-  const statuses = {};
+    qaSites?.pr && qaSites?.dev && ROLES.pro?.slug && !infra.some((p) => p.blocking)) {
+  let available = false;
   try {
-    const login = authFor('codex', 'plan');
-    const bin = codexBinary();
-    const env = applyAuth(process.env, login);
-    for (const side of ['pr', 'dev']) {
-      const pro = qaSites[side].runs?.[ROLES.pro.slug];
-      if (!pro || pro === 'none') continue;
-      statuses[side] = await prepareQaLicense({ site: qaSites[side], side, bin, env, enabled: true });
-      log(`QA license ${side}: ${statuses[side]}`);
-    }
-    write('qa-license.json', statuses);
+    const checkedPartners = pairList.map((p) => ({ ...partnerData[keyOf(p)], repo: p.repo, role: p.role }));
+    const heads = [[selfRole, prData], ...checkedPartners.map((p) => [p.role, p])];
+    const allowed = !prStackRefusal(repo, prData, checkedPartners) && heads.every(([role, data]) =>
+      data?.headRefOid && data.headRefOid === slotInfo[`${role}-pr`]?.sha &&
+      data.author?.login && data.author.login !== 'dependabot[bot]');
+    const targets = Object.fromEntries(Object.entries(qaSites).filter(([, site]) =>
+      site.runs?.[ROLES.pro.slug] && site.runs[ROLES.pro.slug] !== 'none'));
+    available = allowed && Object.keys(targets).length === 2 && grantQaLicense(CACHE, targets);
   } catch {
     log('Optional QA license setup unavailable');
   }
-  if (statuses.pr !== 'active' || statuses.dev !== 'active') {
-    infra.push({ what: 'Optional QA license activation did not complete on both sites',
+  write('qa-license.json', { available });
+  if (!available) {
+    infra.push({ what: 'Optional QA license activation is unavailable for this run',
       impact: 'Keep testing. Do not compare behavior that requires both sides to be licensed.',
       blocking: false });
   }
@@ -758,6 +762,7 @@ async function waitAndExit(reasons) {
     }
   } catch { /* labels were never changed */ }
   stub?.close();
+  await clearQaLicense(CACHE, reset).catch(() => log('QA license cleanup will be checked on the next run'));
   { const left = dropSessions(runDir); if (left.length) log(`wp-admin sessions not ended on ${left.join(', ')} (tried again on exit; they expire within 4 hours)`); }
   if (mode === 'full') await rexCleanup().catch(() => {});
   spawnSync(APP_ENV, ['down'], { env: envVars, stdio: 'ignore' });
@@ -899,6 +904,7 @@ if (!flag('--skip-agent')) {
 
 await fastDone;
 steer.close(runDir);
+await clearQaLicense(CACHE, reset).catch(() => log('QA license cleanup will be checked on the next run'));
 
 // ---------------------------------------------------------------- 6. report
 // What validate() applies, from the list taken at the start, written after the

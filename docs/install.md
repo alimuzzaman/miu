@@ -187,25 +187,30 @@ their own MCP settings.
 
 ### Optional QA license activation
 
-Set `MIU_QA_LICENSE_OTP=1` on the Miu service to try license activation for
-both warm WordPress QA sites after they are reset and before the agent starts.
-Report-only runs and runs without Pro skip this step. Failure is recorded as
-a coverage gap. The rest of testing continues.
+Set `MIU_QA_LICENSE_OTP=1` on the Miu service to let a QA run request a
+licensed reset for either warm WordPress site. An ordinary reset keeps the
+site unlicensed. Use `qasite reset pr licensed` or
+`qa_site_reset {"site":"pr","license":"licensed"}` for the licensed combo.
+Report-only runs and runs without Pro skip this step. Activation requires
+verified team-branch commits for the PR and its partners. Failure is recorded
+as a coverage gap. The rest of testing continues.
 
 Install a trusted executable at `/usr/local/lib/miu/qa-license`. Miu requires
 the executable and its parent directories to be root-owned and neither
 group- nor world-writable. The helper receives one JSON request on stdin:
 
-- `{action: "start", target: {id, domain, side}}` begins activation. Return
+- `{action: "start", target: {id, domain, side, url}}` begins activation. Return
   `{status: "active"}` if the site has a verified license. If the licensing
-  service sends mail, return `{status: "otp_required", reference, sender, recipient}`.
-  The reference must be unique to this attempt and appear in the email subject.
+  service sends mail, return `{status: "otp_required", reference, recipient}`.
+  The reference binds the helper's submit call to its own activation attempt.
 - `{action: "submit", target, reference, otp}` completes that same attempt.
   Return `{status: "active"}` only after verifying the site's license.
 
-The helper must bind attempts to the named QA site and use the approved
-license broker. It must keep license keys away from PR code. Miu polls the
-authorized Gmail plugin for up to 30 seconds for a fresh message matching the
-sender, recipient and reference. The email must contain a text part with one
-labeled six-digit code. Miu sends the code only to the helper on stdin and
-records status only. This does not change the QA site's network guard.
+The helper must bind attempts to the named QA site. For xSpeed, the setup repo
+uses Sandbox secrets to deliver the approved product-specific key to the
+activation worker. WordPress stores that key in the QA site's database.
+Miu polls the authorized Gmail plugin for up to 30 seconds. It requires
+the xSpeed Cache Pro verification subject, the WPDeveloper sender, the
+configured recipient, and one fresh code naming the exact site URL in the
+body. Miu passes the code to the helper on stdin and records status only.
+The QA site's network guard still applies.
