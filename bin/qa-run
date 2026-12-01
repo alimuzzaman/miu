@@ -564,7 +564,8 @@ if (mode === 'full') {
     log(`rexenv env: FAILED ${e.message}`);
   }
   if (needHub) {
-    // Both Hubs start side by side; each build is cached per commit.
+    // One Hub at a time: two builds side by side (about 1 GB of tsc each) ran
+    // the shared 8 GB box out of memory and took the dev Hub down with it.
     const t0 = Date.now();
     const up = (which) => new Promise((resolve) => {
       if (!srcs[`hub-${which}`]) return resolve({ which, ok: false, out: `no hub-${which} checkout` });
@@ -575,7 +576,8 @@ if (mode === 'full') {
       child.on('close', (code) => { clearTimeout(timer); resolve({ which, ok: code === 0, out }); });
     });
     const hubs = {};
-    for (const r of await Promise.all(['pr', 'dev'].map(up))) {
+    for (const which of ['pr', 'dev']) {
+      const r = await up(which);
       fs.writeFileSync(path.join(runDir, `hub-up-${r.which}.log`), r.out);
       if (r.ok) hubs[r.which] = JSON.parse(fs.readFileSync(path.join(runDir, 'hub', r.which, 'info.json'), 'utf8'));
       else infra.push({ what: `The ${r.which} Hub did not start (see hub-up-${r.which}.log)`, impact: r.which === 'pr' ? 'runtime criteria cannot be tested' : 'claims cannot be reproduced on dev', blocking: true });

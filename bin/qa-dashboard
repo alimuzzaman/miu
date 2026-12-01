@@ -882,7 +882,7 @@ function sweepCrashed() {
     const newer = runs.some((x) => x.repo === r.repo && x.number === r.number && x.mtime > r.mtime && x.name !== r.name);
     const old = Date.now() - Date.parse(r.startedAt ?? 0) > 12 * 3600 * 1000;
     if (newer || old) { try { fs.writeFileSync(path.join(dir, 'cleanup.json'), JSON.stringify({ at: new Date().toISOString(), why: newer ? 'a newer run of this pull request exists' : 'older than 12 hours', skipped: true })); } catch { /* disk full */ } continue; }
-    cleanupRun(dir, 'the run ended without finishing; cleaned up after it');
+    cleanupRun(dir, 'the run ended without finishing; cleaned up after it, without asking for another test', { crashed: true });
   }
 }
 setInterval(() => { try { sweepCrashed(); } catch (e) { console.error('crash sweep:', e.message); } }, 5 * 60 * 1000);
@@ -1173,10 +1173,13 @@ async function ruleSuggestions() {
 // What qa-run's own clean-up would have done, for a run that did not get to
 // it: stopped from here, or crashed (a full disk, a killed process). Done once
 // per run (cleanup.json).
-function cleanupRun(dir, why) {
+function cleanupRun(dir, why, { crashed = false } = {}) {
   if (fs.existsSync(path.join(dir, 'cleanup.json'))) return;
   try { fs.writeFileSync(path.join(dir, 'cleanup.json'), JSON.stringify({ at: new Date().toISOString(), why })); } catch { /* disk full: try anyway */ }
   const m = runMeta(dir) ?? {};
+  // A crashed run leaves its builds and servers running: the service keeps
+  // children across a dashboard restart, so nothing else stops them.
+  if (crashed && m.pid) { try { process.kill(-m.pid, 'SIGTERM'); } catch { /* none left */ } }
   // qa-run's own clean-up does not run when it is killed. Delete the scratch
   // sites the agent made for this pull request (named qa<pr>...), and the Hub.
   const pr = m.pr ?? readJson(path.join(dir, 'context/pr.json'))?.number;
@@ -1198,7 +1201,10 @@ function cleanupRun(dir, why) {
   if (back.length) {
     import('../lib/publish.mjs').then(({ setLabels, LABELS }) => withAppToken(async () => {
       for (const b of back) {
-        try { await setLabels(b.repo, b.pr, { add: b.labels.filter((l) => l !== LABELS.ongoing), remove: [LABELS.ongoing] }); fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] labels ${b.repo}#${b.pr}: put back ${b.labels.join(', ') || 'none'}\n`); } catch (e) { console.error('labels after stop:', e.message); }
+        // A crash gets no request label back: the same run would start again,
+        // and a run that ran the box out of memory crashed again, in a loop.
+        const add = b.labels.filter((l) => l !== LABELS.ongoing && !(crashed && LABELS.request.includes(l)));
+        try { await setLabels(b.repo, b.pr, { add, remove: [LABELS.ongoing] }); fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] labels ${b.repo}#${b.pr}: put back ${b.labels.join(', ') || 'none'}\n`); } catch (e) { console.error('labels after stop:', e.message); }
       }
     }));
   }
