@@ -225,94 +225,58 @@ test('a stack about to be evicted stays when demand read again just before the r
   assert.ok(!s.calls.some((c) => c[0] === 'add' && c[1] === `wp-pr-free-${CAP + 1}`), 'and the add it made room for waits');
 });
 
-// A paused follow builds nothing, ever (Sandbox: sb host follow status). Hub
-// #373 (2026-11-30) waited 45 minutes on pr-hub-373, paused since 2026-11-26
-// (reason owner, by a removal by hand that left no stack), until a person
-// resumed it. lib/prstacks.mjs PAUSED says what Miu does per reason.
+// A paused follow builds nothing until it is resumed. Hub #373 (2026-11-30)
+// waited 45 minutes on pr-hub-373, paused (owner) since 2026-11-26 with no
+// stack left. The dashboard only records a pause: it never removes, takes
+// down or adds a stack because of one (a run resumes it or stops:
+// lib/hubstack.mjs waitApplied).
 const pausedStatus = (reason, extra = {}) => ({ code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: true, pause_reason: reason, applied: { hub: 'h1', free: 'a', pro: 'b' }, ...extra }] }) });
-const gone = { code: 1, out: '{"ok":false,"code":"stack_not_found"}' };
-const there = { code: 0, out: JSON.stringify({ ok: true, slug: 'pr-hub-88', created_at: 'x', copy_id: 'y', ports: { mailpit: 18100 } }) };
 async function followingHub(answers, liveKeys = new Set(['WPDevelopers/xspeed-hub#88'])) {
   const s = setup({ answers });
   s.st.want('WPDevelopers/xspeed-hub', 88, 'hub', hubPr(88));
   const open = new Map([['WPDevelopers/xspeed-hub#88', 'hsha88']]);
   await s.st.scan({ open, liveKeys }); // the add
   s.tick(6 * 60 * 1000);
-  await s.st.scan({ open, liveKeys }); // the status, paused
+  await s.st.scan({ open, liveKeys }); // the status
   return { ...s, open, liveKeys, verbs: () => s.calls.map((c) => c[0]) };
 }
 
-test('healthy follow: no ports, no resume, no removal (unchanged)', async () => {
+test('healthy follow: status only, ready (unchanged)', async () => {
   const s = await followingHub({ status: { code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: false, pause_reason: null, applied: { hub: 'h1' } }] }) } });
   assert.deepEqual(s.verbs(), ['mem', 'add', 'status']);
   const v = s.st.view('WPDevelopers/xspeed-hub#88');
   assert.equal(v.state, 'following');
   assert.equal(v.ready, true);
-  assert.equal(v.stuck, null);
+  assert.equal(v.paused, false);
 });
 
-test('paused stack_reaped: the follow is removed, and the stack is added again while its PR wants it', async () => {
-  const s = await followingHub({ status: pausedStatus('stack_reaped') });
-  assert.deepEqual(s.verbs(), ['mem', 'add', 'status', 'remove'], 'no ports check: a reaped stack is gone');
-  assert.equal(s.st.view('WPDevelopers/xspeed-hub#88').state, 'removed');
-  assert.match(s.st.view('WPDevelopers/xspeed-hub#88').text, /Sandbox reaped its stack/);
-  s.st.want('WPDevelopers/xspeed-hub', 88, 'hub', hubPr(88));
-  await s.st.scan({ open: s.open, liveKeys: s.liveKeys });
-  assert.deepEqual(s.calls.at(-1), ['add', 'pr-hub-88', 'full', 'free=dev', 'pro=dev', 'hub=feat/h88']);
-  assert.equal(s.st.view('WPDevelopers/xspeed-hub#88').state, 'following');
+test('a paused follow, whatever the reason, is only recorded: no removal, no add, no resume, on any later scan', async () => {
+  for (const reason of ['owner', 'stack_removed', 'stack_reaped', 'sandbox_update_hold', null, 'constructor']) {
+    const s = await followingHub({ status: pausedStatus(reason) });
+    for (let i = 0; i < 3; i++) { s.tick(6 * 60 * 1000); await s.st.scan({ open: s.open, liveKeys: s.liveKeys }); }
+    assert.deepEqual([...new Set(s.verbs().slice(2))], ['status'], `${reason}: status reads only`);
+    const v = s.st.view('WPDevelopers/xspeed-hub#88');
+    assert.equal(v.state, 'following', reason);
+    assert.equal(v.ready, false, `${reason}: not ready while paused`);
+    assert.equal(v.paused, true);
+    assert.equal(v.pauseReason, reason);
+    if (reason === 'stack_removed') assert.match(v.text, /A run that needs it resumes it once if every container of its stack runs/);
+    else assert.match(v.text, /Miu does not resume it\. An operator resumes it \("sb host follow resume --name pr-hub-88 --here"\)/, String(reason));
+  }
 });
 
-test('paused stack_removed with the stack gone: removed and added again', async () => {
-  const s = await followingHub({ status: pausedStatus('stack_removed'), ports: gone });
-  assert.deepEqual(s.verbs(), ['mem', 'add', 'status', 'ports', 'remove']);
-  assert.equal(s.st.view('WPDevelopers/xspeed-hub#88').why, 'stack_removed');
+test('a follow removed outside Miu (the operator remedy) is marked removed, and added again when its PR needs it', async () => {
+  const s = await followingHub({ status: { code: 1, out: '{"ok":false,"code":"follow_not_found"}' } });
+  const v = s.st.view('WPDevelopers/xspeed-hub#88');
+  assert.equal(v.state, 'removed');
+  assert.match(v.text, /removed outside Miu/);
+  assert.ok(!s.verbs().includes('remove'), 'nothing left to remove');
   s.st.want('WPDevelopers/xspeed-hub', 88, 'hub', hubPr(88));
   await s.st.scan({ open: s.open, liveKeys: s.liveKeys });
   assert.equal(s.verbs().at(-1), 'add');
-});
-
-test('paused stack_removed, but the stack is back: resumed, never taken down', async () => {
-  const s = await followingHub({ status: pausedStatus('stack_removed'), ports: there });
-  assert.deepEqual(s.calls.slice(2), [['status', 'pr-hub-88'], ['ports', 'pr-hub-88'], ['resume', 'pr-hub-88']]);
-  assert.ok(!s.verbs().includes('remove'));
-});
-
-test('paused after an incomplete removal (owner, no stack left): removed and added again, not waited on', async () => {
-  const s = await followingHub({ status: pausedStatus('owner'), ports: gone });
-  assert.deepEqual(s.verbs(), ['mem', 'add', 'status', 'ports', 'remove']);
-  const v = s.st.view('WPDevelopers/xspeed-hub#88');
-  assert.equal(v.state, 'removed');
-  assert.match(v.text, /paused with no stack left/);
-});
-
-test('paused by owner with the stack there: resumed when a PR needs it, left alone when none does', async () => {
-  const used = await followingHub({ status: pausedStatus('owner'), ports: there });
-  assert.deepEqual(used.verbs().slice(-2), ['ports', 'resume']);
-  assert.equal(used.st.view('WPDevelopers/xspeed-hub#88').paused, false);
-  const idle = await followingHub({ status: pausedStatus('owner'), ports: there }, new Set());
-  assert.ok(!idle.verbs().includes('resume') && !idle.verbs().includes('remove'), 'a person may hold it on purpose');
-  const v = idle.st.view('WPDevelopers/xspeed-hub#88');
-  assert.equal(v.ready, false);
-  assert.match(v.stuck, /Miu resumes the follow when a pull request needs it/);
-});
-
-test('paused for a reason Miu does not know: nothing is changed, and the follow and its remedy are named', async () => {
-  const s = await followingHub({ status: pausedStatus('sandbox_update_hold') });
-  assert.deepEqual(s.verbs(), ['mem', 'add', 'status'], 'no ports, resume or remove');
-  const v = s.st.view('WPDevelopers/xspeed-hub#88');
-  assert.equal(v.state, 'following');
-  assert.equal(v.ready, false);
-  assert.match(v.stuck, /follow pr-hub-88 is paused \(sandbox_update_hold\)/);
-  assert.match(v.stuck, /sb host follow resume --name pr-hub-88 --here/);
-  assert.match(v.text, /^Paused: follow pr-hub-88/);
-});
-
-test('a resume that fails, or a stack that cannot be read, is reported and nothing is removed', async () => {
-  const r = await followingHub({ status: pausedStatus('owner'), ports: there, resume: { code: 1, out: '{"ok":false,"code":"follow_not_found"}' } });
-  assert.match(r.st.view('WPDevelopers/xspeed-hub#88').stuck, /resume failed \(follow_not_found\)/);
-  const p = await followingHub({ status: pausedStatus('owner'), ports: { code: 1, out: '{"ok":false,"code":"stack_list_unreadable"}' } });
-  assert.match(p.st.view('WPDevelopers/xspeed-hub#88').stuck, /could not tell whether its stack is still there \(stack_list_unreadable\)/);
-  assert.ok(![...r.verbs(), ...p.verbs()].includes('remove'));
+  // A status that does not answer is not "gone".
+  const e = await followingHub({ status: { code: 1, out: '', err: 'sudo: a password is required' } });
+  assert.equal(e.st.view('WPDevelopers/xspeed-hub#88').state, 'following');
 });
 
 test('a paused follow that never applied does not hold up other adds as "building"', async () => {
@@ -324,4 +288,37 @@ test('a paused follow that never applied does not hold up other adds as "buildin
   s.st.want('WPDevelopers/xspeed', 2, 'free', pr(2));
   await s.st.scan({ open });
   assert.ok(s.calls.some((c) => c[0] === 'add' && c[1] === 'wp-pr-free-2'));
+});
+
+// The dashboard stopped during an add: the entry stayed "adding", and every
+// later add waited on it as "building".
+function leftAdding(answers) {
+  const s = setup({ answers });
+  s.st.want('WPDevelopers/xspeed', 5, 'free', pr(5));
+  const file = path.join(s.runsDir, '.stacks.json');
+  const all = JSON.parse(fs.readFileSync(file, 'utf8'));
+  all['WPDevelopers/xspeed#5'].state = 'adding';
+  fs.writeFileSync(file, JSON.stringify(all));
+  s.st.reload();
+  return { ...s, open: new Map([['WPDevelopers/xspeed#5', 'sha5'], ['WPDevelopers/xspeed#6', 'sha6']]) };
+}
+
+test('an add left unfinished: a follow Sandbox has is followed; other adds go on', async () => {
+  const s = leftAdding({ status: { code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: false, applied: { free: 'sha5', pro: 'p' } }] }) } });
+  s.st.want('WPDevelopers/xspeed', 6, 'free', pr(6));
+  await s.st.scan({ open: s.open });
+  assert.equal(s.st.view('WPDevelopers/xspeed#5').state, 'following');
+  assert.ok(s.calls.some((c) => c[0] === 'add' && c[1] === 'wp-pr-free-6'), 'no longer held up');
+});
+
+test('an add left unfinished with no follow is added again, at most three times, then failed', async () => {
+  const s = leftAdding({ status: { code: 1, out: '{"ok":false,"code":"follow_not_found"}' } });
+  await s.st.scan({ open: s.open });
+  assert.equal(s.calls.filter((c) => c[0] === 'add').length, 1, 'added again');
+  assert.equal(s.st.view('WPDevelopers/xspeed#5').state, 'following');
+  const u = leftAdding({ status: { code: 1, out: '', err: 'sudo: timed out' } });
+  for (let i = 0; i < 2; i++) { await u.st.scan({ open: u.open }); assert.equal(u.st.view('WPDevelopers/xspeed#5').state, 'adding', 'a status that does not read is asked again'); }
+  await u.st.scan({ open: u.open });
+  assert.equal(u.st.view('WPDevelopers/xspeed#5').state, 'failed', 'bounded');
+  assert.ok(!u.calls.some((c) => c[0] === 'add' || c[0] === 'remove'));
 });

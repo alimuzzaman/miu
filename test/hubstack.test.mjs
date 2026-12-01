@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { waitApplied, prepareHubStacks, dropSessions, expectedHeads, prStackName, signInsFor } from '../lib/hubstack.mjs';
+import { waitApplied, prepareHubStacks, dropSessions, expectedHeads, prStackName, signInsFor, PAUSE_GRACE_MS } from '../lib/hubstack.mjs';
 
 const clock = () => { let t = Date.UTC(2026, 10, 17, 7); return { now: () => t, sleep: async (ms) => { t += ms; } }; };
 const status = (applied, extra = {}) => ({ code: 0, out: JSON.stringify({ ok: true, follows: [{ applied, ...extra }] }) });
@@ -159,30 +159,113 @@ test('each stack\'s WordPress gets a wp-admin session on its own; one refused is
 });
 
 // Hub #373 (2026-11-30): pr-hub-373's follow was paused (owner) with no stack,
-// and the run waited its whole 45 minutes for a build that never came.
-test('waitApplied on a paused follow: an unknown reason stops at once, a known one after the grace, never the whole timeout', async () => {
+// and the run waited its whole 45 minutes for a build that never came. A
+// paused follow is resumed once (lib/prstacks.mjs RESUMABLE, every container
+// running) or stops the run at once; nothing removes or adds a stack.
+const pausedAs = (reason, applied = { hub: 'new' }) => status(applied, { paused: true, pause_reason: reason });
+const running = (n = 9, extra = {}) => ({ code: 0, out: JSON.stringify({ ok: true, slug: 'pr-hub-373', total: n, running: n, unhealthy: 0, ...extra }) });
+// A worker that answers by verb, from a list per verb (the last answer repeats), and records every call.
+function worker(answers) {
+  const calls = [];
+  const run = async (args, opts = {}) => {
+    calls.push({ args, timeoutMs: opts.timeoutMs });
+    const list = answers[args[0]];
+    if (!list) throw new Error(`unexpected worker call: ${args.join(' ')}`);
+    return list.length > 1 ? list.shift() : list[0];
+  };
+  return { run, calls, verbs: () => calls.map((c) => c.args[0]) };
+}
+const blockedAs = (r, code) => {
+  assert.equal(r.ok, false);
+  assert.equal(r.paused?.code, code, r.why);
+  assert.match(r.why, /follow pr-hub-373 is paused \(/, 'names the follow and its reason');
+  assert.match(r.why, /sb host follow resume --name pr-hub-373 --here/, 'and the resume remedy');
+  assert.match(r.why, /pr-stack remove pr-hub-373/, 'and the remove-and-add-again one');
+};
+
+test('waitApplied: a follow paused as stack_removed whose stack runs is resumed once, then waited on to the build', async () => {
   const c = clock();
-  let asked = 0;
-  const paused = (reason, applied = { hub: 'new' }) => async () => { asked++; return status(applied, { paused: true, pause_reason: reason }); };
-  const unknown = await waitApplied({ run: paused('sandbox_update_hold'), name: 'pr-hub-373', want: { hub: 'new' }, ...c });
-  assert.equal(unknown.ok, false, 'applied heads match, but a paused follow is not ready');
-  assert.match(unknown.why, /follow pr-hub-373 is paused \(sandbox_update_hold\)/);
-  assert.match(unknown.why, /sb host follow resume --name pr-hub-373 --here/);
-  assert.equal(asked, 1);
-  const t0 = c.now();
-  const owner = await waitApplied({ run: paused('owner', { hub: 'old' }), name: 'pr-hub-373', want: { hub: 'new' }, ...c });
-  assert.equal(owner.ok, false);
-  assert.match(owner.why, /still paused after 12 minutes/);
-  assert.ok(c.now() - t0 <= 13 * 60 * 1000, 'bounded by the grace, not the 45-minute timeout');
+  const w = worker({ status: [pausedAs('stack_removed', { hub: 'old' }), status({ hub: 'old' }), status({ hub: 'new' })], containers: [running()], resume: [{ code: 0, out: '{"ok":true}' }] });
+  const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, ...c });
+  assert.equal(r.ok, true, r.why);
+  assert.deepEqual(w.verbs(), ['status', 'containers', 'resume', 'status', 'status']);
+  assert.deepEqual(w.calls[1].args, ['containers', 'pr-hub-373']);
 });
 
-test('waitApplied: a pause the dashboard settles goes on to the build; a rebuild ends the wait at once', async () => {
+test('waitApplied: owner, unknown, missing and inherited-name reasons stop at once, with no stack check and no resume', async () => {
+  for (const [reason, code] of [['owner', 'owner'], ['stack_reaped', 'reason'], ['sandbox_update_hold', 'reason'], [null, 'reason'], ['constructor', 'reason'], ['__proto__', 'reason'], ['toString', 'reason']]) {
+    const c = clock();
+    const t0 = c.now();
+    const w = worker({ status: [pausedAs(reason)] });
+    const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, ...c });
+    blockedAs(r, code);
+    assert.equal(r.paused.reason, reason);
+    assert.deepEqual(w.verbs(), ['status'], `${reason}: only the status read`);
+    assert.equal(c.now(), t0, `${reason}: no wait at all`);
+  }
+});
+
+test('waitApplied: stack_removed is not resumed when its stack is gone, a container is down, or the inventory cannot be read', async () => {
+  const cases = [
+    [{ code: 1, out: '{"ok":false,"code":"stack_not_found"}' }, 'stack_gone'],
+    [running(0), 'containers'],
+    [running(9, { running: 7 }), 'containers'],
+    [running(9, { unhealthy: 1 }), 'containers'],
+    [{ code: 1, out: '{"ok":false,"code":"stack_list_unreadable"}' }, 'unreadable'],
+    [{ code: 1, out: '{"ok":false,"code":"docker_unreadable"}' }, 'unreadable'],
+    [{ code: 1, out: '{"ok":false,"code":"stack_not_active"}' }, 'stack_inactive'],
+    [{ code: 1, out: '{"ok":false,"code":"stack_not_miu"}' }, 'not_miu'],
+    [{ code: 124, out: '' }, 'unreadable'],
+  ];
+  for (const [answer, code] of cases) {
+    const w = worker({ status: [pausedAs('stack_removed')], containers: [answer] });
+    const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() });
+    blockedAs(r, code);
+    assert.deepEqual(w.verbs(), ['status', 'containers'], `${answer.out}: no resume`);
+  }
+  const unreadable = await waitApplied({ run: worker({ status: [pausedAs('stack_removed')], containers: [{ code: 1, out: '{"ok":false,"code":"stack_list_unreadable"}' }] }).run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() });
+  assert.doesNotMatch(unreadable.why, /stack is gone/, 'an unreadable inventory is never "not found"');
+});
+
+test('waitApplied: one resume only; a failed resume or a second pause stops the run', async () => {
+  const failed = worker({ status: [pausedAs('stack_removed')], containers: [running()], resume: [{ code: 1, out: '{"ok":false,"code":"follow_not_found"}' }] });
+  blockedAs(await waitApplied({ run: failed.run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() }), 'resume_failed');
+  const again = worker({ status: [pausedAs('stack_removed', { hub: 'old' }), status({ hub: 'old' }), pausedAs('stack_removed', { hub: 'old' })], containers: [running()], resume: [{ code: 0, out: '{"ok":true}' }] });
+  blockedAs(await waitApplied({ run: again.run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() }), 'paused_again');
+  assert.equal(again.verbs().filter((v) => v === 'resume').length, 1);
+});
+
+test('waitApplied: status errors after a pause end the wait by the pause deadline, and no call or sleep runs past it', async () => {
   const c = clock();
-  const resumed = [status({ hub: 'old' }, { paused: true, pause_reason: 'owner' }), status({ hub: 'old' }), status({ hub: 'new' })];
-  const ok = await waitApplied({ run: async () => resumed.shift(), name: 'pr-hub-373', want: { hub: 'new' }, ...c });
-  assert.equal(ok.ok, true);
-  const rebuilt = [status({ hub: 'old' }, { paused: true, pause_reason: 'stack_removed' }), { code: 1, out: '{"ok":false,"code":"follow_not_found"}' }];
-  const r = await waitApplied({ run: async () => rebuilt.shift(), name: 'pr-hub-373', want: { hub: 'new' }, planned: { state: 'following' }, ...c });
+  const slept = [];
+  const sleep = async (ms) => { slept.push(ms); await c.sleep(ms); };
+  const t0 = c.now();
+  const w = worker({ status: [pausedAs('stack_removed', { hub: 'old' }), { code: 1, out: '', err: 'sudo: timed out' }], containers: [running()], resume: [{ code: 0, out: '{"ok":true}' }] });
+  const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, everyMs: 5 * 60 * 1000, now: c.now, sleep });
   assert.equal(r.ok, false);
-  assert.match(r.why, /being built again/);
+  assert.match(r.why, /follow pr-hub-373 was paused, and Sandbox did not report it going again within 12 minutes \(status exit 1\)/);
+  assert.equal(c.now() - t0, PAUSE_GRACE_MS, 'the 12-minute deadline, not the 45-minute timeout');
+  assert.deepEqual(slept, [5 * 60 * 1000, 5 * 60 * 1000, 2 * 60 * 1000], 'the last sleep is cut to the time left');
+  const min = 60 * 1000;
+  assert.deepEqual(w.calls.map((x) => [x.args[0], x.timeoutMs]), [['status', 45 * min], ['containers', 12 * min], ['resume', 12 * min], ['status', 7 * min], ['status', 2 * min], ['status', 1000]],
+    'each call is held to the time left');
+});
+
+test('waitApplied: a healthy follow is unchanged: no containers or resume call', async () => {
+  const w = worker({ status: [status({ hub: 'old' }), status({ hub: 'new' })] });
+  const r = await waitApplied({ run: w.run, name: 'pr-hub-9', want: { hub: 'new' }, ...clock() });
+  assert.equal(r.ok, true);
+  assert.deepEqual(w.verbs(), ['status', 'status']);
+});
+
+// Nothing reachable from a pause removes, takes down or adds a stack.
+test('pause handling has no removal: waitApplied and the dashboard refresh call no remove, add or stack down', () => {
+  const root = path.join(path.dirname(new URL(import.meta.url).pathname), '..');
+  const body = (file, start, stop) => { const s = fs.readFileSync(path.join(root, file), 'utf8'); const a = s.indexOf(start); assert.ok(a > -1, `${file}: ${start}`); return s.slice(a, s.indexOf(stop, a + start.length)); };
+  for (const [file, start, stop] of [['lib/hubstack.mjs', 'export async function waitApplied', '\n}\n'], ['lib/prstackctl.mjs', 'async function refresh(', '\n  }\n']]) {
+    const code = body(file, start, stop);
+    for (const bad of [/'remove'/, /'add'/, /\bdown\b/, /removeOne|addOne/, /state: 'removing'/]) assert.doesNotMatch(code, bad, `${file} ${start}`);
+  }
+  const resume = body('bin/miu-pr-stack', '  containers)', '  wp-session|wp-session-end)');
+  assert.doesNotMatch(resume, /stack down|follow remove|follow add|rm -rf/);
 });

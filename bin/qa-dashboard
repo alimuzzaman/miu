@@ -39,7 +39,7 @@ import * as waive from '../lib/waivers.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, stackBlocked, park, unpark, requeueWaited, stackHold } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
 import { runSandboxCi, adoptSandboxCi, sweepMirrorCopies } from '../lib/sandboxci.mjs';
@@ -808,7 +808,7 @@ function enqueue(repo, pr, why, { full = false, note = '', force = false, by = '
   const have = queue.find((q) => q.repo === repo && q.pr === pr);
   if (have) {
     if (full) have.full = true; if (force) have.force = true; if (note) have.note = note;
-    if (by === 'person') { have.by = 'person'; have.held = false; } else if (by === 'github' && have.by !== 'person') have.by = 'github';
+    if (by === 'person') { have.by = 'person'; have.held = false; delete have.parked; } else if (by === 'github' && have.by !== 'person') have.by = 'github';
     // A person or a /miu comment asked for it: no label decides any more.
     if (by === 'person' || asked) have.label = null; else if (label && !have.label && have.by !== 'person' && have.by !== 'auto') have.label = label;
     saveQueue(); pump(); return { ok: true, queued: true, waits: holdReason(have, queueState()) };
@@ -864,11 +864,15 @@ function reclaimWaited() {
     if (runAlive(dir) && !fs.existsSync(path.join(dir, 'waiting.json'))) continue;
     startedFrom.delete(name);
     fs.rmSync(path.join(dir, STARTED_FROM), { force: true });
-    const names = stackWaited(readJson(path.join(dir, 'waiting.json'))?.reasons);
+    const reasons = readJson(path.join(dir, 'waiting.json'))?.reasons;
+    const names = stackWaited(reasons);
     if (!names.length) continue;
-    const { deferred } = requeueWaited(queue, entry, names, Date.now(), stackOf);
+    const { entry: q, deferred } = requeueWaited(queue, entry, names, Date.now(), stackOf);
+    // A paused follow stops it the same way every time: parked until that follow changes or a person starts it.
+    const blocked = stackBlocked(reasons);
+    if (blocked.length) park(q, blocked);
     saveQueue();
-    console.error(`queue: ${entry.repo}#${entry.pr} waited for test stack ${names.join(' and ')}; ${deferred ? 'it goes to the back of the line' : 'it keeps its turn'}`);
+    console.error(`queue: ${entry.repo}#${entry.pr} waited for test stack ${names.join(' and ')}; ${blocked.length ? `parked: ${blocked.map((b) => `${b.name} is paused (${b.reason})`).join(', ')}` : deferred ? 'it goes to the back of the line' : 'it keeps its turn'}`);
   }
 }
 // Finished paired runs (verdict.json lists more than one member), for
@@ -900,6 +904,8 @@ async function coveredByPair(q) {
 async function pump() {
   if (liveRun() || pumping) return;
   reclaimWaited();
+  const freed = unpark(queue, stackOf);
+  if (freed.length) { saveQueue(); for (const q of freed) console.error(`queue: ${q.repo}#${q.pr} unparked: its test stack's follow changed`); }
   if (nextIndex(queue, queueState()) < 0) return;
   const marked = queue.some((q) => q.stackWait);
   const holding = stackHold(queue, stackOf);
@@ -1034,7 +1040,7 @@ async function inboxAction(r) {
       const { repo, pr } = key(r.pr);
       const q = queue.find((x) => x.repo === repo && x.pr === pr);
       if (!q) throw new Error(`${repo}#${pr} is not in the queue`);
-      q.held = r.action === 'hold'; saveQueue(); if (!q.held) pump();
+      q.held = r.action === 'hold'; if (!q.held) delete q.parked; saveQueue(); if (!q.held) pump();
       console.log(`queue: ${repo}#${pr} ${q.held ? 'held' : 'released'} by ${by}`);
       return queueStatus();
     }
@@ -2197,7 +2203,7 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/queue/hold') {
         const q = queue.find((x) => x.repo === data.repo && x.pr === Number(data.pr));
         if (!q) return json({ error: 'It is not in the queue any more: it started or was removed.' });
-        q.held = data.held !== false; saveQueue(); if (!q.held) pump();
+        q.held = data.held !== false; if (!q.held) delete q.parked; saveQueue(); if (!q.held) pump();
         console.log(`queue: ${q.repo}#${q.pr} ${q.held ? 'held' : 'released'} by ${who}`);
         return json(queueStatus());
       }

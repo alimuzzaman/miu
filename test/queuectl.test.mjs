@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, stackBlocked, park, unpark, requeueWaited, stackHold, stackComing, STACK_HOLD_MS } from '../lib/queuectl.mjs';
+import { pauseNote } from '../lib/prstacks.mjs';
 
 const auto = { mode: 'auto', paused: false };
 const manual = { mode: 'manual', paused: false };
@@ -227,8 +228,9 @@ test('the hold lasts until every stack the run waited for is ready, at the head 
   assert.equal(stackHold(queue, of, 3), null);
   assert.equal(stackComing({ state: 'following', applied: true }), false);
   assert.equal(stackComing({ state: 'removed' }), false);
-  assert.equal(stackComing({ state: 'following', applied: false, paused: true, stuck: 'follow pr-hub-1 is paused (x): ...' }), false, 'a pause Miu cannot settle is not coming');
-  assert.equal(stackComing({ state: 'following', applied: false, paused: true, pauseReason: 'owner' }), true, 'one it is settling still is');
+  for (const pauseReason of ['owner', 'stack_removed', 'stack_reaped', 'something_new', null]) {
+    assert.equal(stackComing({ state: 'following', applied: false, paused: true, pauseReason }), false, `a paused follow builds nothing (${pauseReason})`);
+  }
 });
 
 test('an old mark with one name still holds', () => {
@@ -277,4 +279,51 @@ test('a failing pair check starts the entry, as an unreadable label does', async
   const line = [{ repo: 'o/free', pr: 896, by: 'person', at: 1000 }];
   const took = await takeNext(line, st, { readPr: async () => null, asks, covered: async () => { throw new Error('GitHub down'); } });
   assert.equal(took.next.pr, 896);
+});
+
+// A run that stopped on a paused follow (lib/hubstack.mjs waitApplied) would
+// stop the same way every time it started, so its entry is parked.
+const blockedReason = (name, reason) => `The pr Hub stack ${name} is not ready: ${pauseNote(name, reason, 'why')}`;
+
+test('a run stopped by a paused follow is parked: the next pump does not start it while the follow is unchanged', () => {
+  assert.deepEqual(stackBlocked([blockedReason('pr-hub-373', 'something_new'), 'The dev Hub stack pr-hub-base is not ready: the stack did not reach this commit in time (building)', blockedReason('pr-hub-373', 'something_new')]),
+    [{ name: 'pr-hub-373', reason: 'something_new' }], 'only a pause, each stack once');
+  assert.deepEqual(stackBlocked([blockedReason('pr-hub-9', null)]), [{ name: 'pr-hub-9', reason: 'no reason given' }]);
+  const t = 1000;
+  for (const reason of ['something_new', 'owner']) {
+    const stack = { name: 'pr-hub-373', state: 'following', paused: true, pauseReason: reason, statusAt: t - 10 };
+    const queue = [{ repo: 'a/b', pr: 2, by: 'person', held: true }];
+    const reasons = [blockedReason('pr-hub-373', reason)];
+    const { entry } = requeueWaited(queue, { repo: 'WPDevelopers/xspeed-hub', pr: 373, by: 'person' }, stackWaited(reasons), t, () => stack);
+    park(entry, stackBlocked(reasons), t);
+    assert.equal(holdReason(entry, auto), 'parked');
+    assert.equal(nextIndex(queue, auto), -1, 'nothing may start: the other entry is held, this one parked');
+    assert.equal(stackHold(queue, () => stack, t + 1), null);
+    // The dashboard reads the status again, and the follow is still paused for the same reason.
+    stack.statusAt = t + 5 * 60 * 1000;
+    assert.deepEqual(unpark(queue, () => stack), []);
+    assert.equal(nextIndex(queue, auto), -1, `${reason}: still parked`);
+  }
+});
+
+test('a parked entry goes back in line once its follow changes, never on a status read from before the park', () => {
+  const t = 1000;
+  const parked = () => [park({ repo: 'a/b', pr: 1, by: 'person' }, [{ name: 'pr-hub-1', reason: 'owner' }], t)];
+  const going = { state: 'following', paused: false, statusAt: t - 1 };
+  let queue = parked();
+  assert.deepEqual(unpark(queue, () => going), [], 'a read older than the park says nothing new');
+  going.statusAt = t + 1;
+  assert.equal(unpark(queue, () => going).length, 1, 'resumed by an operator');
+  assert.equal(nextIndex(queue, auto), 0);
+  queue = parked();
+  assert.equal(unpark(queue, () => ({ state: 'following', paused: true, pauseReason: 'stack_removed', statusAt: t + 1 })).length, 1, 'paused for another reason');
+  for (const s of [null, { state: 'removed' }, { state: 'waiting' }]) {
+    queue = parked();
+    assert.equal(unpark(queue, () => s).length, 1, `its stack entry is ${s?.state ?? 'gone'}`);
+  }
+  // A person starts it: pick() lets it go at once.
+  queue = parked();
+  pick(queue, [{ repo: 'a/b', pr: 1 }]);
+  assert.equal(queue[0].parked, undefined);
+  assert.equal(nextIndex(queue, auto), 0);
 });

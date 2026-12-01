@@ -12,6 +12,7 @@
 #   pr-stack status <stack>                        the follow's status, JSON
 #   pr-stack ports <stack>                         the stack's ports and incarnation, JSON
 #   pr-stack remove <stack>                        follow and stack, gone
+#   pr-stack containers <stack>                    the stack's containers, counted, JSON (read only)
 #   pr-stack resume <stack>                        a paused follow, going again
 #   pr-stack wp-session <stack> <run>              a session for miu-qa on the stack's WordPress, JSON
 #   pr-stack wp-session-end <stack> <run>          that run's session, ended
@@ -114,7 +115,7 @@ wp_eval() { # wp_eval <container> <run> <php>; stdin goes through
   "$docker" exec -i -u 33:33 -w /var/www/html -e HOME=/tmp -e "MIU_RUN=$2" "$1" wp eval --skip-plugins --skip-themes "$3"
 }
 
-[ $# -ge 1 ] || die "usage: pr-stack mem | add <stack> <wp|full> free=<b> pro=<b> [hub=<b>] | status <stack> | ports <stack> | remove <stack> | resume <stack> | wp-session <stack> <run> | wp-session-end <stack> <run>"
+[ $# -ge 1 ] || die "usage: pr-stack mem | add <stack> <wp|full> free=<b> pro=<b> [hub=<b>] | status <stack> | ports <stack> | remove <stack> | containers <stack> | resume <stack> | wp-session <stack> <run> | wp-session-end <stack> <run>"
 verb=$1; shift
 case $verb in
   mem)
@@ -198,10 +199,48 @@ print(json.dumps({"ok": True, "slug": name, "created_at": s.get("created_at"), "
       rm -rf -- "$work"
     fi
     ;;
+  containers)
+    # One line: {"ok":true,"slug":..,"total":N,"running":N,"unhealthy":N}, or
+    # {"ok":false,"code":..}. Read only. lib/hubstack.mjs waitApplied resumes
+    # a paused follow only when this says its stack is Miu's, on record,
+    # active, and every container runs. A stack list that cannot be read is
+    # stack_list_unreadable, never stack_not_found.
+    [ $# -eq 1 ] && name_ok "$1" || die "usage: pr-stack containers <stack>"
+    project=$(here stack list 2>/dev/null | tail -n 1 | python3 -c '
+import json, re, sys
+name, owner = sys.argv[1], sys.argv[2]
+def say(o):
+    print(json.dumps(o)); sys.exit(1)
+try:
+    d = json.loads(sys.stdin.read())
+except ValueError:
+    say({"ok": False, "code": "stack_list_unreadable"})
+if not isinstance(d, dict) or d.get("ok") is not True or d.get("remote_error") or not isinstance(d.get("stacks"), list):
+    say({"ok": False, "code": "stack_list_unreadable"})
+hit = [s for s in d["stacks"] if isinstance(s, dict) and s.get("slug") == name]
+if not hit:
+    say({"ok": False, "code": "stack_not_found"})
+if len(hit) > 1:
+    say({"ok": False, "code": "stack_ambiguous"})
+s = hit[0]
+if (s.get("owner") or {}).get("label") != owner:
+    say({"ok": False, "code": "stack_not_miu"})
+if s.get("remote_record") != "present" or s.get("state") != "active":
+    say({"ok": False, "code": "stack_not_active"})
+cp = s.get("compose_project")
+if not isinstance(cp, str) or not re.fullmatch(r"sandbox-host-[a-z0-9][a-z0-9-]{0,150}", cp):
+    say({"ok": False, "code": "stack_list_unreadable"})
+print(cp)
+' "$1" "$OWNER") || { [[ $project == '{'* ]] && printf '%s\n' "$project" || echo '{"ok":false,"code":"stack_list_unreadable"}'; exit 1; }
+    ps=$("$docker" ps -a --filter "label=com.docker.compose.project=$project" --format '{{.State}}|{{.Status}}') || { echo '{"ok":false,"code":"docker_unreadable"}'; exit 1; }
+    printf '%s\n' "$ps" | awk -F'|' -v slug="$1" '
+      NF { total++; if ($1 == "running") running++; if ($2 ~ /\(unhealthy\)/) unhealthy++ }
+      END { printf "{\"ok\":true,\"slug\":\"%s\",\"total\":%d,\"running\":%d,\"unhealthy\":%d}\n", slug, total, running, unhealthy }'
+    ;;
   resume)
-    # A follow paused by someone else (lib/prstackctl.mjs settlePause, only
-    # while its stack is there). Resume changes no stack: the follower builds
-    # what its branches have, as it does after any commit.
+    # A paused follow, going again: only from lib/hubstack.mjs waitApplied,
+    # once, for a pause Sandbox documents as safe to resume and a stack whose
+    # containers all run (containers). Resume changes no stack.
     [ $# -eq 1 ] && name_ok "$1" || die "usage: pr-stack resume <stack>"
     here follow resume --name "$1"
     ;;
