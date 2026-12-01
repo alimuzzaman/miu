@@ -721,6 +721,15 @@ async function pump() {
     }
     queueHeld = null;
   } catch (e) { console.error('queue check:', e.message); } finally { pumping = false; }
+  // A skip label put on after the PR was queued still wins: it is how a
+  // person stops a PR that keeps overloading the server.
+  const skipped = new Set(prCache.list.filter((p) => p.labels.includes(L().skip) || p.labels.includes('qa:skip')).map((p) => `${p.repo}#${p.number}`));
+  const before = queue.length;
+  for (let j = queue.length - 1; j >= 0; j--) {
+    const key = `${queue[j].repo}#${queue[j].pr}`;
+    if (skipped.has(key)) { queue.splice(j, 1); console.log(`dropped ${key} from the queue: labelled ${L().skip}`); }
+  }
+  if (queue.length !== before) saveQueue();
   if (!queue.length || liveRuns().length >= getConfig().parallel) return;
   // The first queued PR that no live run is testing, alone or in its pair.
   const going = liveKeys();
