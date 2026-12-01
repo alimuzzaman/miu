@@ -18,7 +18,7 @@ test('without an agent account the guard keeps Miu\'s own rexenv CLI', () => {
 test('Codex enables every qasite tool the guard offers', () => {
   const guard = fs.readFileSync(new URL('../lib/mcp-guard.mjs', import.meta.url), 'utf8');
   const offered = [...guard.matchAll(/^\s+(qa_[a-z_]+): \{ sub:/gm)].map((m) => m[1]);
-  offered.push(guard.match(/name: '(qa_rig)'/)[1]);
+  offered.push(guard.match(/name: '(qa_rig)'/)[1], guard.match(/name: '(qa_site_job)'/)[1]);
   assert.deepEqual([...offered].sort(), [...QASITE_MCP_TOOLS].sort());
   assert.match(fs.readFileSync(new URL('../lib/codex.mjs', import.meta.url), 'utf8'), /\.\.\.QASITE_MCP_TOOLS\]/);
 });

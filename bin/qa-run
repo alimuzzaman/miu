@@ -19,9 +19,9 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
-import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, openCells } from '../lib/report.mjs';
+import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, openCells, pairBlockers } from '../lib/report.mjs';
 import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
-import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, partnerSettled, LABELS, setLabelNames, noteLocalImages } from '../lib/publish.mjs';
+import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, partnerSettled, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { engineOf, ENGINES } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
@@ -41,9 +41,9 @@ import { withRex } from '../lib/rexmcp.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
 import { runSandboxCi, lockDirOf } from '../lib/sandboxci.mjs';
 import { createFastChecks, holdFastChecks } from '../lib/fastchecks.mjs';
-import { readCiRecord } from '../lib/ci.mjs';
-import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
-import { ensureSites, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
+import { readCiRecord, readCiRecords } from '../lib/ci.mjs';
+import { ciBlock, ciEntries, ciInProgress, exactCi, savePending, commentId } from '../lib/cicomment.mjs';
+import { ensureSites, jobs, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
 import { LANE, qasiteShim } from '../lib/lane.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
 
@@ -56,6 +56,7 @@ const repo = opt('--repo', process.env.QA_REPO);
 const pr = Number(opt('--pr', process.env.QA_PR));
 if (!repo || !pr) { console.error('usage: qa-run --repo OWNER/NAME --pr N [--dry-run]'); process.exit(2); }
 const dryRun = flag('--dry-run');
+const manual = flag('--manual-queue-start');
 const runDir = path.resolve(opt('--run-dir', path.join(process.env.RUNNER_TEMP ?? path.join(ROOT, 'runs'), `${repo.split('/')[1]}-${pr}-${Date.now()}`)));
 const ctx = path.join(runDir, 'context');
 fs.mkdirSync(ctx, { recursive: true });
@@ -343,7 +344,8 @@ log('triage', JSON.stringify(triage));
     const conflicts = trial?.conflicts ?? [];
     log(`conflict: ${repo}#${pr} cannot merge into ${prData.baseRefName}${conflicts.length ? ` (${conflicts.length} file(s): ${conflicts.slice(0, 5).join(', ')})` : ''}; not testing`);
     fs.writeFileSync(path.join(runDir, 'conflict.json'), JSON.stringify({ kind: 'conflict', sha, base: prData.baseRefName, files: conflicts, at: new Date().toISOString() }, null, 2));
-    if (!dryRun) await withAppToken(() => askToResolve({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, files: conflicts, log }), log);
+    if (manual) log('Manual run with a merge conflict. The result stays on the dashboard.');
+    else if (!dryRun) await withAppToken(() => askToResolve({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, files: conflicts, log }), log);
     process.exit(0);
   }
   if (!flag('--force') && trial?.noChange) {
@@ -378,7 +380,7 @@ const waivers = { members: members.map(({ key, repo: r, pr: n, label }) => ({ ke
 if (waivers.waivers.length) { write('waivers.json', waivers.waivers.map(({ id, key, kind, title, rule, severity, by, reason }) => ({ id, pr: key, kind, title, rule, severity, by, reason }))); log(`waivers: ${waivers.waivers.map((w) => `${w.key} ${w.id}`).join(', ')}`); }
 // Labels each PR had before, so an inconclusive or stopped run can put them back.
 const labelsBefore = {};
-if (!dryRun) await withAppToken(async (asApp) => {
+if (!dryRun && !manual) await withAppToken(async (asApp) => {
   log(`github: writing as ${asApp ? 'the Miu App' : 'the local gh login'}`);
   for (const m of writable) {
     try { await setStatus({ repo: m.repo, sha: m.sha, verdict: 'pending', url: runUrl }); } catch (e) { log(`status not set on ${m.key}:`, e.message.split('\n')[0]); }
@@ -616,6 +618,10 @@ if (mode === 'full') {
   }
 }
 async function rexCleanup() {
+  for (const which of Object.keys(qaSites ?? {})) {
+    try { await jobs().stopSite(which, 'the QA run ended'); }
+    catch (e) { log(`WP-CLI job cleanup on ${which}: ${e.message}`); }
+  }
   try {
     await withRex(async (rex) => {
       for (const site of rexSites(await rex.call('list_sites'))) {
@@ -936,10 +942,21 @@ const memberResults = members.map((m) => {
   const sub = forMember(results, m.key, matchPr);
   const others = members.filter((x) => x.key !== m.key).map((x) => `${x.label} #${x.pr}`).join(' and ');
   Object.assign(sub, { repo: m.repo, pr: m.pr, head_sha: m.sha, round: m.round, context_line: [`Tested together with ${others} in one run. This verdict covers this PR's claims and the ones the PRs share; the full report below has all of them.`, results.context_line].filter(Boolean).join('\n\n') });
+  // Blockers the pair's other PRs carry: this PR's comment names them (lib/report.mjs pairLine).
+  sub.pair_blockers = pairBlockers(results, sub, (i) => { const x = members.find((y) => y.key === matchPr(i.pr)); return x ? `${x.label} #${x.pr}` : null; });
   return { ...m, results: sub, verdict: computeVerdict(sub) };
 });
+if (pairList.length) results.member_verdicts = memberResults.map((m) => ({ label: m.label ?? m.repo.split('/')[1], pr: m.pr, verdict: m.verdict }));
 const own = memberResults[0];
-await resolveImages(results, runDir, ledger, `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`, { upload: !dryRun });
+const CI_DIR = path.join(path.dirname(runDir), '.ci');
+const pendingDir = path.join(path.dirname(runDir), '.ci-comments');
+const ciMembers = memberResults.map((m) => ({ label: m.label ?? m.repo.split('/')[1], repo: m.repo, pr: m.pr, sha: m.sha }));
+const lookup = (r, n, h) => readCiRecord(CI_DIR, r, n, h);
+const ciList = ciEntries(ciMembers, manual ? exactCi(lookup) : lookup, (r) => readCiRecords(CI_DIR, r));
+const holdWhy = manual ? failuresOf({ verdict, results, ci: ciList }) : [];
+const waitToPost = !dryRun && manual && !holdWhy.length && ciInProgress(ciList) && memberResults.some((m) => !m.readOnly && m.verdict !== 'no_result');
+const publishNow = !dryRun && !holdWhy.length && !waitToPost;
+await resolveImages(results, runDir, ledger, `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`, { upload: publishNow });
 // Screenshots: public URLs when Cloudinary is set (needed for the PR comment),
 // otherwise paths relative to the run dir (the dashboard and the artifact).
 const shotList = screenshots(ledger, runDir);
@@ -948,8 +965,8 @@ const shotUrl = new Map(Object.entries((() => { try { return JSON.parse(fs.readF
 // Screenshots go to Cloudinary only for a report posted now; a dry run keeps
 // them here, and posting it later uploads the ones it shows (lib/postrun.mjs).
 // The free plan's credits are shared by storage and every view.
-if (!dryRun && shotList.length && !cloudinaryUrl()) infra.push({ what: 'No CLOUDINARY_URL found, so screenshots stay local and do not show on GitHub', blocking: false });
-if (!dryRun && cloudinaryUrl()) {
+if (publishNow && shotList.length && !cloudinaryUrl()) infra.push({ what: 'No CLOUDINARY_URL found, so screenshots stay local and do not show on GitHub', blocking: false });
+if (publishNow && cloudinaryUrl()) {
   for (const sh of shotList) {
     if (shotUrl.has(sh.file)) continue;
     try { shotUrl.set(sh.file, await uploadImage(path.join(runDir, 'evidence', sh.file), `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`)); } catch (e) { log('screenshot upload failed:', e.message); }
@@ -966,7 +983,7 @@ const fullMd = scrub(renderFull(results, verdict, { problems, ledger, runDir, im
 fs.writeFileSync(path.join(runDir, 'report.md'), fullMd);
 
 let note = null;
-if (!dryRun) {
+if (publishNow) {
   try { note = await publishFullReport({ title: `QA ${repo}#${pr} round ${round}`, markdown: fullMd, slug: sameShaRun?.noteSlug }); } catch (e) { log('full report not published:', e.message); }
 }
 const reportUrl = note?.url ?? (runUrl ? `${runUrl} (artifact report.md)` : path.join(runDir, 'report.md'));
@@ -986,10 +1003,17 @@ log(`verdict ${own.verdict}${pairList.length ? ` (pair ${verdict}: ${memberResul
 // The CI of every pull request of the run (lib/ci.mjs, run by the dashboard
 // beside this run), as each comment's CI section. Still going: the dashboard
 // edits the same comments when it is done (lib/cicomment.mjs).
-const CI_DIR = path.join(path.dirname(runDir), '.ci');
-const ciMembers = memberResults.map((m) => ({ label: m.label ?? m.repo.split('/')[1], repo: m.repo, pr: m.pr, sha: m.sha }));
-const ciNow = ciBlock(ciEntries(ciMembers, (r, n, h) => readCiRecord(CI_DIR, r, n, h)));
-if (!dryRun) await withAppToken(async (asApp) => {
+if (holdWhy.length) {
+  log(`Manual run with failures (${holdWhy.join(', ')}). The result stays on the dashboard.`);
+}
+if (waitToPost) {
+  try {
+    savePending(pendingDir, path.basename(runDir), { members: ciMembers, manual: true });
+    log('Manual run waiting for CI before posting. The report is on the dashboard.');
+  } catch (e) { log(`Could not queue posting after CI: ${e.message}. The result stays on the dashboard.`); }
+}
+if (publishNow) await withAppToken(async (asApp) => {
+  const ciNow = ciBlock(manual ? ciList : ciEntries(ciMembers, lookup, (r) => readCiRecords(CI_DIR, r)));
   // Every PR of the run, each step on its own (lib/publish.mjs postMember): a
   // failure in one must not stop the others, and the labels always move off
   // "Test Ongoing" (a stuck label reads as a person testing the PR). A PR with
@@ -999,7 +1023,7 @@ if (!dryRun) await withAppToken(async (asApp) => {
     if (m.readOnly) { log(`${m.key}: settled partner, nothing posted`); continue; }
     // An image that did not reach Cloudinary is a note on GitHub, not a broken link.
     const gone = (f) => (!fs.existsSync(path.join(runDir, 'evidence', f)) ? 'it was not saved during the run' : cloudinaryUrl() ? 'the upload failed' : 'Cloudinary is not set up');
-    const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: labelsBefore[m.key] ?? [], ci: ciNow.text, log });
+    const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: manual ? null : labelsBefore[m.key] ?? [], ci: ciNow.text, log });
     if (r.failed) process.exitCode = 1;
     if (r.stale) log(`${m.key}: head moved to ${r.now.slice(0, 7)} during the run`);
     if (r.url) log(`posted ${r.url}`);
@@ -1007,11 +1031,11 @@ if (!dryRun) await withAppToken(async (asApp) => {
     posted.push({ key: m.key, repo: m.repo, pr: m.pr, url: r.url, verdict: m.verdict, stale: r.stale, tested: m.sha, now: r.now, labels: r.labels });
   }
   const mine = posted[0];
-  if (ciNow.pending) {
-    try { savePending(path.join(path.dirname(runDir), '.ci-comments'), path.basename(runDir), { members: ciMembers, text: ciNow.text, releaseAt: ciNow.releaseAt, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
+  if (ciNow.pending && posted.some((x) => commentId(x.url))) {
+    try { savePending(pendingDir, path.basename(runDir), { members: ciMembers, text: ciNow.text, releaseAt: ciNow.releaseAt, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
     catch (e) { log(`ci: the comments' CI section will not be updated: ${e.message}`); }
   }
-  if (mine.url) {
+  if (mine?.url) {
     fs.writeFileSync(path.join(runDir, 'posted.json'), JSON.stringify({ url: mine.url, at: new Date().toISOString(), as: asApp ? 'Miu App' : 'local gh login', verdict: own.verdict, stale: mine.stale, tested: sha, now: mine.now, report: note?.url ?? null, ...(pairList.length ? { members: posted } : {}) }, null, 2));
     if (flag('--slack')) { try { const r = await notify({ verdict: own.verdict, repo, pr, title: prData.title, round, url: mine.url, stale: mine.stale }); log(r.ok ? 'slack: notice sent' : `slack: ${r.skipped}`); } catch (e) { log(`slack failed: ${e.message}`); } }
   }

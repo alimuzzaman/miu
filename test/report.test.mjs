@@ -237,3 +237,31 @@ test('an untestable claim with no reason, or too many of them, counts as not pro
   assert.match(renderComment(many.results, many.verdict, { problems: many.problems }), /Passed with 2 unverified criteria/);
   assert.match(many.problems.join('\n'), /more than a run may set aside/);
 });
+
+test('a paired PR\'s OK never reads as the run\'s while the full report says FAIL', async () => {
+  const { renderFull, forMember, pairBlockers } = await import('../lib/report.mjs');
+  const dir = runDir();
+  const pass = { status: 'pass', evidence: ['ev-001', 'ev-002'] };
+  // #1088 on 12-01: Free's own claims pass, Pro's licence blocker belongs to Pro #436.
+  const all = base([{ id: 1, claim: 'Free claim', results: { A: pass } }, { id: 2, claim: 'Pro claim', pr: 'Pro #436', results: { A: pass } }], [
+    { title: 'Pro profiles apply with an inactive licence.', severity: 'blocker', pr: 'Pro #436', evidence: ['ev-001', 'ev-002'] },
+    { title: 'Saving Cache settings undoes the import.', severity: 'major', pr: 'xspeed #1088', evidence: ['ev-001', 'ev-002'] },
+  ]);
+  const { results } = validate(all, loadLedger(dir), dir);
+  assert.equal(computeVerdict(results), 'not_ok');
+  const keyOf = (ref) => (/436/.test(ref) ? 'pro' : /1088/.test(ref) ? 'free' : null);
+  const free = forMember(results, 'free', keyOf);
+  free.pair_blockers = pairBlockers(results, free, (i) => (keyOf(i.pr) === 'pro' ? 'Pro #436' : null));
+  assert.deepEqual(free.pair_blockers, ['Pro #436']);
+  assert.equal(computeVerdict(free), 'ok', 'Free\'s own verdict stays OK');
+  const comment = renderComment(free, 'ok', { problems: [] });
+  assert.match(comment, /^## ❌ Paired run failed\n\nThis PR passed the release-blocker check\. Passed with 1 major finding, listed below\.\n\nPro #436 has 1 release blocker\. The full report covers both PRs\./);
+  assert.doesNotMatch(comment, /FOUND OK|No release blockers found/);
+  // The full report gives the run's verdict and each PR's own.
+  results.member_verdicts = [{ label: 'xspeed', pr: 1088, verdict: 'ok' }, { label: 'Pro', pr: 436, verdict: 'not_ok' }];
+  const full = renderFull(results, 'not_ok', { problems: [], ledger: loadLedger(dir), runDir: dir });
+  assert.match(full, /## Verdict: FAIL, 1 blocker \+ 1 other\n\nEach PR's own verdict: xspeed #1088 FOUND OK, Pro #436 FOUND NOT OK\./);
+  // A PR tested alone, or a pair with no blocker elsewhere: as before.
+  const alone = base([{ id: 1, claim: 'c', results: { A: pass } }], [{ title: 'm', severity: 'major', evidence: ['ev-001', 'ev-002'] }]);
+  assert.match(renderComment(validate(alone, loadLedger(dir), dir).results, 'ok', { problems: [] }), /^## ✅ FOUND OK\n\nNo release blockers found\. Passed with 1 major finding/);
+});
