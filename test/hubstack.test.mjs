@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { waitApplied, prepareHubStacks, dropSessions, expectedHeads, prStackName, signInsFor, PAUSE_GRACE_MS } from '../lib/hubstack.mjs';
+import { waitApplied, prepareHubStacks, dropSessions, expectedHeads, prStackName, signInsFor } from '../lib/hubstack.mjs';
+import { stackBlocked } from '../lib/queuectl.mjs';
 
 const clock = () => { let t = Date.UTC(2026, 10, 17, 7); return { now: () => t, sleep: async (ms) => { t += ms; } }; };
 const status = (applied, extra = {}) => ({ code: 0, out: JSON.stringify({ ok: true, follows: [{ applied, ...extra }] }) });
@@ -71,7 +72,9 @@ test('a stack that is not ready blocks the run; a failed sign-in leaves the stat
     return { code: 0, out: JSON.stringify({ ok: true, created_at: 'x', copy_id: 'y', ports: { mailpit: 18100 } }) };
   };
   const signin = async () => ({ code: 1, out: JSON.stringify({ ok: false, error: 'hub sign-in: link answered 429 rate_limited' }) });
-  const { hubs, infra } = await prepareHubStacks({ run, signin, selfRole: 'hub', pr: 7, sha: 'new', runDir, runsDir: runDir, timeoutMs: 60_000, ...clock() });
+  // One clock for both sides: a sleep lets the other side use its answer before time moves.
+  const c = clock();
+  const { hubs, infra } = await prepareHubStacks({ run, signin, selfRole: 'hub', pr: 7, sha: 'new', runDir, runsDir: runDir, timeoutMs: 60_000, now: c.now, sleep: async (ms) => { await new Promise(setImmediate); await c.sleep(ms); } });
   assert.ok(infra.some((i) => i.blocking && /pr Hub stack pr-hub-7 is not ready/.test(i.what)));
   assert.equal(hubs.dev.admin_state, null);
   assert.ok(infra.some((i) => !i.blocking && /could not sign in to pr-hub-base admin: hub sign-in: link answered 429/.test(i.what)));
@@ -160,10 +163,9 @@ test('each stack\'s WordPress gets a wp-admin session on its own; one refused is
 
 // Hub #373 (2026-11-30): pr-hub-373's follow was paused (owner) with no stack,
 // and the run waited its whole 45 minutes for a build that never came. A
-// paused follow is resumed once (lib/prstacks.mjs RESUMABLE, every container
-// running) or stops the run at once; nothing removes or adds a stack.
-const pausedAs = (reason, applied = { hub: 'new' }) => status(applied, { paused: true, pause_reason: reason });
-const running = (n = 9, extra = {}) => ({ code: 0, out: JSON.stringify({ ok: true, slug: 'pr-hub-373', total: n, running: n, unhealthy: 0, ...extra }) });
+// paused follow that already has the commits is used; any other stops the run
+// at once. Miu never resumes a follow and never removes or adds a stack.
+const pausedAs = (reason, applied = { hub: 'old' }) => status(applied, { paused: true, pause_reason: reason });
 // A worker that answers by verb, from a list per verb (the last answer repeats), and records every call.
 function worker(answers) {
   const calls = [];
@@ -171,101 +173,164 @@ function worker(answers) {
     calls.push({ args, timeoutMs: opts.timeoutMs });
     const list = answers[args[0]];
     if (!list) throw new Error(`unexpected worker call: ${args.join(' ')}`);
-    return list.length > 1 ? list.shift() : list[0];
+    const a = list.length > 1 ? list.shift() : list[0];
+    return typeof a === 'function' ? a() : a;
   };
   return { run, calls, verbs: () => calls.map((c) => c.args[0]) };
 }
-const blockedAs = (r, code) => {
+const blockedAs = (r, reason, name = 'pr-hub-373') => {
   assert.equal(r.ok, false);
-  assert.equal(r.paused?.code, code, r.why);
-  assert.match(r.why, /follow pr-hub-373 is paused \(/, 'names the follow and its reason');
-  assert.match(r.why, /sb host follow resume --name pr-hub-373 --here/, 'and the resume remedy');
-  assert.match(r.why, /pr-stack remove pr-hub-373/, 'and the remove-and-add-again one');
+  assert.deepEqual(r.paused, { name, reason }, r.why);
+  assert.match(r.why, new RegExp(`follow ${name} is paused \\(`), 'names the follow and its reason');
+  assert.match(r.why, new RegExp(`sb host follow resume --name ${name} --here`), 'and the resume remedy');
+  assert.match(r.why, new RegExp(`pr-stack remove ${name}`), 'and the remove-and-add-again one');
 };
 
-test('waitApplied: a follow paused as stack_removed whose stack runs is resumed once, then waited on to the build', async () => {
-  const c = clock();
-  const w = worker({ status: [pausedAs('stack_removed', { hub: 'old' }), status({ hub: 'old' }), status({ hub: 'new' })], containers: [running()], resume: [{ code: 0, out: '{"ok":true}' }] });
-  const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, ...c });
-  assert.equal(r.ok, true, r.why);
-  assert.deepEqual(w.verbs(), ['status', 'containers', 'resume', 'status', 'status']);
-  assert.deepEqual(w.calls[1].args, ['containers', 'pr-hub-373']);
-});
-
-test('waitApplied: owner, unknown, missing and inherited-name reasons stop at once, with no stack check and no resume', async () => {
-  for (const [reason, code] of [['owner', 'owner'], ['stack_reaped', 'reason'], ['sandbox_update_hold', 'reason'], [null, 'reason'], ['constructor', 'reason'], ['__proto__', 'reason'], ['toString', 'reason']]) {
+test('waitApplied: a paused follow without the commits stops at once for every reason, with one status read and no resume', async () => {
+  for (const reason of ['owner', 'stack_removed', 'stack_reaped', 'sandbox_update_hold', null, 'constructor', '__proto__', 'toString']) {
     const c = clock();
     const t0 = c.now();
     const w = worker({ status: [pausedAs(reason)] });
     const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, ...c });
-    blockedAs(r, code);
-    assert.equal(r.paused.reason, reason);
+    blockedAs(r, reason);
     assert.deepEqual(w.verbs(), ['status'], `${reason}: only the status read`);
     assert.equal(c.now(), t0, `${reason}: no wait at all`);
   }
+  const r = await waitApplied({ run: worker({ status: [pausedAs('owner', { hub: 'old' })] }).run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() });
+  assert.deepEqual(stackBlocked([`The pr Hub stack pr-hub-373 is not ready: ${r.why}`]), [{ name: 'pr-hub-373', reason: 'owner' }], 'the queue reads the pause back to park on it');
 });
 
-test('waitApplied: stack_removed is not resumed when its stack is gone, a container is down, or the inventory cannot be read', async () => {
-  const cases = [
-    [{ code: 1, out: '{"ok":false,"code":"stack_not_found"}' }, 'stack_gone'],
-    [running(0), 'containers'],
-    [running(9, { running: 7 }), 'containers'],
-    [running(9, { unhealthy: 1 }), 'containers'],
-    [{ code: 1, out: '{"ok":false,"code":"stack_list_unreadable"}' }, 'unreadable'],
-    [{ code: 1, out: '{"ok":false,"code":"docker_unreadable"}' }, 'unreadable'],
-    [{ code: 1, out: '{"ok":false,"code":"stack_not_active"}' }, 'stack_inactive'],
-    [{ code: 1, out: '{"ok":false,"code":"stack_not_miu"}' }, 'not_miu'],
-    [{ code: 124, out: '' }, 'unreadable'],
-  ];
-  for (const [answer, code] of cases) {
-    const w = worker({ status: [pausedAs('stack_removed')], containers: [answer] });
-    const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() });
-    blockedAs(r, code);
-    assert.deepEqual(w.verbs(), ['status', 'containers'], `${answer.out}: no resume`);
+test('waitApplied: a paused follow that already has the heads asked for is ready: no block', async () => {
+  for (const reason of ['owner', 'stack_removed', 'stack_reaped', 'sandbox_update_hold', null, 'constructor']) {
+    const c = clock();
+    const t0 = c.now();
+    const pr = worker({ status: [pausedAs(reason, { hub: 'new', app: 'a1' })] });
+    const r = await waitApplied({ run: pr.run, name: 'pr-hub-373', want: { hub: 'new', app: 'a1' }, ...c });
+    assert.equal(r.ok, true, `${reason}: ${r.why}`);
+    assert.deepEqual(r.applied, { hub: 'new', app: 'a1' });
+    assert.deepEqual(pr.verbs(), ['status'], `${reason}: only the status read`);
+    assert.equal(c.now(), t0, `${reason}: no wait`);
   }
-  const unreadable = await waitApplied({ run: worker({ status: [pausedAs('stack_removed')], containers: [{ code: 1, out: '{"ok":false,"code":"stack_list_unreadable"}' }] }).run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() });
-  assert.doesNotMatch(unreadable.why, /stack is gone/, 'an unreadable inventory is never "not found"');
+  // pr-hub-base held by an operator: the dev side asks for anything applied.
+  const base = worker({ status: [pausedAs('owner', { hub: 'd1' })] });
+  const b = await waitApplied({ run: base.run, name: 'pr-hub-base', want: {}, ...clock() });
+  assert.equal(b.ok, true, b.why);
+  assert.deepEqual(base.verbs(), ['status']);
+  // Paused with nothing applied, or one role behind, still stops.
+  blockedAs(await waitApplied({ run: worker({ status: [pausedAs('owner', null)] }).run, name: 'pr-hub-base', want: {}, ...clock() }), 'owner', 'pr-hub-base');
+  blockedAs(await waitApplied({ run: worker({ status: [pausedAs('owner', { hub: 'new', app: 'a0' })] }).run, name: 'pr-hub-373', want: { hub: 'new', app: 'a1' }, ...clock() }), 'owner');
 });
 
-test('waitApplied: one resume only; a failed resume or a second pause stops the run', async () => {
-  const failed = worker({ status: [pausedAs('stack_removed')], containers: [running()], resume: [{ code: 1, out: '{"ok":false,"code":"follow_not_found"}' }] });
-  blockedAs(await waitApplied({ run: failed.run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() }), 'resume_failed');
-  const again = worker({ status: [pausedAs('stack_removed', { hub: 'old' }), status({ hub: 'old' }), pausedAs('stack_removed', { hub: 'old' })], containers: [running()], resume: [{ code: 0, out: '{"ok":true}' }] });
-  blockedAs(await waitApplied({ run: again.run, name: 'pr-hub-373', want: { hub: 'new' }, ...clock() }), 'paused_again');
-  assert.equal(again.verbs().filter((v) => v === 'resume').length, 1);
-});
-
-test('waitApplied: status errors after a pause end the wait by the pause deadline, and no call or sleep runs past it', async () => {
-  const c = clock();
-  const slept = [];
-  const sleep = async (ms) => { slept.push(ms); await c.sleep(ms); };
-  const t0 = c.now();
-  const w = worker({ status: [pausedAs('stack_removed', { hub: 'old' }), { code: 1, out: '', err: 'sudo: timed out' }], containers: [running()], resume: [{ code: 0, out: '{"ok":true}' }] });
-  const r = await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, everyMs: 5 * 60 * 1000, now: c.now, sleep });
-  assert.equal(r.ok, false);
-  assert.match(r.why, /follow pr-hub-373 was paused, and Sandbox did not report it going again within 12 minutes \(status exit 1\)/);
-  assert.equal(c.now() - t0, PAUSE_GRACE_MS, 'the 12-minute deadline, not the 45-minute timeout');
-  assert.deepEqual(slept, [5 * 60 * 1000, 5 * 60 * 1000, 2 * 60 * 1000], 'the last sleep is cut to the time left');
+test('waitApplied: the deadline is checked before each call and before its answer is used; calls and sleeps are held to the time left', async () => {
   const min = 60 * 1000;
-  assert.deepEqual(w.calls.map((x) => [x.args[0], x.timeoutMs]), [['status', 45 * min], ['containers', 12 * min], ['resume', 12 * min], ['status', 7 * min], ['status', 2 * min], ['status', 1000]],
-    'each call is held to the time left');
+  // Status errors: the wait ends by its own timeout, each call cut to the time left.
+  {
+    const c = clock();
+    const slept = [];
+    const t0 = c.now();
+    const w = worker({ status: [{ code: 1, out: '', err: 'sudo: timed out' }] });
+    const r = await waitApplied({ run: w.run, name: 'pr-hub-9', want: { hub: 'new' }, timeoutMs: 10 * min, everyMs: 4 * min, now: c.now, sleep: async (ms) => { slept.push(ms); await c.sleep(ms); } });
+    assert.match(r.why, /did not reach this commit in time \(status exit 1\)/);
+    assert.equal(c.now() - t0, 10 * min);
+    assert.deepEqual(slept, [4 * min, 4 * min, 2 * min], 'the last sleep is cut to the time left');
+    assert.deepEqual(w.calls.map((x) => x.timeoutMs), [10 * min, 6 * min, 2 * min]);
+  }
+  // No time left: no call at all.
+  {
+    const w = worker({ status: [status({ hub: 'new' })] });
+    const r = await waitApplied({ run: w.run, name: 'pr-hub-9', want: { hub: 'new' }, timeoutMs: 0, ...clock() });
+    assert.equal(r.ok, false);
+    assert.deepEqual(w.verbs(), []);
+  }
+  // A call that answers after the deadline: an unpaused answer is not used, and nothing waits on.
+  for (const late of [status({ hub: 'old' }), status({ hub: 'new' })]) {
+    const c = clock();
+    const w = worker({ status: [() => { c.sleep(11 * min); return late; }] });
+    const r = await waitApplied({ run: w.run, name: 'pr-hub-9', want: { hub: 'new' }, timeoutMs: 10 * min, ...c });
+    assert.equal(r.ok, false);
+    assert.match(r.why, /did not reach this commit in time/);
+    assert.deepEqual(w.verbs(), ['status'], 'no second call');
+  }
+  // A pause read after the deadline still ends as a pause, so the queue parks.
+  {
+    const c = clock();
+    const w = worker({ status: [() => { c.sleep(11 * min); return pausedAs('owner'); }] });
+    blockedAs(await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, timeoutMs: 10 * min, ...c }), 'owner');
+  }
+  // A pause after some waiting ends there, not at the timeout.
+  {
+    const c = clock();
+    const t0 = c.now();
+    const w = worker({ status: [status({ hub: 'old' }), status({ hub: 'old' }), pausedAs('owner'), status({ hub: 'new' })] });
+    blockedAs(await waitApplied({ run: w.run, name: 'pr-hub-373', want: { hub: 'new' }, ...c }), 'owner');
+    assert.equal(c.now() - t0, 2 * min);
+    assert.equal(w.calls.length, 3);
+  }
 });
 
-test('waitApplied: a healthy follow is unchanged: no containers or resume call', async () => {
+test('waitApplied: a healthy follow is unchanged', async () => {
   const w = worker({ status: [status({ hub: 'old' }), status({ hub: 'new' })] });
   const r = await waitApplied({ run: w.run, name: 'pr-hub-9', want: { hub: 'new' }, ...clock() });
   assert.equal(r.ok, true);
   assert.deepEqual(w.verbs(), ['status', 'status']);
 });
 
-// Nothing reachable from a pause removes, takes down or adds a stack.
-test('pause handling has no removal: waitApplied and the dashboard refresh call no remove, add or stack down', () => {
-  const root = path.join(path.dirname(new URL(import.meta.url).pathname), '..');
-  const body = (file, start, stop) => { const s = fs.readFileSync(path.join(root, file), 'utf8'); const a = s.indexOf(start); assert.ok(a > -1, `${file}: ${start}`); return s.slice(a, s.indexOf(stop, a + start.length)); };
-  for (const [file, start, stop] of [['lib/hubstack.mjs', 'export async function waitApplied', '\n}\n'], ['lib/prstackctl.mjs', 'async function refresh(', '\n  }\n']]) {
-    const code = body(file, start, stop);
-    for (const bad of [/'remove'/, /'add'/, /\bdown\b/, /removeOne|addOne/, /state: 'removing'/]) assert.doesNotMatch(code, bad, `${file} ${start}`);
+// A paused side stops the run, so the other side stops waiting on its build
+// at once, even mid-call or mid-sleep; the run then exits (bin/qa-run).
+test('prepareHubStacks: a paused side ends the other side\'s wait at once, and only the pause is reported', async () => {
+  for (const pausedSide of ['pr-hub-373', 'pr-hub-base']) {
+    const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-hubstack-'));
+    const calls = [];
+    const never = new Promise(() => {});
+    const run = async (args) => {
+      calls.push(args.join(' '));
+      if (args[0] !== 'status') throw new Error(`unexpected worker call: ${args.join(' ')}`);
+      if (args[1] === pausedSide) { await new Promise((r) => setTimeout(r, 20)); return pausedAs('owner', null); }
+      // The other side: the first status hangs (a slow sudo), so only the stop ends it.
+      return calls.filter((x) => x === args.join(' ')).length === 1 ? never : status(null, { attempt: { status: 'running' } });
+    };
+    const signin = async () => { throw new Error('no sign-in on a stopped run'); };
+    const logs = [];
+    const t0 = Date.now();
+    const r = await prepareHubStacks({ run, signin, selfRole: 'hub', pr: 373, sha: 'new', runDir, runsDir: runDir, log: (m) => logs.push(m), sleep: () => never, timeoutMs: 45 * 60 * 1000 });
+    assert.ok(Date.now() - t0 < 5000, 'returned at once');
+    assert.equal(r.paused, true);
+    assert.deepEqual(r.hubs, {});
+    assert.equal(r.infra.length, 1, JSON.stringify(r.infra));
+    assert.ok(r.infra[0].blocking);
+    assert.deepEqual(stackBlocked(r.infra.map((i) => i.what)), [{ name: pausedSide, reason: 'owner' }]);
+    assert.ok(logs.some((m) => /not waited on, the other side's follow is paused/.test(m)));
+    assert.equal(calls.length, 2, `one status read a side: ${calls.join(', ')}`);
   }
-  const resume = body('bin/miu-pr-stack', '  containers)', '  wp-session|wp-session-end)');
-  assert.doesNotMatch(resume, /stack down|follow remove|follow add|rm -rf/);
+});
+
+test('prepareHubStacks: a side that is ready signs in as before; no pause, no stop', async () => {
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-hubstack-'));
+  const run = async (args) => {
+    if (args[0] === 'wp-session') return wpAnswer(args[1]);
+    if (args[0] === 'status') return args[1] === 'pr-hub-base' ? pausedAs('owner', { hub: 'd' }) : status({ hub: 'new' });
+    return { code: 0, out: JSON.stringify({ ok: true, created_at: 'x', copy_id: 'y', ports: { mailpit: 18100 } }) };
+  };
+  const signin = async () => ({ code: 0, out: JSON.stringify({ ok: true, admin: { ok: true }, app: { ok: true } }) });
+  const r = await prepareHubStacks({ run, signin, selfRole: 'hub', pr: 373, sha: 'new', runDir, runsDir: runDir, ...clock() });
+  assert.equal(r.paused, false);
+  assert.deepEqual(r.infra.filter((i) => i.blocking), [], 'a held pr-hub-base that has a build is used');
+  assert.ok(r.hubs.pr.admin_state && r.hubs.dev.admin_state);
+});
+
+// Nothing reachable from a pause resumes, removes, takes down or adds a stack.
+test('pause handling never resumes or removes: no resume, remove, add or stack down in the wait, the refresh or the worker', () => {
+  const root = path.join(path.dirname(new URL(import.meta.url).pathname), '..');
+  const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+  const body = (file, start, stop) => { const s = read(file); const a = s.indexOf(start); assert.ok(a > -1, `${file}: ${start}`); return s.slice(a, s.indexOf(stop, a + start.length)); };
+  for (const [file, start, stop] of [['lib/hubstack.mjs', 'export async function waitApplied', '\n}\n'], ['lib/hubstack.mjs', 'export async function prepareHubStacks', '\n}\n'], ['lib/prstackctl.mjs', 'async function refresh(', '\n  }\n'], ['lib/prstackctl.mjs', 'async function settleAdding(', '\n  }\n']]) {
+    const code = body(file, start, stop);
+    for (const bad of [/'resume'/, /'remove'/, /'add'/, /\bdown\b/, /removeOne|addOne/, /state: 'removing'/]) assert.doesNotMatch(code, bad, `${file} ${start}`);
+  }
+  assert.doesNotMatch(read('bin/miu-pr-stack'), /follow resume|^\s*resume\)/m, 'the worker has no resume verb');
+  // qa-run exits on a pause before it sets up rexenv, and its cleanup deletes nothing it did not list.
+  const qa = read('bin/qa-run');
+  const exit = qa.indexOf('if (stackPaused) await waitAndExit(');
+  assert.ok(exit > -1 && exit < qa.indexOf("await rex.call('stack_status')"), 'the run stops before rexenv');
+  assert.match(body('bin/qa-run', 'async function rexCleanup() {', '\n}\n'), /if \(!rexBefore\) return;/);
 });

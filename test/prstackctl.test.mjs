@@ -225,11 +225,11 @@ test('a stack about to be evicted stays when demand read again just before the r
   assert.ok(!s.calls.some((c) => c[0] === 'add' && c[1] === `wp-pr-free-${CAP + 1}`), 'and the add it made room for waits');
 });
 
-// A paused follow builds nothing until it is resumed. Hub #373 (2026-11-30)
-// waited 45 minutes on pr-hub-373, paused (owner) since 2026-11-26 with no
-// stack left. The dashboard only records a pause: it never removes, takes
-// down or adds a stack because of one (a run resumes it or stops:
-// lib/hubstack.mjs waitApplied).
+// A paused follow builds nothing until someone resumes it. Hub #373
+// (2026-11-30) waited 45 minutes on pr-hub-373, paused (owner) since
+// 2026-11-26 with no stack left. The dashboard only records a pause: it never
+// resumes it, and never removes, takes down or adds a stack because of one (a
+// run that needs newer commits stops: lib/hubstack.mjs waitApplied).
 const pausedStatus = (reason, extra = {}) => ({ code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: true, pause_reason: reason, applied: { hub: 'h1', free: 'a', pro: 'b' }, ...extra }] }) });
 async function followingHub(answers, liveKeys = new Set(['WPDevelopers/xspeed-hub#88'])) {
   const s = setup({ answers });
@@ -260,8 +260,7 @@ test('a paused follow, whatever the reason, is only recorded: no removal, no add
     assert.equal(v.ready, false, `${reason}: not ready while paused`);
     assert.equal(v.paused, true);
     assert.equal(v.pauseReason, reason);
-    if (reason === 'stack_removed') assert.match(v.text, /A run that needs it resumes it once if every container of its stack runs/);
-    else assert.match(v.text, /Miu does not resume it\. An operator resumes it \("sb host follow resume --name pr-hub-88 --here"\)/, String(reason));
+    assert.match(v.text, /Miu does not resume it\. Runs whose commits it already has still use it\. An operator resumes it \("sb host follow resume --name pr-hub-88 --here"\)/, String(reason));
   }
 });
 
@@ -277,6 +276,22 @@ test('a follow removed outside Miu (the operator remedy) is marked removed, and 
   // A status that does not answer is not "gone".
   const e = await followingHub({ status: { code: 1, out: '', err: 'sudo: a password is required' } });
   assert.equal(e.st.view('WPDevelopers/xspeed-hub#88').state, 'following');
+});
+
+// lib/queuectl.mjs unpark trusts only a read that answered (statusOkAt).
+test('a failed status read keeps what the last good read said, and does not count as a read', async () => {
+  const answers = { status: pausedStatus('owner') };
+  const s = await followingHub(answers);
+  const entry = () => s.st.list().find((x) => x.name === 'pr-hub-88');
+  const okAt = entry().statusOkAt;
+  assert.ok(okAt > 0);
+  answers.status = { code: 1, out: '', err: 'sudo: timed out' };
+  s.tick(6 * 60 * 1000);
+  await s.st.scan({ open: s.open, liveKeys: s.liveKeys });
+  assert.equal(entry().statusOkAt, okAt, 'a failed read is not a read');
+  assert.ok(entry().statusAt > okAt, 'though it is not asked again for 5 minutes');
+  assert.equal(entry().paused, true, 'and the pause it saw stays');
+  assert.equal(entry().statusError, 'sudo: timed out');
 });
 
 test('a paused follow that never applied does not hold up other adds as "building"', async () => {
@@ -311,14 +326,40 @@ test('an add left unfinished: a follow Sandbox has is followed; other adds go on
   assert.ok(s.calls.some((c) => c[0] === 'add' && c[1] === 'wp-pr-free-6'), 'no longer held up');
 });
 
-test('an add left unfinished with no follow is added again, at most three times, then failed', async () => {
+test('an add left unfinished with no follow is added again', async () => {
   const s = leftAdding({ status: { code: 1, out: '{"ok":false,"code":"follow_not_found"}' } });
   await s.st.scan({ open: s.open });
   assert.equal(s.calls.filter((c) => c[0] === 'add').length, 1, 'added again');
   assert.equal(s.st.view('WPDevelopers/xspeed#5').state, 'following');
-  const u = leftAdding({ status: { code: 1, out: '', err: 'sudo: timed out' } });
+});
+
+test('an add left unfinished whose status never reads stops holding up adds after three reads, and is settled when Sandbox answers', async () => {
+  const answers = { status: { code: 1, out: '', err: 'sudo: timed out' } };
+  const u = leftAdding(answers);
+  u.st.want('WPDevelopers/xspeed', 6, 'free', pr(6));
   for (let i = 0; i < 2; i++) { await u.st.scan({ open: u.open }); assert.equal(u.st.view('WPDevelopers/xspeed#5').state, 'adding', 'a status that does not read is asked again'); }
+  assert.ok(!u.calls.some((c) => c[0] === 'add'), 'held up meanwhile');
   await u.st.scan({ open: u.open });
-  assert.equal(u.st.view('WPDevelopers/xspeed#5').state, 'failed', 'bounded');
-  assert.ok(!u.calls.some((c) => c[0] === 'add' || c[0] === 'remove'));
+  const five = () => u.st.list().find((x) => x.name === 'wp-pr-free-5');
+  assert.equal(five().state, 'following', 'not failed: the follow may exist');
+  assert.equal(five().unsettled, true);
+  assert.match(u.st.view('WPDevelopers/xspeed#5').text, /could not say whether the follow exists/);
+  assert.ok(u.calls.some((c) => c[0] === 'add' && c[1] === 'wp-pr-free-6'), 'other adds go on');
+  assert.ok(!u.calls.some((c) => c[0] === 'remove' || (c[0] === 'add' && c[1] === 'wp-pr-free-5')));
+  // Sandbox answers on a later scan: the follow is adopted.
+  answers.status = { code: 0, out: JSON.stringify({ ok: true, follows: [{ paused: false, applied: { free: 'sha5', pro: 'p' } }] }) };
+  u.tick(6 * 60 * 1000);
+  await u.st.scan({ open: u.open });
+  assert.equal(five().state, 'following');
+  assert.equal(five().unsettled, false);
+  assert.equal(u.st.view('WPDevelopers/xspeed#5').ready, true);
+  // Or says it has none: removed, and added again when its PR needs it.
+  const gAnswers = { status: { code: 1, out: '', err: 'sudo: timed out' } };
+  const g = leftAdding(gAnswers);
+  for (let i = 0; i < 3; i++) await g.st.scan({ open: g.open });
+  gAnswers.status = { code: 1, out: '{"ok":false,"code":"follow_not_found"}' };
+  g.tick(6 * 60 * 1000);
+  await g.st.scan({ open: g.open });
+  assert.equal(g.st.list().find((x) => x.name === 'wp-pr-free-5').state, 'removed');
+  assert.match(g.st.view('WPDevelopers/xspeed#5').text, /removed outside Miu/);
 });

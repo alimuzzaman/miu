@@ -913,7 +913,8 @@ async function coveredByPair(q) {
 async function pump() {
   if (liveRun() || pumping) return;
   reclaimWaited();
-  const freed = unpark(queue, stackOf);
+  // A follow Sandbox said is gone is a removed entry; unpark needs to see it.
+  const freed = unpark(queue, (name) => stackOf(name) ?? stacks.list().find((s) => s.name === name) ?? null);
   if (freed.length) { saveQueue(); for (const q of freed) console.error(`queue: ${q.repo}#${q.pr} unparked: its test stack's follow changed`); }
   if (nextIndex(queue, queueState()) < 0) return;
   const marked = queue.some((q) => q.stackWait);

@@ -179,3 +179,25 @@ test('a stack whose member is in use is not evicted at the cap', () => {
   assert.equal(p.remove.length, 1);
   assert.notEqual(p.remove[0].key, shared.key, 'the oldest stack is in use through its member, so another goes');
 });
+
+// A parked queue entry keeps the follows it waits on (lib/queuectl.mjs
+// stackKeys puts their names in the demand): neither idle cleanup nor
+// eviction takes them while it is parked.
+test('a follow a parked entry waits on is never removed as idle or evicted', () => {
+  const named = (i, extra = {}) => live(i, { name: `pr-hub-${i}`, ...extra });
+  const stacks = [...Array.from({ length: CAP }, (_, i) => named(i)), { key: 'n#1', state: 'waiting', at: 1 }];
+  const keep = new Set(['pr-hub-0']);
+  const r = plan({ stacks, open: openOf(stacks), liveKeys: keep, memMb: 8000, now });
+  assert.deepEqual(r.remove, [{ key: 'WPDevelopers/xspeed#1', why: 'evicted' }], 'the next oldest goes instead');
+  const all = new Set(stacks.filter((s) => s.name).map((s) => s.name));
+  assert.deepEqual(plan({ stacks, open: openOf(stacks), liveKeys: all, memMb: 8000, now }).remove, [], 'none idle: wait');
+  const old = named(5, { verdictAt: now - IDLE_MS, verdictHead: 'aaa' });
+  assert.deepEqual(plan({ stacks: [old], open: new Map([[old.key, 'aaa']]), liveKeys: new Set(['pr-hub-5']), memMb: 8000, now }).remove, [], 'not idle while parked on');
+  assert.deepEqual(plan({ stacks: [old], open: new Map(), liveKeys: new Set(['pr-hub-5']), memMb: 8000, now }).remove, [{ key: old.key, why: 'closed' }], 'a closed PR still loses its stack');
+});
+
+test('an add Miu could not settle (unsettled) does not hold up the next one', () => {
+  const stacks = [live(1, { applied: false, unsettled: true }), { key: 'a#9', state: 'waiting', at: 1 }];
+  assert.equal(plan({ stacks, open: openOf(stacks), memMb: 8000, now }).add, 'a#9');
+  assert.match(describe(stacks[0]), /could not say whether the follow exists/);
+});
