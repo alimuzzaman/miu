@@ -1006,7 +1006,7 @@ if (!dryRun) await withAppToken(async (asApp) => {
   }
   const mine = posted[0];
   if (ciNow.pending) {
-    try { savePending(path.join(path.dirname(runDir), '.ci-comments'), path.basename(runDir), { members: ciMembers, text: ciNow.text, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
+    try { savePending(path.join(path.dirname(runDir), '.ci-comments'), path.basename(runDir), { members: ciMembers, text: ciNow.text, releaseAt: ciNow.releaseAt, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
     catch (e) { log(`ci: the comments' CI section will not be updated: ${e.message}`); }
   }
   if (mine.url) {

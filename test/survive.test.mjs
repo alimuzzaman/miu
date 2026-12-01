@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { adoptSandboxCi, ownWorker } from '../lib/sandboxci.mjs';
+import { adoptSandboxCi, ownWorker, enableCiText } from '../lib/sandboxci.mjs';
 import { createCi } from '../lib/ci.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-survive-'));
@@ -17,6 +17,10 @@ const PASSED = JSON.stringify({ ok: true, cells: [{ label: 'a', status: 'passed'
 const script = (file, body) => fs.writeFileSync(file, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const SANDBOXCI = fileURLToPath(new URL('../lib/sandboxci.mjs', import.meta.url));
+// The drain's stamp, so runs start; the stand-in worker needs no lock files.
+const LOCK_DIR = fs.mkdtempSync(path.join(tmp, 'lock-'));
+enableCiText(LOCK_DIR, undefined, 0);
+process.env.MIU_CI_LOCK_DIR = LOCK_DIR;
 
 function repo() {
   const dir = fs.mkdtempSync(path.join(tmp, 'repo-'));
@@ -34,7 +38,7 @@ function server(sleep) {
   script(path.join(bin, 'sudo'), 'shift 4\nexec "$@"');
   const worker = path.join(bin, 'worker');
   script(worker, `cat > /dev/null\nsleep ${sleep}\necho 'token ghs_${'a'.repeat(36)}' >&2\necho 'miu-ci-result v2 ${PASSED}'`);
-  return { ...process.env, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker, MIU_CI_MIRRORS_CONF: path.join(tmp, 'none') };
+  return { ...process.env, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker, MIU_CI_MIRRORS_CONF: path.join(tmp, 'none'), MIU_CI_LOCK_DIR: LOCK_DIR };
 }
 
 test('a worker outlives the dashboard that started it, and the next one reads its result', { timeout: 30000 }, async () => {

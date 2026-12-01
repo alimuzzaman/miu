@@ -130,16 +130,23 @@ done
 unset header line
 
 # The token ends with this run, revoked here as well as by Miu, so it ends
-# also when Miu restarted or stopped waiting. curl reads its header from
-# stdin (-K -), so the token is in no process's arguments.
+# also when Miu restarted or stopped waiting, and before this script lets go
+# of the CI lock. GitHub confirms it with 204, or with 401 for a call with the
+# token after (as Miu checks, lib/ghapp.mjs revokeConfirmed). curl reads its
+# header from stdin (-K -), so the token is in no process's arguments.
+github_status() {
+  printf 'header = "Authorization: token %s"\n' "$1" \
+    | timeout -k 5 30 curl -sS --retry 2 -o /dev/null -w '%{http_code}' -X "$2" -H 'Accept: application/vnd.github+json' -H 'User-Agent: miu' -K - "$3" 2>/dev/null || true
+}
 revoke_token() {
-  local l
+  local l t
   for l in ${secret_lines[@]+"${secret_lines[@]}"}; do
     # Only an installation token (ghs_), never anything else in that line.
     [[ $l == GITHUB_TOKEN=ghs_* ]] || continue
-    printf 'header = "Authorization: token %s"\n' "${l#GITHUB_TOKEN=}" \
-      | timeout -k 5 30 curl -sS --fail --retry 2 -o /dev/null -X DELETE -H 'Accept: application/vnd.github+json' -H 'User-Agent: miu' -K - https://api.github.com/installation/token >/dev/null 2>&1 \
-      || echo "sandbox-ci: could not revoke the run's GitHub token; Miu tries too, and it expires within the hour" >&2
+    t=${l#GITHUB_TOKEN=}
+    [ "$(github_status "$t" DELETE https://api.github.com/installation/token)" = 204 ] \
+      || [ "$(github_status "$t" GET 'https://api.github.com/installation/repositories?per_page=1')" = 401 ] \
+      || echo "sandbox-ci: could not confirm the run's GitHub token revoked; Miu tries too, and withholds what runs before it expires" >&2
   done
 }
 trap 'preflight_record $?; revoke_token' EXIT
@@ -186,6 +193,34 @@ for path in sys.argv[1:]:
 run_mem_gb=${MIU_CI_RUN_MEM_GB:-2} run_cpus=${MIU_CI_RUN_CPUS:-2}
 pool_mem_gb=${MIU_CI_POOL_MEM_GB:-4} pool_cpus=${MIU_CI_POOL_CPUS:-4}
 reserve_mem_gb=${MIU_CI_RESERVE_MEM_GB:-2}
+# The CI lock (lib/sandboxci.mjs, "one token at a time"): root's files,
+# made by miu-release, which this account can only read. This script holds it
+# on fd 6 for its whole life, and what it starts holds it with it: shared for
+# a run with no token, whole for one with Miu's token, so no other run goes
+# while a token run does. The token is revoked, and GitHub's answer checked,
+# before this script ends (revoke_token in the EXIT trap), so before the lock
+# goes. The gate (fd 5) keeps a waiting token run from being passed. At most
+# lock_wait seconds of waiting (Miu's time limit allows for it), then not run.
+ci_lock=${MIU_CI_LOCK:-/usr/local/lib/miu/ci.lock}
+for f in "$ci_lock" "$ci_lock.gate"; do
+  [ -f "$f" ] && [ ! -L "$f" ] || die "not run: no CI lock at $f; root runs miu-release worker"
+done
+exec 6<"$ci_lock" 5<"$ci_lock.gate"
+lock_mode=shared
+if [ "$secret_count" -gt 0 ]; then lock_mode=whole; fi
+# Tests shorten the wait; sudo keeps no such variable, so the server waits the 20 minutes.
+lock_wait=${MIU_CI_LOCK_WAIT:-1200}
+[[ $lock_wait =~ ^[0-9]{1,5}$ ]] || lock_wait=1200
+python3 -I -c '
+import fcntl, signal, sys
+signal.alarm(int(sys.argv[2]))
+fcntl.flock(5, fcntl.LOCK_EX)
+fcntl.flock(6, fcntl.LOCK_EX if sys.argv[1] == "whole" else fcntl.LOCK_SH)
+fcntl.flock(5, fcntl.LOCK_UN)
+' "$lock_mode" "$lock_wait" 7>&- || { exec 5<&- 6<&-; die "not run: another Sandbox CI run held the CI lock for $((lock_wait / 60)) minutes; try again later"; }
+# Only the wait needs the gate; a lock it held went with the helper (above) or goes here.
+exec 5<&-
+
 # In this account's own home, so Miu's account cannot make the folder first and hold every slot.
 slots=${MIU_CI_SLOTS_DIR:-$HOME/.cache/miu-sandbox-ci-slots}
 mkdir -p -m 0700 "$slots"
@@ -1031,6 +1066,23 @@ def no_node(c):
         return not any(ANY_FAILURE.match(l) for l in after) and any(
             (e := JOB_FAILED.match(l)) is not None and e.group(1) == start.group(1) for l in after)
     return False
+# Every step of the job act ran last passed, by the step lines of act, the
+# job closed as succeeded, and no step of any job failed: a nonzero exit is
+# then the teardown of the runner (lib/sandboxci.mjs cleanupIn, the same).
+STEP_START = re.compile(P + r"⭐\s+Run (.*?)\s*$")
+STEP_OK = re.compile(P + r"✅\s+Success - (.*?)(?:\s+\[[^\]\n]*\])?\s*$")
+JOB_END = re.compile(P + r"🏁\s+Job (succeeded|failed)\s*$")
+def cleanup(c):
+    ls = c.split("\n")
+    if any(ANY_FAILURE.match(l) for l in ls):
+        return False
+    ends = [m for m in (JOB_END.match(l) for l in ls) if m]
+    if not ends or ends[-1].group(2) != "succeeded":
+        return False
+    job = ends[-1].group(1)
+    started = [m.group(2) for m in (STEP_START.match(l) for l in ls) if m and m.group(1) == job]
+    ok = [m.group(2) for m in (STEP_OK.match(l) for l in ls) if m and m.group(1) == job]
+    return len(started) > 0 and started == ok
 def cut(s):
     # Sandbox keeps the end of a long output: a value (or its Base64) cut
     # there leaves its tail first.
@@ -1057,7 +1109,8 @@ def edge(s):
 def flags(t):
     c = canon(t) if isinstance(t, str) else ""
     ends = {line.rstrip().rsplit(" ", 1)[-1] for line in CLOSE.findall(c)}
-    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": isinstance(t, str) and len(t) < KEPT and no_node(c)}
+    whole = isinstance(t, str) and len(t) < KEPT
+    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": whole and no_node(c), "miu_cleanup": whole and cleanup(c)}
 # Sandbox stopped the cell at its time limit (ci.py, TimeoutExpired): failed,
 # no exit code, these words. Miu reads it as failed and timed out, never as
 # not run.
@@ -1080,7 +1133,7 @@ def quiet_report(o):
     if not r:
         return None
     # Only these keys and kinds, whatever came in.
-    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
+    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_cleanup", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
     return r
 SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):

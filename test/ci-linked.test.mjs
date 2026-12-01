@@ -300,6 +300,14 @@ function prRepo(files) {
 // can play the job writing its reports) and a stand-in `docker`.
 // Root's stamp for the CI network (bin/miu-ci-net) names the network the stand-in docker reports.
 const NET_ID = 'f00dfeed'.repeat(8);
+// The CI lock files root makes, the live marks' folder and the drain's stamp.
+// A run taken up that started after this release's drain: its class stands.
+const afterDrain = () => ({ startedAt: Date.now(), lockDir: lockEnv().MIU_CI_LOCK_DIR });
+function lockEnv(dir = fs.mkdtempSync(path.join(tmp, 'lock-'))) {
+  for (const f of ['ci.lock', 'ci.lock.gate']) fs.writeFileSync(path.join(dir, f), '', { mode: 0o644 });
+  sandboxci.enableCiText(dir, undefined, 0);
+  return { MIU_CI_LOCK_DIR: dir, MIU_CI_LOCK: path.join(dir, 'ci.lock') };
+}
 function server({ help = '', docker = 'exit 0', plan = '{"jobs":[{"id":"a","cells":[{"matrix":{}}]}]}', cells = '[{"label":"a","status":"passed","exit_code":0,"output":"[t/a]   🏁  Job succeeded"}]', job = '' } = {}) {
   const home = fs.mkdtempSync(path.join(tmp, 'home-'));
   const bin = fs.mkdtempSync(path.join(tmp, 'bin-'));
@@ -320,7 +328,7 @@ function server({ help = '', docker = 'exit 0', plan = '{"jobs":[{"id":"a","cell
   fs.writeFileSync(node, '#!/bin/true\n');
   return {
     bin,
-    env: { ...process.env, MIU_CI_LOCK_DIR: fs.mkdtempSync(path.join(tmp, 'lock-')), HOME: home, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_MIRRORS_CONF: path.join(tmp, 'no-keys'), MIU_CI_APPLY_LOCKS: path.join(tmp, 'no.lock'), MIU_CI_RUNNER_UID: String(process.getuid()), MIU_CI_SECRET_NAMES: names, MIU_CI_SECRET_NAMES_OWNER: SELF, MIU_CI_NODE_BIN: node, MIU_CI_NET_STAMP: stamp, MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
+    env: { ...process.env, ...lockEnv(), HOME: home, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_MIRRORS_CONF: path.join(tmp, 'no-keys'), MIU_CI_APPLY_LOCKS: path.join(tmp, 'no.lock'), MIU_CI_RUNNER_UID: String(process.getuid()), MIU_CI_SECRET_NAMES: names, MIU_CI_SECRET_NAMES_OWNER: SELF, MIU_CI_NODE_BIN: node, MIU_CI_NET_STAMP: stamp, MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
     node,
     ran: () => fs.existsSync(path.join(home, 'workflow')),
     argv: () => fs.readFileSync(path.join(home, 'argv'), 'utf8').trim().split('\n'),
@@ -988,7 +996,7 @@ test('a withheld run gives fixed words only: nothing of the job, Sandbox\'s erro
     assert.equal(out.stdout.split('\n')[0], 'miu-ci-secrets-class v3 sandbox', name);
     assert.ok(!out.stdout.includes(MARK) && !out.stderr.includes(MARK), `${name}: the worker's output: ${out.stdout.slice(0, 400)} ${out.stderr.slice(0, 200)}`);
     const report = resultIn(out.stdout);
-    for (const c of report.cells ?? []) assert.deepEqual(Object.keys(c).sort(), ['cell', 'exit_code', 'miu_closed', 'miu_no_node', 'miu_timed_out', 'status'], name);
+    for (const c of report.cells ?? []) assert.deepEqual(Object.keys(c).sort(), ['cell', 'exit_code', 'miu_cleanup', 'miu_closed', 'miu_no_node', 'miu_timed_out', 'status'], name);
     assert.deepEqual(Object.keys(report).filter((k) => !['code', 'cells'].includes(k)), [], name);
     const r = sandboxci.resultOf({ stdout: out.stdout, stderr: out.stderr });
     const miu = await throughMiu(r);
@@ -1392,7 +1400,7 @@ test('an installation token split by a control is withheld, from a pipe or a spo
   fs.writeFileSync(`${spool}.out`, stdout);
   fs.writeFileSync(`${spool}.err`, `sb: ${tok.slice(0, 26)}\u001b]0;x\u0007${tok.slice(26)}\n`);
   // Its record says Miu sent the run no value (lib/ci.mjs onStart).
-  const fromSpool = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool, sent: false });
+  const fromSpool = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool, sent: false, ...afterDrain() });
   for (const r of [sandboxci.resultOf({ stdout, stderr: '' }), fromSpool]) {
     const text = JSON.stringify(r);
     assert.ok(!text.includes(tok.slice(26)) && !text.includes(tok.slice(4, 26)), text.slice(0, 400));
@@ -1622,7 +1630,7 @@ test('round 12 S2: only a v2 marker says none; a run Miu sent a value to, an old
     const spool = path.join(fs.mkdtempSync(path.join(tmp, 'spool-')), '0.spool');
     fs.writeFileSync(`${spool}.out`, v2);
     fs.writeFileSync(`${spool}.err`, '');
-    const r = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool, ...(sent === undefined ? {} : { sent }) });
+    const r = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool, ...afterDrain(), ...(sent === undefined ? {} : { sent }) });
     assert.equal(JSON.stringify(r).includes(MARK), shown, `sent ${sent}`);
   }
   // A record from CI_WORKER 2 says "none" with no classV: withheld everywhere until it runs again.
@@ -1904,7 +1912,8 @@ test('round 15: a token run taken up after a restart is withheld: the worker die
     const spool = path.join(fs.mkdtempSync(path.join(tmp, 'spool-')), '0.spool');
     fs.writeFileSync(`${spool}.out`, `miu-ci-secrets-class v3 ${cls}\nmiu-ci-started\nmiu-ci-result v2 ${body}\n`);
     fs.writeFileSync(`${spool}.err`, '');
-    const r = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool, sent: true });
+    // Started after this release's drain (lockEnv's stamp): the class stands, and the token was never revoked here.
+    const r = await sandboxci.adoptSandboxCi(check(), { pid: 0, live: false, spool, sent: true, startedAt: Date.now(), lockDir: lockEnv().MIU_CI_LOCK_DIR });
     assert.deepEqual([r.secrets, r.revoked, r.withheld, r.status], ['token', false, true, 1], cls);
     const miu = await throughMiu(r);
     assert.equal(miu.raw.jobs[0].revoked, false);
@@ -1992,4 +2001,96 @@ test('round 16: a withheld job keeps each cell\'s outcome and exit code, in the 
   assert.match(logText, /^- job 1 \(failed, exit 2\)\n- job 2 \(passed, exit 0\)$/m);
   // Only fixed lines come back from a record, whatever it holds.
   assert.equal(ci.withheldJob({ ...miu.raw.jobs[0] }), true);
+});
+
+// ---- round 17: runner errors, held comments and fast checks, signed links
+
+test('round 17: a nonzero exit after every step of the job passed is a runner error (cleanup), kept with its exit; a step that failed stays failed', needsYaml, async () => {
+  const P = '[t/a]';
+  const clean = [`${P} ⭐ Run Set up job`, `${P}   ✅  Success - Set up job`, `${P} ⭐ Run Main Unit`, `${P}   | ok ${MARK}`, `${P}   ✅  Success - Main Unit [1s]`, `${P} ⭐ Run Complete job`, `${P}   ✅  Success - Complete job`, `${P} 🏁  Job succeeded`].join('\n');
+  const res = (cls, cell) => sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 ${cls}\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [cell], miu_kept: 6000 })}\n`, stderr: '' });
+  const r = res('none', { label: 'a', status: 'failed', exit_code: 1, output: `${clean}\ntime="2026-12-01T00:00:00Z" level=error msg="failed to remove container: Error response from daemon"` });
+  assert.match(r.notRun, /^a: runner error \(cleanup\): every step of the job passed, then act exited 1 while it cleaned up; not the pull request's failure$/);
+  assert.deepEqual(r.outcomes, [{ job: 1, status: 'runner_error', exit: 1 }]);
+  const miu = await throughMiu(r);
+  assert.deepEqual([miu.raw.jobs[0].status, miu.view.jobs[0].outcomes], ['not_run', ['job 1 (runner error, exit 1)']]);
+  for (const [name, output] of [
+    ['a step that failed', clean.replace('✅  Success - Main Unit [1s]', '❌  Failure - Main Unit [1s]').replace('Job succeeded', 'Job failed')],
+    ['a step with no result of its own', clean.replace(`\n${P}   ✅  Success - Main Unit [1s]`, '')],
+    ['a needed job that failed', `[t/prep] ⭐ Run Main x\n[t/prep]   ❌  Failure - Main x [1s]\n${clean}`],
+    ['a job that closed as failed', clean.replace('Job succeeded', 'Job failed')],
+  ]) {
+    const f = res('none', { label: 'a', status: 'failed', exit_code: 1, output });
+    assert.deepEqual([f.status, f.notRun, f.outcomes[0].status], [1, undefined, 'failed'], name);
+  }
+  // A cut output proves nothing.
+  assert.equal(sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 none\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', exit_code: 1, output: clean }], miu_kept: clean.length })}\n`, stderr: '' }).status, 1);
+  // The worker reads it the same way, and a withheld run takes its flag.
+  const out = workerRun(server({ cells: JSON.stringify([{ label: 'a', status: 'failed', exit_code: 1, output: clean }]) }), 'miu-ci-secrets 0\n');
+  assert.equal(resultIn(out.stdout).cells[0].miu_cleanup, true);
+  const quiet = res('sandbox', { cell: 0, status: 'failed', exit_code: 1, miu_closed: ['succeeded'], miu_no_node: false, miu_cleanup: true, miu_timed_out: false });
+  assert.deepEqual([quiet.notRun, quiet.outcomes[0].status], [sandboxci.NOT_RUN.runnerError, 'runner_error']);
+});
+
+test('round 17: a comment posted while a token run\'s text is held stays pending with its release time; the sweep after it edits the text in', async () => {
+  const { ciBlock, putCiBlock, savePending, sweepCiComments, CI_WAIT_MS } = await cicomment();
+  const dir = fs.mkdtempSync(path.join(tmp, 'pending-'));
+  const revokedAt = 10_000_000;
+  const release = revokedAt + sandboxci.TEXT_DELAY_MS;
+  const job = { n: 0, label: 'js', status: 'failed', secrets: 'token', classV: 3, revoked: true, revokedAt, holdMs: sandboxci.TEXT_DELAY_MS, tests: { total: 3, passed: 2, failedCount: 1, failed: [{ name: `adds up ${MARK}` }] } };
+  const recs = new Map([['o/r#1', rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [job] })]]);
+  const lookup = (r, n) => recs.get(`${r}#${n}`) ?? null;
+  const members = [{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA }];
+  const first = ciBlock(members.map((m) => ({ ...m, rec: lookup(m.repo, m.pr) })), { now: revokedAt + 1000 });
+  assert.deepEqual([first.pending, first.releaseAt], [true, release]);
+  assert.ok(!first.text.includes(MARK));
+  assert.match(first.text, /details are held until \d\d:\d\d UTC/);
+  const bodies = new Map([[11, putCiBlock('## Free verdict\n\n<sub>Tested by Miu</sub>', first.text)]]);
+  const rest = async (method, p, opts = {}) => {
+    const id = Number(p.split('/').pop());
+    if (method === 'GET') return { body: bodies.get(id), user: { login: 'miu[bot]' } };
+    if (method === 'PATCH') { bodies.set(id, opts.body.body); return {}; }
+    throw new Error(`no ${method} here`);
+  };
+  // Saved long ago: past the time a comment is given up, but its release is still ahead.
+  savePending(dir, 'run-1', { members, text: first.text, releaseAt: first.releaseAt, comments: [{ repo: 'o/r', id: 11, fallback: false }], now: release - 3 * CI_WAIT_MS });
+  assert.equal(await sweepCiComments({ dir, lookup, rest, collaborator: () => null, now: release - 1 }), 0);
+  assert.deepEqual(fs.readdirSync(dir), ['run-1.json'], 'a release still ahead keeps the file');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'run-1.json'), 'utf8')).releaseAt, release);
+  assert.equal(await sweepCiComments({ dir, lookup, rest, collaborator: () => null, now: release }), 1);
+  assert.match(bodies.get(11), new RegExp(`adds up ${MARK}`));
+  assert.doesNotMatch(bodies.get(11), /held until/);
+  assert.deepEqual(fs.readdirSync(dir), [], 'done');
+});
+
+test('round 17: fast checks show a held token run\'s fixed fields at once and its text once its time comes', async () => {
+  let clock = 1_000_000;
+  let timer = null;
+  const files = {};
+  const fc = createFastChecks({ checks: [{ label: 'CI', sandbox_ci: { workflow: '.github/workflows/ci.yml', job: 'a' } }], write: (n, t) => { files[n] = t; }, log: () => {}, now: () => clock, later: (fn, ms) => { timer = { fn, ms }; } });
+  const output = `[t/a] ⭐ Run Main Unit\n[t/a]   | Error: ${MARK}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`;
+  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 token\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', exit_code: 1, output }], miu_kept: 6000 })}\n`, stderr: '' }, null, { sent: true, revokedAt: clock });
+  await fc.runAll({ prDir: '/pr', run: async () => r });
+  fc.flush(true);
+  assert.ok(!files['fast-checks.md'].includes(MARK));
+  assert.match(files['fast-checks.md'], /- CI: FAILED \(exit 1\)[\s\S]*Not shown[\s\S]*- job 1 \(failed, exit 1\)/);
+  assert.ok(timer && timer.ms >= sandboxci.TEXT_DELAY_MS, JSON.stringify(timer));
+  clock += sandboxci.TEXT_DELAY_MS;
+  timer.fn();
+  assert.match(files['fast-checks.md'], new RegExp(MARK));
+  assert.doesNotMatch(files['fast-checks.md'], /Still running/, 'refreshed as the file stood');
+});
+
+test('round 17: the signing values of an object store\'s URL are masked on every shown path, the fragment left alone', async () => {
+  const urls = [`https://b.s3.amazonaws.com/o?X-Amz-Credential=AK${MARK}&X-Amz-Signature=s${MARK}&X-Amz-Security-Token=t${MARK}`, `https://acct.blob.core.windows.net/c/b?sv=2024&se=2026${MARK}&sp=r&sig=z${MARK}`, `https://storage.googleapis.com/b/o?X-Goog-Signature=g${MARK}`, `https://d.cloudfront.net/a?Expires=1${MARK}&Signature=c${MARK}&Key-Pair-Id=k${MARK}#sig=kept-fragment`];
+  const output = `[t/a] ⭐ Run Main Unit\n[t/a]   | ${urls.join(' ')}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`;
+  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 none\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', exit_code: 1, output }], miu_kept: 6000 })}\n`, stderr: '' });
+  const miu = await throughMiu(r);
+  for (const [where, text] of miu.places) assert.ok(!text.includes(MARK), `${where}: ${text.slice(0, 300)}`);
+  const logText = miu.places.find(([w]) => w === 'the log endpoint')[1];
+  assert.match(logText, /#sig=kept-fragment/);
+  assert.match(logText, /X-Amz-Credential=\[secret removed\]&X-Amz-Signature=\[secret removed\]/);
+  // A host normalised before it is matched; another host's token= is its own business.
+  assert.equal(sandboxci.maskField('https://CodeLoad.GitHub.com./o/r?Token=abc'), 'https://CodeLoad.GitHub.com./o/r?Token=[secret removed]');
+  assert.equal(sandboxci.maskField('https://example.com/x?token=keep#token=keep'), 'https://example.com/x?token=keep#token=keep');
 });
