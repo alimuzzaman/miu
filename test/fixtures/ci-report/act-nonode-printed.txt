@@ -1,0 +1,7 @@
+[nonode.yml/printed]   🐳  docker exec cmd=[sh -e /var/run/act/workflow/0.sh] user= workdir=
+[nonode.yml/printed]   | OCI runtime exec failed: exec failed: unable to start container process: exec: "node": executable file not found in $PATH
+[nonode.yml/printed]   ❌  Failure - Main Tests [99.953544ms]
+[nonode.yml/printed] exitcode '1': failure
+[nonode.yml/printed] ⭐ Run Complete job
+[nonode.yml/printed]   ✅  Success - Complete job
+[nonode.yml/printed] 🏁  Job failed

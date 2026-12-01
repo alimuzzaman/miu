@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { adoptSandboxCi, ownWorker } from '../lib/sandboxci.mjs';
+import { adoptSandboxCi, ownWorker, enableCiText } from '../lib/sandboxci.mjs';
 import { createCi } from '../lib/ci.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-survive-'));
@@ -17,6 +17,10 @@ const PASSED = JSON.stringify({ ok: true, cells: [{ label: 'a', status: 'passed'
 const script = (file, body) => fs.writeFileSync(file, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const SANDBOXCI = fileURLToPath(new URL('../lib/sandboxci.mjs', import.meta.url));
+// The drain's stamp, so runs start; the stand-in worker needs no lock files.
+const LOCK_DIR = fs.mkdtempSync(path.join(tmp, 'lock-'));
+enableCiText(LOCK_DIR, undefined, 0);
+process.env.MIU_CI_LOCK_DIR = LOCK_DIR;
 
 function repo() {
   const dir = fs.mkdtempSync(path.join(tmp, 'repo-'));
@@ -33,8 +37,8 @@ function server(sleep) {
   const bin = fs.mkdtempSync(path.join(tmp, 'bin-'));
   script(path.join(bin, 'sudo'), 'shift 4\nexec "$@"');
   const worker = path.join(bin, 'worker');
-  script(worker, `cat > /dev/null\nsleep ${sleep}\necho 'token ghs_${'a'.repeat(36)}' >&2\necho '${PASSED}'`);
-  return { ...process.env, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker, MIU_CI_MIRRORS_CONF: path.join(tmp, 'none') };
+  script(worker, `cat > /dev/null\nsleep ${sleep}\necho 'token ghs_${'a'.repeat(36)}' >&2\necho 'miu-ci-result v2 ${PASSED}'`);
+  return { ...process.env, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker, MIU_CI_MIRRORS_CONF: path.join(tmp, 'none'), MIU_CI_LOCK_DIR: LOCK_DIR };
 }
 
 test('a worker outlives the dashboard that started it, and the next one reads its result', { timeout: 30000 }, async () => {
@@ -67,7 +71,7 @@ test('nothing to take up: no spool, or a dead worker that left no report', () =>
 
 test('a worker that finished while no dashboard ran: its report counts, its token does not show', async () => {
   const spool = path.join(fs.mkdtempSync(path.join(tmp, 'ci-')), '0.spool');
-  fs.writeFileSync(`${spool}.out`, `${PASSED}\n`);
+  fs.writeFileSync(`${spool}.out`, `miu-ci-result v2 ${PASSED}\n`);
   fs.writeFileSync(`${spool}.err`, `x-access-token ${Buffer.from(`x-access-token:ghs_${'b'.repeat(36)}`).toString('base64')}\n`);
   const r = await adoptSandboxCi({ ...check, sandbox_ci: { ...check.sandbox_ci } }, { pid: 999999, live: false, spool });
   assert.equal(r.status, 0);
@@ -80,7 +84,9 @@ test('a taken-up job still keeps its time limit: its group is stopped', { timeou
   fs.writeFileSync(`${spool}.err`, '');
   const p = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
   const r = await adoptSandboxCi(check, { pid: p.pid, live: true, spool, startedAt: Date.now() - 10 * 60 * 1000, limitMs: 1000, pollMs: 50 });
-  assert.match(r.notRun, /time limit/);
+  // Timed out is failed, never "not run": the job may have run any of its steps.
+  assert.deepEqual([r.notRun, r.status, r.timedOut], [undefined, 1, true]);
+  assert.match(r.out, /timed out/);
   await new Promise((res) => (p.exitCode !== null || p.signalCode ? res() : p.on('exit', res)));
   assert.equal(p.signalCode, 'SIGTERM');
   await new Promise((res) => setTimeout(res, 200));

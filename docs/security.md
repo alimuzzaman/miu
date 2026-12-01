@@ -32,7 +32,8 @@ Rules the code keeps:
   workflow, `composer.json` and `package.json`, never the pull request's, so a
   pull request cannot widen it; one that needs more is not run), GitHub's
   one-hour expiry, never cached, revoked when the run ends by Miu and by the
-  worker. A run that reaches nothing gets none: the profile's sibling is
+  worker. The run's text is shown only once GitHub confirmed the revocation
+  ([install.md](install.md)). A run that reaches nothing gets none: the profile's sibling is
   shipped in the tar instead. It goes to the worker on
   stdin and to Sandbox on a pipe: never in an argument, the environment of a
   Miu process, a file Miu keeps, or the tar. Miu removes it, and its base64

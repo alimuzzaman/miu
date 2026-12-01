@@ -42,7 +42,8 @@ import { execFile } from 'node:child_process';
 import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, stackBlocked, park, unpark, requeueWaited, stackHold } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
-import { runSandboxCi, adoptSandboxCi, sweepMirrorCopies } from '../lib/sandboxci.mjs';
+import { sweepFastChecks } from '../lib/fastchecks.mjs';
+import { runSandboxCi, adoptSandboxCi, sweepMirrorCopies, drainCi, lockDirOf } from '../lib/sandboxci.mjs';
 import { ensureRepo } from '../lib/worktrees.mjs';
 import { createStacks, sudoRunner, WORKER as STACK_WORKER } from '../lib/prstackctl.mjs';
 
@@ -661,6 +662,12 @@ async function siblingSource(repo, bare, headRef, workflows, { base, changed }) 
   return shipSiblings({ git: (args, env) => gitAsync(['-C', bare, ...args], env), siblingRepo: sib.repo, headRef, docs: parsed.map((w) => w.doc), names: parsed.map((w) => w.path), groups, auth: await gh.gitAuthEnv(sib.repo).catch(() => null) });
 }
 fs.mkdirSync(RUNS, { recursive: true });
+// The CI live marks and the drain's stamp live with the runs, on disk; QA
+// runs started from here get the same folder (lib/sandboxci.mjs lockDirOf).
+process.env.MIU_CI_LOCK_DIR ||= path.join(RUNS, '.ci-token');
+// Workers and QA runs from before this start may still go: no CI run starts,
+// and none's text is shown, until they ended (lib/sandboxci.mjs drainCi).
+drainCi({ dir: lockDirOf(process.env), log: (m) => console.log(m) }).catch((e) => console.error(`ci: the drain failed, so no CI run starts: ${e.message}`));
 // Deploy-key copies of runs that a stop cut short (lib/sandboxci.mjs).
 try { const n = sweepMirrorCopies(); if (n) console.log(`ci: removed ${n} deploy-key copies left by runs that did not finish`); } catch { /* nothing to sweep */ }
 const ci = createCi({
@@ -704,6 +711,8 @@ function ciCommentsTick() {
   if (ciCommentsBusy || Date.now() - ciCommentsAt < 30 * 1000) return;
   ciCommentsAt = Date.now();
   ciCommentsBusy = true;
+  // QA runs' fast-check text held for a token run's hold, written in once it ends.
+  try { sweepFastChecks(lockDirOf(process.env), Date.now(), (msg) => console.log(msg)); } catch (e) { console.error('fast checks:', e.message); }
   sweepCiComments({ dir: path.join(RUNS, '.ci-comments'), lookup: ciLookup, rest: gh.rest, log: (msg) => console.log(`ci comment: ${msg}`) })
     .catch((e) => console.error('ci comment:', e.message))
     .finally(() => { ciCommentsBusy = false; });

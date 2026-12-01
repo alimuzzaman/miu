@@ -39,7 +39,8 @@ import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../li
 import { sudoRunner } from '../lib/prstackctl.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
-import { runSandboxCi } from '../lib/sandboxci.mjs';
+import { runSandboxCi, lockDirOf } from '../lib/sandboxci.mjs';
+import { createFastChecks, holdFastChecks } from '../lib/fastchecks.mjs';
 import { readCiRecord } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
@@ -642,10 +643,9 @@ const checkSlot = (label) => {
   ensureDeps(dir, { env: depsEnv, fallbackEnv: depsFallback });
   return dir;
 };
-let prSrc = null;
-let devSrc = null;
-const fastLines = new Map((profile.fast_checks ?? []).map((c) => [c.label, `- ${c.label}: waiting`]));
-const writeFast = (done) => write('fast-checks.md', ['# Fast checks on the PR head', '', done ? '' : '_Still running; read this file again later._', '', ...fastLines.values()].join('\n'));
+// A Sandbox CI check's held text is kept in Miu's data folder, and the
+// dashboard writes it in once its time comes (lib/fastchecks.mjs), also after this run ended.
+const fast = createFastChecks({ checks: profile.fast_checks ?? [], write, log, hold: (text, at) => { try { holdFastChecks(lockDirOf(process.env), path.join(ctx, 'fast-checks.md'), text, at); } catch (e) { log(`fast checks: could not keep the held text: ${e.message}`); } } });
 const runCmd = (cmd, dir) => new Promise((resolve) => {
   const tmp = checkEnv({ ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: freeDirFor(dir, srcs) });
   // Its own process group: at the limit the whole check goes (composer's
@@ -667,33 +667,18 @@ const runCmd = (cmd, dir) => new Promise((resolve) => {
 // A sandbox_ci check runs the PR's own workflow; the server's CI secrets it may
 // name are those the base branch's (the dev checkout's) workflows name.
 const runCheck = (c, dir) => (c.sandbox_ci ? runSandboxCi(c, dir, envVars, { repo, secretsFrom: slotInfo[devLabel]?.sha ?? null }) : runCmd(c.cmd, dir));
-const secs = (t0) => `${Math.round((Date.now() - t0) / 1000)}s`;
 async function runFastChecks() {
-  writeFast(false);
+  fast.flush(false);
+  let prSrc = null;
   try { prSrc = checkSlot(prLabel); } catch (e) { log(`check worktree: FAILED ${e.message}`); }
-  for (const c of profile.fast_checks ?? []) {
-    if (!prSrc) { fastLines.set(c.label, `- ${c.label}: not run (no PR checkout)`); continue; }
-    if (mode !== 'full' || !touches(c.when)) { fastLines.set(c.label, `- ${c.label}: not run (diff does not touch it)`); continue; }
+  await fast.runAll({
+    prDir: prSrc,
+    devDir: slotInfo[devLabel] ? () => checkSlot(devLabel) : null,
     // Like GitHub: a fork's or Dependabot's pull request gets none of the server's CI secrets, so its workflow does not run here.
-    if (c.sandbox_ci && (String(prData.headRepo ?? '').toLowerCase() !== repo.toLowerCase() || prData.author?.login === 'dependabot[bot]')) { fastLines.set(c.label, `- ${c.label}: not run (a pull request from a fork or from Dependabot does not get the server's CI secrets)`); continue; }
-    log(`check ${c.label}: running`);
-    fastLines.set(c.label, `- ${c.label}: running`); writeFast(false);
-    const t0 = Date.now();
-    const r = await runCheck(c, prSrc);
-    if (r.notRun) { fastLines.set(c.label, `- ${c.label}: not run (${r.notRun})`); log(`check ${c.label}: not run, ${r.notRun}`); writeFast(false); continue; }
-    let line = `- ${c.label}: ${r.status === 0 ? 'passed' : `FAILED (exit ${r.status})`}`;
-    log(`check ${c.label}: ${r.status === 0 ? 'passed' : 'failed'} in ${secs(t0)}`);
-    if (r.status !== 0 && slotInfo[devLabel]) {
-      log(`check ${c.label}: running on dev to compare`);
-      // The PR's check folder is its own, so it stays as the check left it.
-      let d;
-      try { devSrc = checkSlot(devLabel); d = await runCheck(c, devSrc); } catch (e) { d = { notRun: `the dev checkout failed: ${String(e.message).split('\n')[0].slice(0, 200)}` }; }
-      line += d.notRun ? `, could not be compared with dev (${d.notRun})` : d.status === 0 ? ', passes on dev, so this PR introduced it' : ', also fails on dev, so it is not from this PR';
-      log(`check ${c.label}: ${d.notRun ? 'no comparison with dev' : d.status === 0 ? 'passes on dev' : 'also fails on dev'}`);
-    }
-    fastLines.set(c.label, [line, '', '```', r.out.split('\n').filter((l) => !/^\.+\s+\d+ \/ \d+/.test(l)).slice(-40).join('\n'), '```', ''].join('\n'));
-    writeFast(false);
-  }
+    skip: (c) => (mode !== 'full' || !touches(c.when) ? 'diff does not touch it' : c.sandbox_ci && (String(prData.headRepo ?? '').toLowerCase() !== repo.toLowerCase() || prData.author?.login === 'dependabot[bot]') ? 'a pull request from a fork or from Dependabot does not get the server\'s CI secrets' : null),
+    run: runCheck,
+  });
+  const fastLines = fast.lines;
   // A fresh build that changes the committed bundle means the PR ships stale assets.
   if (prSrc && profile.kind === 'wp-plugin') {
     // Porcelain lines are "XY path"; keep the leading space, the path starts at column 3.
@@ -705,7 +690,7 @@ async function runFastChecks() {
       fastLines.set('bundle', '- Built bundle: a fresh build matches the committed assets/');
     }
   }
-  writeFast(true);
+  fast.flush(true);
   log('checks finished');
 }
 const fastDone = runFastChecks();
@@ -1023,7 +1008,7 @@ if (!dryRun) await withAppToken(async (asApp) => {
   }
   const mine = posted[0];
   if (ciNow.pending) {
-    try { savePending(path.join(path.dirname(runDir), '.ci-comments'), path.basename(runDir), { members: ciMembers, text: ciNow.text, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
+    try { savePending(path.join(path.dirname(runDir), '.ci-comments'), path.basename(runDir), { members: ciMembers, text: ciNow.text, releaseAt: ciNow.releaseAt, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
     catch (e) { log(`ci: the comments' CI section will not be updated: ${e.message}`); }
   }
   if (mine.url) {

@@ -258,6 +258,12 @@ worker() {
   src=$RELEASES/$name
   [ -f "$src/bin/miu-sandbox-ci" ] || die "release $name has no bin/miu-sandbox-ci"
   install -d -m 0755 "$LIB/versions" "$LIB/versions/$name"
+  # The CI lock the worker holds for its whole life (bin/miu-sandbox-ci): root's,
+  # readable by all, never replaced while it exists, so a lock held now stays held.
+  local f
+  for f in "$LIB/ci.lock" "$LIB/ci.lock.gate"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || { rm -f "$f"; install "${OWN[@]}" -m 0644 /dev/null "$f"; }
+  done
   install "${OWN[@]}" -m 0755 "$src/bin/miu-sandbox-ci" "$LIB/versions/$name/sandbox-ci"
   [ ! -f "$src/bin/miu-ci-mirror" ] || install "${OWN[@]}" -m 0755 "$src/bin/miu-ci-mirror" "$LIB/versions/$name/ci-mirror"
   [ ! -f "$src/bin/miu-pr-stack" ] || install "${OWN[@]}" -m 0755 "$src/bin/miu-pr-stack" "$LIB/versions/$name/pr-stack"

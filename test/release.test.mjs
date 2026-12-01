@@ -70,6 +70,8 @@ test('first deploy: the old folder becomes a release, its data moves out, and ev
   assert.match(spawnSync(path.join(s.lib, 'sandbox-ci'), { encoding: 'utf8' }).stdout, /worker two/);
   assert.ok(fs.existsSync(path.join(s.lib, 'versions/.per-release')), 'the sudo rule allows each release its own copy');
   assert.match(fs.readFileSync(path.join(s.root, 'systemctl.log'), 'utf8'), /stop miu\.service[\s\S]*restart miu\.service/);
+  // The CI lock the worker holds: made once, readable by all, kept as it is on the next deploy.
+  for (const f of ['ci.lock', 'ci.lock.gate']) assert.equal(fs.statSync(path.join(s.lib, f)).mode & 0o777, 0o644, f);
   // Back to the old folder, and forward again.
   assert.equal(s.run('rollback').status, 0);
   assert.equal(path.basename(fs.readlinkSync(s.app)), old);

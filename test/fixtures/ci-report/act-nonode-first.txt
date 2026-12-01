@@ -1,0 +1,17 @@
+[nonode.yml/first] ⭐ Run Set up job
+[nonode.yml/first] 🚀  Start image=php:8.3-cli
+[nonode.yml/first]   🐳  docker pull image=php:8.3-cli platform= username= forcePull=false
+[nonode.yml/first]   🐳  docker create image=php:8.3-cli platform= entrypoint=["tail" "-f" "/dev/null"] cmd=[] network="host"
+[nonode.yml/first]   🐳  docker run image=php:8.3-cli platform= entrypoint=["tail" "-f" "/dev/null"] cmd=[] network="host"
+[nonode.yml/first]   🐳  docker exec cmd=[node --no-warnings -e console.log(process.execPath)] user= workdir=
+[nonode.yml/first]   ✅  Success - Set up job
+[nonode.yml/first]   ☁  git clone 'https://github.com/actions/cache' # ref=v4
+[nonode.yml/first] ⭐ Run Main Cache Composer
+[nonode.yml/first]   🐳  docker cp src=/tmp/miu-act-nonode-gddpjwxo/cache/act/actions-cache@v4/ dst=/var/run/act/actions/actions-cache@v4/
+[nonode.yml/first]   🐳  docker exec cmd=[node /var/run/act/actions/actions-cache@v4/dist/restore/index.js] user= workdir=
+[nonode.yml/first]   | OCI runtime exec failed: exec failed: unable to start container process: exec: "node": executable file not found in $PATH
+[nonode.yml/first]   ❌  Failure - Main Cache Composer [1.329154384s]
+[nonode.yml/first] exitcode '127': command not found, please refer to https://github.com/nektos/act/issues/107 for more information
+[nonode.yml/first] ⭐ Run Complete job
+[nonode.yml/first]   ✅  Success - Complete job
+[nonode.yml/first] 🏁  Job failed

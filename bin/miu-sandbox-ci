@@ -39,7 +39,64 @@ set -euo pipefail
 # so both see the same lines.
 export LC_ALL=C.UTF-8 PYTHONUTF8=1
 
-die() { echo "$*" >&2; exit 2; }
+# Miu reads this script's records only from its stdout, kept here as fd 7:
+# every other output, this script's commands' and Sandbox's, goes to stderr,
+# and `bounded` closes fd 7 for what it starts. A record is one line this
+# script writes itself (lib/sandboxci.mjs recordsIn).
+exec 7>&1 1>&2
+# This account's own credentials that act, Docker or gh could hand a job:
+# act's option files (~/.actrc, its XDG config, /etc/xdg/act/actrc), registry
+# logins in Docker's config, a gh login. This script gives act a config of
+# its own and a gh that answers nothing (below), but another Sandbox or act
+# may still read them, and this script cannot tell. With any of them every
+# run's class is "sandbox" (withheld), a refusal's too. Checked once, here;
+# only their places go to stderr, never what they hold.
+host_creds=()
+for f in "$HOME/.actrc" "${XDG_CONFIG_HOME:-$HOME/.config}/act/actrc" "$HOME/.config/act/actrc" /etc/xdg/act/actrc; do
+  if [ -e "$f" ] || [ -L "$f" ]; then host_creds+=("$f"); fi
+done
+IFS=: read -r -a xdg_dirs <<<"${XDG_CONFIG_DIRS:-}" || true
+for d in ${xdg_dirs[@]+"${xdg_dirs[@]}"}; do
+  if [ -n "$d" ] && { [ -e "$d/act/actrc" ] || [ -L "$d/act/actrc" ]; }; then host_creds+=("$d/act/actrc"); fi
+done
+# A Docker config counts when it has any login (auths), credential store or
+# helper, or cannot be read as JSON.
+for f in "$HOME/.docker/config.json" ${DOCKER_CONFIG:+"$DOCKER_CONFIG/config.json"}; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  timeout -k 5 15 python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        c = json.load(f)
+except Exception:
+    sys.exit(1)
+sys.exit(1 if not isinstance(c, dict) or any(c.get(k) for k in ("auths", "credsStore", "credHelpers")) else 0)' "$f" </dev/null 7>&- || host_creds+=("$f")
+done
+# gh says 1 for no login. Anything else counts: a login (0), a gh that hangs
+# (the timeout's 124 or 137) or that would not run.
+if command -v gh >/dev/null 2>&1; then
+  gh_rc=0
+  timeout -k 5 15 gh auth token </dev/null >/dev/null 2>&1 7>&- || gh_rc=$?
+  if [ "$gh_rc" -ne 1 ]; then host_creds+=("gh auth token (exit $gh_rc)"); fi
+  unset gh_rc
+fi
+early_class=none
+if [ ${#host_creds[@]} -gt 0 ]; then
+  early_class=sandbox
+  echo "sandbox-ci: this account has credentials act, Docker or gh could hand a job (${host_creds[*]}), so Miu withholds the text of every run" >&2
+fi
+# A refusal before the secrets class is said (below) comes before any job or
+# Sandbox ran, so no CI secret reached anything: its class is this account's
+# own ("none", or "sandbox" with the credentials above), said first.
+class_said=
+said_early() { [ -n "$class_said" ] || { echo "miu-ci-secrets-class v3 $early_class" >&7; class_said=1; }; }
+die() { said_early; echo "$*" >&2; exit 2; }
+# A refusal before sb ci run started (miu-ci-started below) says so in a
+# record of its own: Miu shows its words only then. Any exit with an error
+# before that line is one, whichever step gave it.
+started=
+preflight_record() { if [ "$1" -ne 0 ] && [ -z "$started" ]; then said_early; echo "miu-ci-preflight v2 worker" >&7; fi; }
+trap 'preflight_record $?' EXIT
 [ $# -ge 4 ] || die "usage: sandbox-ci <workflow> <event> <timeout-seconds> <job> [matrix-key=value...]"
 workflow=$1 event=$2 seconds=$3 job=$4
 shift 4
@@ -73,25 +130,32 @@ done
 unset header line
 
 # The token ends with this run, revoked here as well as by Miu, so it ends
-# also when Miu restarted or stopped waiting. curl reads its header from
-# stdin (-K -), so the token is in no process's arguments.
+# also when Miu restarted or stopped waiting, and before this script lets go
+# of the CI lock. GitHub confirms it with 204, or with 401 for a call with the
+# token after (as Miu checks, lib/ghapp.mjs revokeConfirmed). curl reads its
+# header from stdin (-K -), so the token is in no process's arguments.
+github_status() {
+  printf 'header = "Authorization: token %s"\n' "$1" \
+    | timeout -k 5 30 curl -sS --retry 2 -o /dev/null -w '%{http_code}' -X "$2" -H 'Accept: application/vnd.github+json' -H 'User-Agent: miu' -K - "$3" 2>/dev/null || true
+}
 revoke_token() {
-  local l
+  local l t
   for l in ${secret_lines[@]+"${secret_lines[@]}"}; do
     # Only an installation token (ghs_), never anything else in that line.
     [[ $l == GITHUB_TOKEN=ghs_* ]] || continue
-    printf 'header = "Authorization: token %s"\n' "${l#GITHUB_TOKEN=}" \
-      | timeout -k 5 30 curl -sS --fail --retry 2 -o /dev/null -X DELETE -H 'Accept: application/vnd.github+json' -H 'User-Agent: miu' -K - https://api.github.com/installation/token >/dev/null 2>&1 \
-      || echo "sandbox-ci: could not revoke the run's GitHub token; Miu tries too, and it expires within the hour" >&2
+    t=${l#GITHUB_TOKEN=}
+    [ "$(github_status "$t" DELETE https://api.github.com/installation/token)" = 204 ] \
+      || [ "$(github_status "$t" GET 'https://api.github.com/installation/repositories?per_page=1')" = 401 ] \
+      || echo "sandbox-ci: could not confirm the run's GitHub token revoked; Miu tries too, and withholds what runs before it expires" >&2
   done
 }
-trap revoke_token EXIT
+trap 'preflight_record $?; revoke_token' EXIT
 
 sb="$HOME/sandbox/sb-src/sb"
 [ -x "$sb" ] || die "no Sandbox CLI at $sb"
 
 # Inside this script, because Miu's account cannot signal this one to stop it.
-bounded() { timeout -k 10 "$1" "${@:2}"; }
+bounded() { timeout -k 10 "$1" "${@:2}" 7>&-; }
 
 # Jobs run as runner, uid 1001 (sb ci run --as-runner), in a workspace this
 # account owns, so another uid here fails every job the way a broken pull
@@ -129,6 +193,34 @@ for path in sys.argv[1:]:
 run_mem_gb=${MIU_CI_RUN_MEM_GB:-2} run_cpus=${MIU_CI_RUN_CPUS:-2}
 pool_mem_gb=${MIU_CI_POOL_MEM_GB:-4} pool_cpus=${MIU_CI_POOL_CPUS:-4}
 reserve_mem_gb=${MIU_CI_RESERVE_MEM_GB:-2}
+# The CI lock (lib/sandboxci.mjs, "one token at a time"): root's files,
+# made by miu-release, which this account can only read. This script holds it
+# on fd 6 for its whole life, and what it starts holds it with it: shared for
+# a run with no token, whole for one with Miu's token, so no other run goes
+# while a token run does. The token is revoked, and GitHub's answer checked,
+# before this script ends (revoke_token in the EXIT trap), so before the lock
+# goes. The gate (fd 5) keeps a waiting token run from being passed. At most
+# lock_wait seconds of waiting (Miu's time limit allows for it), then not run.
+ci_lock=${MIU_CI_LOCK:-/usr/local/lib/miu/ci.lock}
+for f in "$ci_lock" "$ci_lock.gate"; do
+  [ -f "$f" ] && [ ! -L "$f" ] || die "not run: no CI lock at $f; root runs miu-release worker"
+done
+exec 6<"$ci_lock" 5<"$ci_lock.gate"
+lock_mode=shared
+if [ "$secret_count" -gt 0 ]; then lock_mode=whole; fi
+# Tests shorten the wait; sudo keeps no such variable, so the server waits the 20 minutes.
+lock_wait=${MIU_CI_LOCK_WAIT:-1200}
+[[ $lock_wait =~ ^[0-9]{1,5}$ ]] || lock_wait=1200
+python3 -I -c '
+import fcntl, signal, sys
+signal.alarm(int(sys.argv[2]))
+fcntl.flock(5, fcntl.LOCK_EX)
+fcntl.flock(6, fcntl.LOCK_EX if sys.argv[1] == "whole" else fcntl.LOCK_SH)
+fcntl.flock(5, fcntl.LOCK_UN)
+' "$lock_mode" "$lock_wait" 7>&- || { exec 5<&- 6<&-; die "not run: another Sandbox CI run held the CI lock for $((lock_wait / 60)) minutes; try again later"; }
+# Only the wait needs the gate; a lock it held went with the helper (above) or goes here.
+exec 5<&-
+
 # In this account's own home, so Miu's account cannot make the folder first and hold every slot.
 slots=${MIU_CI_SLOTS_DIR:-$HOME/.cache/miu-sandbox-ci-slots}
 mkdir -p -m 0700 "$slots"
@@ -175,7 +267,7 @@ for index in range(most):
         sys.exit(0)
 sys.exit(f"not run: all {most} Sandbox CI slots on this server are in use; try again later")
 SLOTS
-) || exit 2
+) || { said_early; exit 2; }
 [[ $slot =~ ^[0-9]+$ ]] || die "not run: could not take a Sandbox CI slot"
 exec 9>>"$slots/$slot.lock"
 python3 -I -c '
@@ -205,7 +297,7 @@ cleanup() {
   done
   bounded 120 rm -rf "$root" "$config" 2>/dev/null || true
 }
-trap cleanup EXIT
+trap 'preflight_record $?; cleanup' EXIT
 
 bounded 300 tar -x -C "$root"
 [ -f "$root/$workflow" ] || die "the pull request has no $workflow"
@@ -242,6 +334,33 @@ done
 # precedence over ci_secrets, and a value is never empty (above), so a forged
 # NAME=x line reaches only its own x, never the server's secret of that name.
 for l in ${secret_lines[@]+"${secret_lines[@]}"}; do allowed+=",${l%%=*}"; done
+# The class says whether the job had a credential. "sandbox": a name the job
+# may get from Sandbox's own ci_secrets, with a value this script never sees,
+# or this account's own credentials (host_creds, above). "token": no such
+# name, but Miu sent values (its GitHub token, by each name the workflow uses
+# for one), which Sandbox hands to act in its secret file whether or not a
+# step names them. "none": neither, so act got no secret at all: Sandbox
+# gives act no environment token, and when its secret file has no
+# GITHUB_TOKEN act asks `gh auth token`, which here is a gh that answers
+# nothing (run_ci). A "sandbox" run gives Miu its outcomes, exit codes and
+# test counts only; the others give the job's text, masked, and Miu shows a
+# "token" run's only once GitHub confirmed the token revoked. Said first, on
+# the first line of this script's output, before anything from the job, as
+# "v3": Miu takes a run whose first line has another version as withheld
+# (lib/sandboxci.mjs secretsClassIn), and one it sent a value to as "token".
+sandbox_secrets=0
+if [ ${#host_creds[@]} -gt 0 ]; then sandbox_secrets=1; fi
+for n in ${asked[@]+"${asked[@]}"}; do
+  [ -n "$n" ] && [ -n "${listed[$n]+x}" ] || continue
+  sent=0
+  for l in ${secret_lines[@]+"${secret_lines[@]}"}; do [ "${l%%=*}" = "$n" ] && sent=1; done
+  [ "$sent" = 1 ] || sandbox_secrets=1
+done
+if [ "$sandbox_secrets" = 1 ]; then secrets_class=sandbox
+elif [ ${#secret_lines[@]} -gt 0 ]; then secrets_class=token
+else secrets_class=none; fi
+echo "miu-ci-secrets-class v3 $secrets_class" >&7
+class_said=1
 
 # Miu's account runs pull request code in its fast checks, so it can call this
 # script with any tar. Before act sees the workflow, check what it asks of Docker.
@@ -327,6 +446,11 @@ if held:
     refuse(f"it names CI secrets {sys.argv[5]}: {', '.join(held[:5])}")
 if extra:
     refuse(f"it names CI secrets its base branch's job does not: {', '.join(extra[:5])}")
+# GitHub's form for a job id, for every job: an id is written into notes and
+# reasons, so none may hold a line break or anything else.
+for job_id in jobs:
+    if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,99}", job_id):
+        refuse("a job id is not a letter or _ followed by letters, digits, - or _")
 for job_id, job in jobs.items():
     if not isinstance(job, dict):
         refuse(f"job {job_id} must be a mapping")
@@ -399,6 +523,13 @@ if [ -L "$root/.miu-ci" ]; then rm -f "$root/.miu-ci"; fi
 # could start a container that owns this server.
 mkdir "$config/act"
 echo '--container-daemon-socket=-' > "$config/act/actrc"
+# act's cache server (actions/cache, setup-node's cache) outlives the job and
+# serves the next one: a job could leave its token there. Off for every job,
+# those with services too. actions/cache then warns ("An internal error has
+# occurred in cache backend") and the job goes on without a cache (act
+# 0.2.97 on xspeed-dev, 2026-12-01). An act without the option fails on it,
+# so no run has the cache server.
+echo '--no-cache-server' >> "$config/act/actrc"
 # Without the socket, act (0.2.9x) also restricts a workflow's container
 # options and host-path volumes, and so refuses the caps and the node this
 # worker gives a container: job (below). The workflow policy above already
@@ -412,6 +543,12 @@ if [[ $act_help == *--container-options-policy* ]]; then
 fi
 unset act_help
 export XDG_CONFIG_HOME="$config"
+# act asks `gh auth token` for a token when its secret file has no GITHUB_TOKEN
+# (act 0.2.9x, cmd/root.go), and Sandbox writes none when Miu sent none. This gh, first on the PATH of sb ci run
+# only, answers with nothing, whatever gh login this account has.
+mkdir "$config/no-gh"
+printf '#!/bin/sh\nexit 1\n' > "$config/no-gh/gh"
+chmod 755 "$config/no-gh/gh"
 # Sandbox writes act's secret file to TMPDIR; here it is gone with the folder
 # even if Sandbox is stopped before it can delete it.
 export TMPDIR="$config"
@@ -510,9 +647,18 @@ if len(cells) != 1:
 # Sandbox reads and writes the file with PyYAML the same way before act sees it.
 # sudo resets the environment, so only a test points these elsewhere.
 node_bin=${MIU_CI_NODE_BIN:-/opt/miu/node/bin/node}
+# The steps this worker adds are named with this run's own mark, which the
+# pull request cannot know, so Miu tells them from the job's own steps
+# (lib/sandboxci.mjs failureIn) whatever the job names its steps.
+step_mark=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+[[ $step_mark =~ ^[0-9a-f]{12}$ ]] || die "not run: no random mark for Miu's own steps"
+export MIU_STEP_MARK=$step_mark
+# What the worker changed for the run is said only when the run's text goes to Miu.
+export MIU_SECRETS_CLASS=$secrets_class MIU_NOTES="$config/notes.json"
 bounded 1200 python3 -I - "$root/$workflow" "$job" "$node_bin" "$run_mem_gb" "$run_cpus" "$@" <<'PREPARE'
-import os, re, subprocess, sys
+import json, os, re, subprocess, sys
 import yaml
+MARK = "Miu-" + os.environ["MIU_STEP_MARK"]
 # No memory cap here, unlike the policy: docker is started from here. The
 # policy read this same file under one, so its aliases are bounded.
 path, job_id, node_bin, mem, cpus = sys.argv[1:6]
@@ -571,11 +717,11 @@ for j in seen:
     # plain shell: git may not be installed yet, and an old git reads no
     # GIT_CONFIG_* variables.
     if isinstance(jobs[j].get("steps"), list):
-        jobs[j]["steps"].insert(0, {"name": "Miu: trust the workspace for git", "shell": "sh", "continue-on-error": True,
+        jobs[j]["steps"].insert(0, {"name": f"{MARK}: trust the workspace for git", "shell": "sh", "continue-on-error": True,
                                     "run": 'printf \'[safe]\\n\\tdirectory = %s\\n\' "$GITHUB_WORKSPACE" >> "${HOME:-/root}/.gitconfig" || true\n'})
     changed = True
 # The paths the job's run steps write test reports to.
-REPORT = re.compile(r"(?:--outputFile|--log-junit|--junitxml|--junit-xml)(?:=|[ \t]+)(['\"]?)([A-Za-z0-9_./-]{1,200})\1")
+REPORT = re.compile(r"(?:--outputFile|--log-junit|--junitxml|--junit-xml|--test-reporter-destination)(?:=|[ \t]+)(['\"]?)([A-Za-z0-9_./-]{1,200})\1")
 job = jobs[job_id]
 def wd(*where):
     for w in where:
@@ -590,7 +736,8 @@ for st in job.get("steps") if isinstance(job.get("steps"), list) else []:
     here = st.get("working-directory") if isinstance(st.get("working-directory"), str) else wd(job.get("defaults"), doc.get("defaults"))
     for m in REPORT.finditer(st["run"]):
         p = m.group(2)
-        if ".." in p.split("/"):
+        # node --test-reporter-destination=stdout writes no file.
+        if ".." in p.split("/") or p in ("stdout", "stderr"):
             continue
         if p.startswith("/"):
             reports.append(p)
@@ -602,15 +749,30 @@ if reports and isinstance(job.get("steps"), list):
         if k > 7:
             break
         lines.append(f'if [ -f "{src}" ]; then cp "{src}" "$d/{k}{".xml" if src.endswith(".xml") else ".json"}" || true; fi')
-    job["steps"].append({"name": "Miu: keep the test reports", "if": "always()", "shell": "sh", "continue-on-error": True, "run": "\n".join(lines) + "\nexit 0\n"})
+    job["steps"].append({"name": f"{MARK}: keep the test reports", "if": "always()", "shell": "sh", "continue-on-error": True, "run": "\n".join(lines) + "\nexit 0\n"})
     changed = True
 if changed:
     with open(path + ".miu", "w", encoding="utf-8") as f:
         yaml.safe_dump(doc, f, sort_keys=False, allow_unicode=True, width=1 << 16)
     os.replace(path + ".miu", path)
-for n in notes:
-    print(f"miu-ci-note {n}")
+# Read back by this script, which writes each as one record (docker's output
+# from here must not reach Miu's records).
+if os.environ.get("MIU_SECRETS_CLASS") in ("none", "token"):
+    with open(os.environ["MIU_NOTES"], "w", encoding="utf-8") as f:
+        json.dump([n for n in notes if isinstance(n, str)], f)
 PREPARE
+unset MIU_STEP_MARK MIU_SECRETS_CLASS MIU_NOTES
+# Each note as one JSON string, so no text in it can start a line of its own.
+note_records() { python3 -I -c 'import json, sys
+for n in sys.argv[1:]:
+    print("miu-ci-note " + json.dumps(n))' "$@" >&7; }
+if [ -s "$config/notes.json" ]; then
+  python3 -I -c 'import json, sys
+for n in json.load(open(sys.argv[1], encoding="utf-8")):
+    if isinstance(n, str):
+        print("miu-ci-note " + json.dumps(n))' "$config/notes.json" >&7
+fi
+echo "miu-ci-mark Miu-$step_mark" >&7
 
 # The job's network. act puts a job on the host's own network unless told
 # otherwise, where it reaches every service on this server's loopback and every
@@ -643,7 +805,9 @@ SERVICES
 net=${MIU_CI_NET:-miu-ci}
 net_stamp=${MIU_CI_NET_STAMP:-/run/miu-ci-net/ok}
 if [ -n "$services" ]; then
-  echo "miu-ci-note job $services has services, so it ran on this server's own network, not on $net (act gives such a job a network of its own)"
+  if [ "$secrets_class" != sandbox ]; then
+    note_records "job $services has services, so it ran on this server's own network, not on $net (act gives such a job a network of its own)"
+  fi
 else
   net_why="the CI network $net is not set up (root runs: systemctl restart miu-ci-net), so no job runs"
   [ -f "$net_stamp" ] && [ ! -L "$net_stamp" ] || die "refused: $net_why"
@@ -651,7 +815,7 @@ else
   [[ ${meta% *} == "${MIU_CI_NET_STAMP_OWNER:-0}" ]] && ! (( 8#${meta#* } & 8#022 )) || die "refused: $net_why (its stamp is not root's own)"
   net_id=$(bounded 30 docker network inspect -f '{{.Id}}' "$net" 2>/dev/null || true)
   [ -n "$net_id" ] && [ "$net_id" = "$(head -c 200 "$net_stamp")" ] || die "refused: $net_why (its stamp names another network)"
-  printf '%s\n' "--network=$net" --no-cache-server >> "$config/act/actrc"
+  printf '%s\n' "--network=$net" >> "$config/act/actrc"
 fi
 unset services net_why net_id meta
 
@@ -678,50 +842,544 @@ for d in pattern-unsupported runner-temp-unsupported missing-semantics options-u
 done
 # The whole of each job's output, where Sandbox can keep it: without this it
 # keeps the last 6000 characters. An older Sandbox refuses the option.
-output_args=()
+# output_cap: the characters Sandbox keeps of each output (its own default is 6000).
+output_args=() output_cap=6000
 sb_help=$(bounded 30 "$sb" ci run --help </dev/null 2>/dev/null || true)
-if [[ $sb_help == *--output-limit* ]]; then output_args=(--output-limit 2097152); fi
+if [[ $sb_help == *--output-limit* ]]; then output_args=(--output-limit 2097152) output_cap=2097152; fi
 unset sb_help
 run_ci() {
-  bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
+  PATH="$config/no-gh:$PATH" bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
     --event "$event" --timeout "$seconds" --runtime none --job "$job" ${matrix_args[@]+"${matrix_args[@]}"} \
     "${artifact_differences[@]}" --as-runner --container-limit "memory=${run_mem_gb}g" --container-limit "cpus=${run_cpus}" --container-limit cgroup-parent=miu-ci.slice ${output_args[@]+"${output_args[@]}"} "$@"
 }
+# The values Miu sent, one a line, on a descriptor of their own: never in an
+# argument or the environment. They come out of whatever leaves this script
+# from the job (Sandbox's output and errors, the test reports) before anything
+# there is read or cut short, with the forms Git puts a token in (Base64 in an
+# AUTHORIZATION: basic header), on the text's canonical form (CANON), so a
+# value split by terminal controls is whole first. A value the job splits
+# with other text, encodes some other way or transforms is not found: that is
+# out of reach here. Values Sandbox keeps
+# itself (ci_secrets) never reach this script: a run that may get one gives
+# Miu no text from the job at all (secrets_class above).
+secret_values() { local l; for l in ${secret_lines[@]+"${secret_lines[@]}"}; do printf '%s\n' "${l#*=}"; done; }
+# Every text from the job and Sandbox (a JSON string, a line) is one field,
+# and a field is shown only in a form where no token can hide. Its canonical
+# form comes from an ECMA-48 parser, one character at a time (linear): in
+# ground state, text is kept, a line end and a tab too, a carriage return
+# becomes a line end, and every other control (C0, DEL, C1) is dropped. ESC
+# or a C1 introducer starts a sequence, and nothing of a sequence is kept:
+# an escape ends at its final byte (ESC 7, ESC ( B), a CSI at its final byte
+# 0x40-0x7E, a string (OSC, DCS, SOS, PM, APC) at BEL or ST. A control inside
+# a sequence is part of it; an ESC inside an escape or CSI starts a new one.
+# A byte that is not UTF-8 in 0x80-0x9F counts as that C1 control. The parser
+# keeps a map from each canonical character back to the original.
+# A field with controls is withheld whole (UNSAFE) when a sequence is left
+# open (ended by a line end or the end of the text, not its own terminator:
+# real colour codes always end), when a token form or an installation token
+# found in the original is not one unbroken run of the canonical text (a
+# sequence took part of it), or when one found in the canonical text does
+# not come from one unbroken run of the original (it spanned a sequence or a
+# control). Otherwise the canonical text is masked (redact) and shown. Each
+# Python filter below starts with this.
+CANON='
+import bisect as _bisect, re as _re
+_C1 = {0xDC80 + i: 0x80 + i for i in range(32)}
+_CTL = _re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_STR = "\x90\x98\x9d\x9e\x9f"
+UNSAFE = "[withheld: unsafe terminal controls]"
+ANY_TOKEN = _re.compile(r"ghs_[A-Za-z0-9]{20,}|eC1hY2Nlc3MtdG9rZW46[A-Za-z0-9+/=]{20,}|Z2hzX[A-Za-z0-9+/=]{20,}")
+def scan(s):
+    # The canonical text, its runs [canonical start, original start, length],
+    # and whether a sequence was left open.
+    out, runs, size = [], [], [0]
+    def keep(t, at):
+        if not t:
+            return
+        r = runs[-1] if runs else None
+        if r and r[0] + r[2] == size[0] and r[1] + r[2] == at:
+            r[2] += len(t)
+        else:
+            runs.append([size[0], at, len(t)])
+        out.append(t)
+        size[0] += len(t)
+    # st: 0 ground, 1 escape, 2 escape intermediate, 3 CSI, 4 string, 5 ESC in a string
+    i, n, st, left_open = 0, len(s), 0, False
+    while i < n:
+        if st == 0:
+            m = _CTL.search(s, i)
+            if m is None:
+                keep(s[i:], i)
+                break
+            j = m.start()
+            keep(s[i:j], i)
+            c, i = s[j], j + 1
+            if c == "\x1b":
+                st = 1
+            elif c == "\x9b":
+                st = 3
+            elif c in _STR:
+                st = 4
+            elif c == "\r" and (i >= n or s[i] != "\n"):
+                keep("\n", j)
+            continue
+        c = s[i]
+        i += 1
+        if c == "\n":
+            keep(c, i - 1)
+            st, left_open = 0, True
+        elif st >= 4:
+            if c == "\x07" or c == "\x9c" or (st == 5 and c == "\\"):
+                st = 0
+            else:
+                st = 5 if c == "\x1b" else 4
+        elif c == "\x1b":
+            st = 1
+        elif c == "\x9b":
+            st = 3
+        elif c in _STR:
+            st = 4
+        else:
+            o = ord(c)
+            if o < 0x20 or 0x7F <= o <= 0x9F:
+                pass
+            elif st == 3:
+                if 0x40 <= o <= 0x7E:
+                    st = 0
+            elif st == 1 and c == "[":
+                st = 3
+            elif st == 1 and c in "]PX^_":
+                st = 4
+            elif 0x20 <= o <= 0x2F:
+                st = 2
+            elif 0x30 <= o <= 0x7E:
+                st = 0
+            else:
+                st, i = 0, i - 1
+    return "".join(out), runs, left_open or st != 0
+def canon(s):
+    return scan(s.translate(_C1))[0]
+def _spans(text):
+    for v in VALUES:
+        k = text.find(v)
+        while k >= 0:
+            yield k, k + len(v)
+            k = text.find(v, k + 1)
+    for m in ANY_TOKEN.finditer(text):
+        yield m.span()
+def checked(s):
+    # The canonical text of a field, or None when it is not safe to show.
+    s = s.translate(_C1)
+    if not _CTL.search(s):
+        return s
+    c, runs, left_open = scan(s)
+    if left_open:
+        return None
+    keys = ([r[0] for r in runs], [r[1] for r in runs])
+    def whole(at, a, b):
+        k = _bisect.bisect_right(keys[at], a) - 1
+        return k >= 0 and runs[k][at] <= a and b <= runs[k][at] + runs[k][2]
+    if not all(whole(1, a, b) for a, b in _spans(s)) or not all(whole(0, a, b) for a, b in _spans(c)):
+        return None
+    return c
+# Every known value, its Git forms, an installation token and a Basic
+# header value: each match from every rule found on the same unchanged text,
+# overlaps merged, then each merged span replaced once.
+GONE = "[secret removed]"
+BASIC = _re.compile(r"authorization\s*:\s*basic\s+([A-Za-z0-9+/=_-]{4,})", _re.I)
+def redact(s):
+    spans = sorted(list(_spans(s)) + [m.span(1) for m in BASIC.finditer(s)])
+    if not spans:
+        return s
+    out, at = [], 0
+    for a, b in spans:
+        if a < at:
+            if b > at:
+                at = b
+            continue
+        out.append(s[at:a] + GONE)
+        at = b
+    # A span that starts inside the one before it extends it (above).
+    out.append(s[at:])
+    return "".join(out)
+def safe(s):
+    c = checked(s)
+    return UNSAFE if c is None else redact(c)
+'
+# Sandbox's JSON lines are parsed, so an escaped value (\u0041...) is found too,
+# and written back ASCII-escaped. Keys where Sandbox's own schema puts them
+# (the report, a cell, preflight) stay; any other key is data. With "sandbox"
+# the report is made anew from fixed words and numbers only: the refusal code,
+# and each cell by its place, with its status (passed, failed or other), exit
+# code, and of its output act's closing line and the no-node error, as fixed
+# words (Miu's outcome reads both). No label, matrix, note, error or id.
+REDACT='
+import base64, io, json, os, re, sys
+from_job = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape")
+out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="surrogateescape", write_through=True)
+QUIET = sys.argv[1] not in ("none", "token")
+KEPT = int(sys.argv[2])
+raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
+forms = set(raw)
+for v in raw:
+    forms.add(base64.b64encode(v.encode()).decode())
+    forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
+VALUES = sorted(forms, key=len, reverse=True)
+CLOSE = re.compile(r"^\[[^\n]*\]\s+🏁\s+Job (?:failed|succeeded)\s*$", re.M)
+NO_NODE = "exec: \"node\": executable file not found in $PATH"
+# act cannot start a JavaScript action in a container: image with no node:
+# these four lines of act, in this order (seen on act 0.2.97, 2026-11-30).
+# A step that prints the same error gives "docker exec cmd=[sh" and exit 1.
+# It counts as not run only when no step ran before it: no step started or
+# ended and no line of output came before the step that failed this way, all
+# five lines (the step start too) carry one job prefix and name one step, no
+# other step failed before or after it, the closing line of the job ("Job
+# failed", same prefix) follows, and Sandbox kept the whole output (flags:
+# shorter than its cap).
+P = r"(\[[^\n]*\])\s+"
+NN = [re.compile(P + r"🐳\s+docker exec cmd=\[node "),
+      re.compile(P + r"\|\s*OCI runtime exec failed: exec failed: .*exec: \"node\": executable file not found in \$PATH"),
+      re.compile(P + r"❌\s+Failure - (Main|Pre) (.*) \[[^\]\n]*\]\s*$"),
+      re.compile(P + r"exitcode \x27127\x27: ")]
+STEP_RUN = re.compile(P + r"⭐\s+Run (?:Main|Pre) ")
+STEP_OF = re.compile(P + r"⭐\s+Run (Main|Pre) (.*?)\s*$")
+STEP_END = re.compile(P + r"(?:✅\s+Success|❌\s+Failure) - (?:Main|Pre|Post) ")
+ANY_FAILURE = re.compile(P + r"❌\s+Failure - ")
+JOB_FAILED = re.compile(P + r"🏁\s+Job failed\s*$")
+ACT_SETUP = re.compile(P + r"(?:🐳|☁)\s")
+OUTPUT = re.compile(P + r"\|")
+def no_node(c):
+    ls = c.split("\n")
+    for i in range(len(ls) - 3):
+        m = [NN[k].match(ls[i + k]) for k in range(4)]
+        if not all(m):
+            continue
+        j = i - 1
+        while j >= 0 and ACT_SETUP.match(ls[j]):
+            j -= 1
+        start = STEP_OF.match(ls[j]) if j >= 0 else None
+        if not start or {x.group(1) for x in m} != {start.group(1)} or (m[2].group(2), m[2].group(3)) != (start.group(2), start.group(3)):
+            return False
+        if any(STEP_RUN.match(l) or STEP_END.match(l) or OUTPUT.match(l) for l in ls[:j]):
+            return False
+        after = ls[i + 4:]
+        return not any(ANY_FAILURE.match(l) for l in after) and any(
+            (e := JOB_FAILED.match(l)) is not None and e.group(1) == start.group(1) for l in after)
+    return False
+# A nonzero exit from the teardown of the runner, by positive evidence only:
+# the "[job] Error while stop job container:" line act itself writes, from the job act
+# ran last, which then closed as succeeded with every step passed; no job
+# closed as failed and no step failed (lib/sandboxci.mjs cleanupIn, the same).
+STEP_START = re.compile(P + r"⭐\s+Run (.*?)\s*$")
+STEP_OK = re.compile(P + r"✅\s+Success - (.*?)(?:\s+\[[^\]\n]*\])?\s*$")
+JOB_END = re.compile(P + r"🏁\s+Job (succeeded|failed)\s*$")
+TEARDOWN = re.compile(P + r"Error while stop job container: ")
+def cleanup(c):
+    ls = c.split("\n")
+    ends = [(i, m) for i, m in ((i, JOB_END.match(l)) for i, l in enumerate(ls)) if m]
+    if any(ANY_FAILURE.match(l) for l in ls) or any(m.group(2) == "failed" for _, m in ends):
+        return False
+    if not ends:
+        return False
+    end_at, end = ends[-1]
+    job = end.group(1)
+    if not any((t := TEARDOWN.match(l)) is not None and t.group(1) == job for l in ls[:end_at]):
+        return False
+    started = [m.group(2) for m in (STEP_START.match(l) for l in ls) if m and m.group(1) == job]
+    ok = [m.group(2) for m in (STEP_OK.match(l) for l in ls) if m and m.group(1) == job]
+    return len(started) > 0 and started == ok
+def cut(s):
+    # Sandbox keeps the end of a long output: a value (or its Base64) cut
+    # there leaves its tail first.
+    for v in VALUES:
+        for k in range(len(v) - 1, 3, -1):
+            if s.startswith(v[-k:]):
+                return GONE + s[k:]
+    return s
+# Sandbox keeps the last KEPT characters of an output and does not mark the
+# cut, so an output that long may start partway through a line: then that
+# first line is withheld unless act wrote it, as a value or an escape
+# sequence cut there cannot be told apart from text. A shorter output was
+# not cut, and keeps its first line.
+ACT_START = re.compile(r"\[[^\n]*?\][ \t]+(?:\||⭐|✅|❌|🏁|🐳|☁|🧪|💬|⚙|🚀|🚧|❓|❗|💾|⚠|exitcode |Failed but continue)")
+def edge(s):
+    first, nl, rest = s.partition("\n")
+    if ACT_START.match(first):
+        return s
+    return "[cut off: the start of the kept output is withheld]" + (" " + NO_NODE if NO_NODE in first else "") + nl + rest
+# The fixed outcome flags of each cell, in both classes: the closing lines act
+# wrote (failed, succeeded or both) and the no-node error, read from its
+# canonical output before any masking or withholding. Miu classifies the
+# cell from these and its status and exit code only.
+def flags(t):
+    c = canon(t) if isinstance(t, str) else ""
+    ends = {line.rstrip().rsplit(" ", 1)[-1] for line in CLOSE.findall(c)}
+    whole = isinstance(t, str) and len(t) < KEPT
+    return {"miu_closed": [e for e in ("failed", "succeeded") if e in ends], "miu_no_node": whole and no_node(c), "miu_cleanup": whole and cleanup(c)}
+# Sandbox stopped the cell at its time limit (ci.py, TimeoutExpired): failed,
+# no exit code, these words. Miu reads it as failed and timed out, never as
+# not run.
+def timed_out(c):
+    e = c.get("error")
+    return c.get("status") == "failed" and type(c.get("exit_code")) is not int and isinstance(e, str) and re.fullmatch(r"timed out after [0-9]+s", e) is not None
+def quiet_report(o):
+    if not isinstance(o, dict):
+        return None
+    r = {}
+    if o.get("code") == "ci_preflight_blocked":
+        r["code"] = "ci_preflight_blocked"
+    if isinstance(o.get("cells"), list):
+        r["cells"] = []
+        for i, c in enumerate(o["cells"]):
+            c = c if isinstance(c, dict) else {}
+            e, t = c.get("exit_code"), c.get("output")
+            r["cells"].append({"cell": i, "status": c.get("status") if c.get("status") in ("passed", "failed") else "other",
+                               "exit_code": e if type(e) is int else None, **flags(t), "miu_timed_out": timed_out(c)})
+    if not r:
+        return None
+    # Only these keys and kinds, whatever came in.
+    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_cleanup", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
+    return r
+SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
+def walk(o, at=()):
+    if isinstance(o, str):
+        if at[:2] == ("cells", "[]") and at[2:] == ("output",):
+            c = checked(o)
+            if c is None:
+                return UNSAFE
+            return redact(cut(edge(c) if len(o) >= KEPT else c))
+        if QUIET and at[:2] == ("cells", "[]") and at[2:] == ("error",):
+            return "details withheld"
+        return safe(o)
+    if isinstance(o, list):
+        return [walk(x, at + ("[]",)) for x in o]
+    if isinstance(o, dict):
+        return {(k if at in SCHEMA else safe(k)): walk(v, at + (k,)) for k, v in o.items()}
+    return o
+# The result from Sandbox, as the one result record Miu reads: other lines
+# Sandbox wrote on stdout are dropped. A workflow Sandbox refused before act
+# ran says so in a record of its own (lib/sandboxci.mjs resultOf).
+for line in from_job:
+    s = line.rstrip("\n")
+    if not s.startswith("{"):
+        continue
+    try:
+        o = json.loads(s)
+    except (ValueError, RecursionError):
+        continue
+    if not isinstance(o, dict):
+        continue
+    if o.get("code") == "ci_preflight_blocked" and not o.get("cells"):
+        out.write("miu-ci-preflight v2 sandbox\n")
+    if QUIET:
+        q = quiet_report(o)
+        if q:
+            out.write("miu-ci-result v2 " + json.dumps(q) + "\n")
+        continue
+    w = walk(o)
+    if isinstance(o.get("cells"), list) and isinstance(w, dict):
+        for c, wc in zip(o["cells"], w.get("cells") or []):
+            if isinstance(c, dict) and isinstance(wc, dict):
+                wc.update(flags(c.get("output")), miu_timed_out=timed_out(c))
+        # The cap Sandbox kept each output to: Miu tells a cut one by it.
+        w["miu_kept"] = KEPT
+    out.write("miu-ci-result v2 " + json.dumps(w) + "\n")
+'
+# Sandbox's errors: masked line by line as they arrive (a value never spans a
+# line, so the line not yet ended is the window carried to the next chunk),
+# kept in memory only, and of them whole lines up to 64 KB, written once
+# Sandbox is done (Miu reads the last line). A line over 64 KB as Sandbox
+# wrote it (its bytes, before they are decoded) or after masking is dropped
+# whole before it is kept, so it never pushes out the lines before it. With
+# "sandbox", none of them: one fixed line, when there were any.
+REDACT_ERR='
+import base64, collections, os, re, sys
+CAP = 64 * 1024
+QUIET = sys.argv[1] not in ("none", "token")
+raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
+forms = set(raw)
+for v in raw:
+    forms.add(base64.b64encode(v.encode()).decode())
+    forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
+VALUES = sorted(forms, key=len, reverse=True)
+kept, size = collections.deque(), 0
+def keep(raw, end):
+    global size
+    if len(raw) + len(end) > CAP:
+        return
+    b = safe(raw.decode("utf-8", "surrogateescape")).encode("utf-8", "replace") + end
+    if len(b) > CAP:
+        return
+    kept.append(b)
+    size += len(b)
+    while size > CAP:
+        size -= len(kept.popleft())
+part, skip, said = b"", False, False
+while True:
+    chunk = sys.stdin.buffer.read(65536)
+    if not chunk:
+        break
+    said = True
+    lines = (part + chunk).split(b"\n")
+    part = lines.pop()
+    for l in lines:
+        if skip:
+            skip = False
+        else:
+            keep(l, b"\n")
+    if len(part) > CAP:
+        part, skip = b"", True
+if part and not skip:
+    keep(part, b"")
+data = b"".join(kept)
+if QUIET:
+    data = b"sandbox-ci: Sandbox wrote errors; withheld\n" if said else b""
+sys.stderr.buffer.write(data)
+sys.stderr.buffer.flush()
+'
 rc=0
-if [ ${#secret_lines[@]} -gt 0 ]; then
-  printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin || rc=$?
-else
-  run_ci </dev/null || rc=$?
-fi
+# From here a job may run: before this line nothing of it did, so Miu may
+# show this script's own reasons (lib/sandboxci.mjs resultOf).
+echo "miu-ci-started" >&7
+started=1
+# pipefail: the job's exit code, unless the masking itself failed.
+{
+  if [ ${#secret_lines[@]} -gt 0 ]; then
+    printf '%s\n' "${secret_lines[@]}" | run_ci --secrets-stdin | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3< <(secret_values) >&7 || rc=$?
+  else
+    run_ci </dev/null | python3 -I -c "$CANON$REDACT" "$secrets_class" "$output_cap" 3</dev/null >&7 || rc=$?
+  fi
+} 2> >(python3 -I -c "$CANON$REDACT_ERR" "$secrets_class" 3< <(secret_values))
+# The errors' filter has written its tail before this script goes on.
+wait "$!" 2>/dev/null || true
+# This script's own watchdog stopped sb ci run (timeout: 124, or 137 after
+# KILL): a fixed timeout, in every class, never "not run".
+case $rc in 124|137) echo "miu-ci-timed-out" >&7 ;; esac
 
 # The job's own test reports, as one line Miu reads (lib/sandboxci.mjs testsIn):
 # test counts and up to 50 failing tests. The job wrote these files, so
 # nothing in them is trusted: no link is followed, a file is read only when it
 # is a plain one of at most 32 MB, and XML with entities is not read.
-bounded 120 python3 -I - "$root" <<'TESTS' || true
+bounded 120 python3 -I -c "$CANON"'
+import sys
+exec(compile(sys.stdin.read(), "<tests>", "exec"))' "$root" "$secrets_class" 3< <(secret_values) >&7 <<'TESTS' || true
 import json, os, re, resource, stat, sys
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+import base64
 root = sys.argv[1]
+# Sandbox's own secrets may be in this job: counts only, no text from it.
+WITHHOLD = sys.argv[2] not in ("none", "token")
+raw_values = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
+forms = set(raw_values)
+for v in raw_values:
+    forms.add(base64.b64encode(v.encode()).decode())
+    forms.add(base64.b64encode(("x-access-token:" + v).encode()).decode())
+VALUES = sorted(forms, key=len, reverse=True)
 try:
     dfd = os.open(os.path.join(root, ".miu-ci-reports"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 except OSError:
     sys.exit(0)
-total = passed = failed_count = 0
-counted, failed = False, []
-ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Each count on its own: a report that does not give one makes the sum of
+# that count unknown (None), never 0. seen: some report gave something.
+sums = {"total": 0, "passed": 0, "failed": 0}
+unknown, seen, failed = set(), False, []
+# Test files that failed to load: their own count, never failed tests.
+load_errors = 0
+def count(key, v):
+    global seen
+    if type(v) is int and v >= 0:
+        sums[key] += v
+        seen = True
+    else:
+        unknown.add(key)
+def red(v):
+    """The text with Miu's secret values taken out, before anything reads or
+    cuts it: so no part of a value is left at a cut (CANON: safe)."""
+    return safe(v if isinstance(v, str) else "")
 def text(v, n):
-    v = ANSI.sub("", v if isinstance(v, str) else "").strip()
-    return (v.splitlines() or [""])[0][:n]
+    return (v.strip().splitlines() or [""])[0][:n]
 def short(f):
     f = f if isinstance(f, str) else ""
+    f = f[7:] if f.startswith("file://") else f
     return f[len(root) + 1:] if f.startswith(root + "/") else f
-def add(file, name, message):
-    global failed_count
-    failed_count += 1
-    if len(failed) < 50:
-        failed.append({"file": text(short(file), 200) or None, "name": text(name, 300) or "(unnamed test)", "message": text(message, 300) or None})
+# A stack frame: PHPUnit's "path:line", or a JavaScript "at fn (path:line:col)" or "❯ path:line:col".
+FRAME_LINE = re.compile(r"\s+(?:at|❯)\s.*|\s*(?:phpvfscomposer://)?/?[^\s:]+:\d+\s*")
+FRAME = re.compile(r"(?:phpvfscomposer://|file://)?((?:/|\./)?[\w@.+-]+(?:/[\w@.+-]+)*\.(?:php|inc|[cm]?[jt]sx?)):(\d+)")
+ASSERTION = re.compile(r"(?:Failed asserting|Expectation failed)")
+# A JavaScript assertion, not an exception: where the test asserted is the place.
+JS_ASSERTION = re.compile(r"(?:AssertionError|Expected values|(?:Error: )?expect\(|expected\b)")
+DIFF_HEAD = re.compile(r"(?:---|\+\+\+|@@)|[-+] (?:Expected|Received|expected|actual)\s*$|\+ actual - expected")
+DIFF = re.compile(r"[-+]|(?:Expected|Received|Actual):|\S+ !==? \S+$")
+# node --test's JUnit: the message attribute holds the assertion once; the body
+# wraps it ([Error [ERR_TEST_FAILURE]: ...]) and repeats it as the cause, with the stack.
+NODE_WRAP = re.compile(r"\s*\[Error \[ERR_TEST_FAILURE\]")
+def detail(said, body, test_name, file):
+    """The failure's own message, a short expected/actual diff and where it
+    failed, from a JUnit failure (attribute and body) or a JSON report's
+    failure message (body). PHPUnit's body starts by repeating the test's name
+    (Class\\Name::test_x), which is not a message. An exception's place is
+    where it was thrown; an assertion's is the test's own line."""
+    def lines_of(t):
+        # Bounded, so no line can make a pattern slow.
+        return [l[:2000].rstrip() for l in t[:200000].splitlines()[:400]]
+    if said.strip() and NODE_WRAP.match(body):
+        msg_lines, frame_lines = lines_of(said), lines_of(body)
+    else:
+        whole = body if said.strip() and said.strip().splitlines()[0] in body else "\n".join(x for x in (said, body) if x)
+        msg_lines = frame_lines = lines_of(whole)
+    while msg_lines and (not msg_lines[0].strip() or (test_name and re.fullmatch(r"[\w\\.]+::" + re.escape(test_name) + r"(?:\W.*)?", msg_lines[0].strip()))):
+        msg_lines = msg_lines[1:]
+    frame_at = next((i for i, l in enumerate(msg_lines) if FRAME_LINE.fullmatch(l)), len(msg_lines))
+    said_lines = [l.strip() for l in msg_lines[:frame_at] if l.strip()]
+    k = next((i for i, l in enumerate(said_lines) if ASSERTION.match(l)), None)
+    if k is not None:
+        # A test's own words before PHPUnit's, when they are one short line (not a dump).
+        head = ([said_lines[0][:200]] if k == 1 and len(said_lines[0]) <= 160 else []) + [said_lines[k][:300]]
+        rest = said_lines[k + 1:]
+    else:
+        head, rest = said_lines[:1], said_lines[1:]
+    asserted = k is not None or bool(head and JS_ASSERTION.match(head[0]))
+    diff = [l[:160] for l in rest if DIFF.match(l) and not DIFF_HEAD.match(l)][:4]
+    own = short(file) if isinstance(file, str) else ""
+    at = mine = None
+    for l in frame_lines:
+        if not FRAME_LINE.fullmatch(l):
+            continue
+        m = FRAME.search(l)
+        if not m:
+            continue
+        p = short(m.group(1))
+        if "/vendor/" in "/" + p or "/node_modules/" in "/" + p or p.startswith("/"):
+            continue
+        here = f"{p}:{m.group(2)}"
+        at = at or here
+        if own and p == own:
+            mine = mine or here
+    return "\n".join(head + diff)[:500], (mine or at) if asserted else at
+# A JSON report's test row counts only with one of these statuses and a name.
+STATUSES = {"passed", "failed", "pending", "skipped", "todo", "disabled", "focused"}
+def name_of(a):
+    if isinstance(a.get("fullName"), str) and a["fullName"].strip():
+        return a["fullName"]
+    titles = [t for t in (a.get("ancestorTitles") if isinstance(a.get("ancestorTitles"), list) else []) if isinstance(t, str) and t]
+    title = a.get("title")
+    return " > ".join(titles + [title]) if isinstance(title, str) and title.strip() else None
+def add(file, name, said, body="", test_name=None, counts=True, load=False):
+    global seen
+    seen = True
+    if counts:
+        count("failed", 1)
+    if len(failed) < 50 and not WITHHOLD:
+        file = red(file)
+        msg, at = detail(red(said), red(body), test_name, file)
+        f = {"file": text(short(file), 200) or None, "name": text(red(name), 300) or "(unnamed test)", "message": msg or None}
+        if at:
+            f["at"] = at[:220]
+        if load:
+            f["load"] = True
+        failed.append(f)
 for name in sorted(os.listdir(dfd)):
     if not re.fullmatch(r"[0-7]\.(json|xml)", name):
         continue
@@ -736,23 +1394,54 @@ for name in sorted(os.listdir(dfd)):
     if len(data) > 32 << 20:
         continue
     try:
-        if name.endswith(".json"):
+        # By what the file holds, not its name: a reporter's destination can be
+        # any name. JSON starts with "{" (after a UTF-8 byte order mark); the
+        # rest is XML, whose parser reads its encoding (UTF-16 too) itself.
+        if data.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"{":
             r = json.loads(data)
-            if not isinstance(r, dict) or not isinstance(r.get("testResults"), list):
+            if not isinstance(r, dict):
                 continue
-            if isinstance(r.get("numTotalTests"), int):
-                total += r["numTotalTests"]
-                passed += r.get("numPassedTests") if isinstance(r.get("numPassedTests"), int) else 0
-                counted = True
-            for tr in r["testResults"]:
-                if not isinstance(tr, dict):
-                    continue
-                cases = [a for a in tr.get("assertionResults") or [] if isinstance(a, dict) and a.get("status") == "failed"]
-                if not cases and tr.get("status") == "failed":
-                    add(tr.get("name"), "(the test file failed to run)", tr.get("message"))
-                for a in cases:
-                    titles = [t for t in (a.get("ancestorTitles") or []) if isinstance(t, str)] + [a.get("title") if isinstance(a.get("title"), str) else ""]
-                    add(tr.get("name"), a.get("fullName") if isinstance(a.get("fullName"), str) else " > ".join(t for t in titles if t), (a.get("failureMessages") or [""])[0])
+            results = r.get("testResults") if isinstance(r.get("testResults"), list) else None
+            nums = [r.get(k) for k in ("numTotalTests", "numPassedTests", "numFailedTests")]
+            if results is None and not any(type(v) is int for v in nums):
+                continue
+            count("total", nums[0])
+            count("passed", nums[1])
+            # The failure count is the reporter's own, or else the failed
+            # tests in its results only when they are all there (as many
+            # rows with a status and a name as its total says); otherwise
+            # unknown. The counts it gives stand whatever its rows hold.
+            own_failed = type(nums[2]) is int and nums[2] >= 0
+            complete = results is not None and type(nums[0]) is int and nums[0] >= 0
+            tried = bad = 0
+            try:
+                for tr in results or []:
+                    if not isinstance(tr, dict):
+                        complete = False
+                        continue
+                    rows = tr.get("assertionResults")
+                    if rows is not None and not isinstance(rows, list):
+                        complete = False
+                        continue
+                    named = [(a, name_of(a)) for a in rows or [] if isinstance(a, dict) and isinstance(a.get("status"), str) and a["status"] in STATUSES]
+                    named = [(a, nm) for a, nm in named if nm]
+                    if len(named) != len(rows or []):
+                        complete = False
+                    tried += len(named)
+                    cases = [(a, nm) for a, nm in named if a["status"] == "failed"]
+                    bad += len(cases)
+                    if not cases and tr.get("status") == "failed" and not any(isinstance(a, dict) and a.get("status") == "failed" for a in rows or []):
+                        load_errors += 1
+                        add(tr.get("name"), "(the test file failed to run)", "", tr.get("message") if isinstance(tr.get("message"), str) else "", counts=False, load=True)
+                    for a, nm in cases:
+                        msg = (a.get("failureMessages") or [""])[0] if isinstance(a.get("failureMessages"), list) else ""
+                        add(tr.get("name"), nm, "", msg if isinstance(msg, str) else "", counts=False)
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                complete = False
+            if own_failed:
+                count("failed", nums[2])
+            else:
+                count("failed", bad if complete and tried == nums[0] else None)
         else:
             if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
                 continue
@@ -763,18 +1452,28 @@ for name in sorted(os.listdir(dfd)):
             probe.StartDoctypeDeclHandler = no_entities
             probe.EntityDeclHandler = no_entities
             probe.Parse(data, True)
-            for tc in ET.fromstring(data).iter("testcase"):
-                total += 1
-                counted = True
-                bad = tc.find("failure")
-                bad = tc.find("error") if bad is None else bad
+            doc = ET.fromstring(data)
+            # Element names without their namespace, the root's and its children's alike.
+            local = lambda e: e.tag.rsplit("}", 1)[-1] if isinstance(e.tag, str) else ""
+            child = lambda e, n: next((c for c in e if local(c) == n), None)
+            # Only JUnit: any other XML with a testcase element in it is not a report.
+            if local(doc) not in ("testsuites", "testsuite"):
+                continue
+            for tc in (e for e in doc.iter() if local(e) == "testcase"):
+                count("total", 1)
+                bad = child(tc, "failure")
+                bad = child(tc, "error") if bad is None else bad
                 if bad is not None:
-                    add(tc.get("file"), "::".join(x for x in (tc.get("classname"), tc.get("name")) if x), bad.get("message") or bad.text)
-                elif tc.find("skipped") is None:
-                    passed += 1
+                    # Vitest puts the message in the attribute and the stack in the
+                    # body; PHPUnit gives only a body; jest-junit both, the same;
+                    # node --test both, the body wrapping it.
+                    add(tc.get("file"), "::".join(x for x in (tc.get("classname"), tc.get("name")) if x), bad.get("message") or "", bad.text or "", tc.get("name"))
+                elif child(tc, "skipped") is None:
+                    count("passed", 1)
     except (ValueError, ET.ParseError, xml.parsers.expat.ExpatError, RecursionError, MemoryError, TypeError, AttributeError):
         continue
-if counted or failed:
-    print("miu-ci-tests " + json.dumps({"total": total if counted else None, "passed": passed if counted else None, "failedCount": failed_count, "failed": failed}))
+if seen:
+    known = lambda k: None if k in unknown else sums[k]
+    print("miu-ci-tests " + json.dumps({"total": known("total"), "passed": known("passed"), "failedCount": known("failed"), **({"loadErrors": load_errors} if load_errors else {}), "failed": failed, **({"withheld": True} if WITHHOLD else {})}))
 TESTS
 exit "$rc"

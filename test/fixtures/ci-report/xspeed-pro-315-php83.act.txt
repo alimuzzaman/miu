@@ -1,0 +1,75 @@
+## ci-d505-bbf50 {"php":"8.3"} (failed, exit 1)
+[CI/PHP — PHPUnit (PHP 8.3)  ] ⭐ Run Set up job
+[CI/PHP — PHPUnit (PHP 8.3)  ] 🚀  Start image=catthehacker/ubuntu:runner-22.04
+[CI/PHP — PHPUnit (PHP 8.3)  ] ⭐ Run Main PHPUnit (unit suite)
+[CI/PHP — PHPUnit (PHP 8.3)  ]   🐳  docker exec cmd=[bash -e /var/run/act/workflow/8] user= workdir=
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | PHPUnit 9.6.36 by Sebastian Bergmann and contributors.
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | .............................................................   61 / 4015 (  1%)
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | .............................................................  122 / 4015 (  3%)
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | Time: 05:20.571, Memory: 306.51 MB
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | There were 19 errors:
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 1) XSpeed_Pro\Tests\Unit\CloudflareApoEdgeRulesTest::test_turning_apo_on_removes_a_live_edge_rule_and_keeps_tiered_cache
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | fopen(/tmp/xspeed/tests/Fixtures/EdgeLockDatabase.php): Failed to open stream: No such file or directory
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/antecedent/patchwork/src/CodeManipulation/Stream.php:151
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/antecedent/patchwork/src/CodeManipulation/Stream.php:221
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/antecedent/patchwork/src/CodeManipulation/Stream.php:149
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/antecedent/patchwork/src/CodeManipulation.php:122
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/antecedent/patchwork/src/CodeManipulation.php:142
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/antecedent/patchwork/src/CodeManipulation/Stream.php:71
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/Unit/CloudflareApoEdgeRulesTest.php:35
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/bin/phpunit:122
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 2) XSpeed_Pro\Tests\Unit\CloudflareApoEdgeRulesTest::test_turning_apo_off_puts_the_rule_back_even_when_apo_was_already_off
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | require_once(/tmp/xspeed/tests/Fixtures/EdgeLockDatabase.php): Failed to open stream: No such file or directory
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/Unit/CloudflareApoEdgeRulesTest.php:35
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/bin/phpunit:122
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 3) XSpeed_Pro\Tests\Unit\CloudflareApoEdgeRulesTest::test_a_stale_apo_on_record_does_not_keep_the_rule_off
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | require_once(/tmp/xspeed/tests/Fixtures/EdgeLockDatabase.php): Failed to open stream: No such file or directory
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/Unit/CloudflareApoEdgeRulesTest.php:35
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/bin/phpunit:122
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 4) XSpeed_Pro\Tests\Unit\CloudflareApoEdgeRulesTest::test_a_licensed_cli_toggle_reconciles_the_rule
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | require_once(/tmp/xspeed/tests/Fixtures/EdgeLockDatabase.php): Failed to open stream: No such file or directory
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/Unit/CloudflareApoEdgeRulesTest.php:35
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/bin/phpunit:122
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 19) XSpeed_Pro\Tests\Unit\CloudflareEnterpriseTest::test_no_double_proxy_notice_when_free_cloudflare_is_off
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | require_once(/tmp/xspeed/tests/Fixtures/EdgeLockDatabase.php): Failed to open stream: No such file or directory
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/TestCase.php:510
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/Unit/CloudflareEnterpriseTest.php:2184
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/tests/Unit/CloudflareEnterpriseTest.php:2203
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | /tmp/miu-ci.ypl88o/vendor/bin/phpunit:122
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | 
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | ERRORS!
+[CI/PHP — PHPUnit (PHP 8.3)  ]   | Tests: 4015, Assertions: 10649, Errors: 19, Skipped: 207.
+[CI/PHP — PHPUnit (PHP 8.3)  ]   ❌  Failure - Main PHPUnit (unit suite) [5m21.634127913s]
+[CI/PHP — PHPUnit (PHP 8.3)  ] exitcode '2': failure
+[CI/PHP — PHPUnit (PHP 8.3)  ]   🐳  docker exec cmd=[/opt/acttoolcache/node/24.22.3/x64/bin/node /var/run/act/workflow/hashfiles/index.js] user= workdir=
+[CI/PHP — PHPUnit (PHP 8.3)  ] ⭐ Run Post Check out Free (xspeed) as sibling
+[CI/PHP — PHPUnit (PHP 8.3)  ]   🐳  docker exec cmd=[/opt/acttoolcache/node/24.22.3/x64/bin/node /var/run/act/actions/actions-checkout@v4/dist/index.js] user= workdir=
+[CI/PHP — PHPUnit (PHP 8.3)  ]   ✅  Success - Post Check out Free (xspeed) as sibling [365.541958ms]
+[CI/PHP — PHPUnit (PHP 8.3)  ] ⭐ Run Complete job
+[CI/PHP — PHPUnit (PHP 8.3)  ]   ✅  Success - Complete job
+[CI/PHP — PHPUnit (PHP 8.3)  ] 🏁  Job failed
+
+time="2026-11-30T09:04:29Z" level=info msg="Using docker host 'unix:///var/run/docker.sock', and daemon socket '-'"
+Error: Job 'PHP — PHPUnit (PHP ${{ matrix.php }})' failed
