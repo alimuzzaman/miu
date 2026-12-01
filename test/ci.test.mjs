@@ -90,7 +90,7 @@ test('jobs from every pull request share the line, at most `parallel` at once, t
   assert.deepEqual(v.jobs.map((j) => j.status), ['running', 'running', 'queued']);
   assert.equal(v.jobs[2].place, 1);
   assert.deepEqual(l.started[0], { ...l.started[0], gitDir: '/bare', sha: SHA });
-  l.started[0].resolve({ status: 0, out: '1 of 1 passed', log: 'all good s3cret', secrets: 'none', isolation: 'v1' });
+  l.started[0].resolve({ status: 0, out: '1 of 1 passed', log: 'all good s3cret', secrets: 'none' });
   await settle();
   assert.equal(l.started.length, 3, 'a free slot takes the next job');
   const done = l.ci.view(l.ci.get('o/r', 1, SHA)).jobs[0];

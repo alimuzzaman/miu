@@ -39,22 +39,56 @@ set -euo pipefail
 # so both see the same lines.
 export LC_ALL=C.UTF-8 PYTHONUTF8=1
 
-# A refusal before the secrets class is said (below) comes before any job or
-# Sandbox ran, so no CI secret reached anything: its class is "none", said
-# first, and Miu shows the refusal's own words.
-class_said=
 # Miu reads this script's records only from its stdout, kept here as fd 7:
 # every other output, this script's commands' and Sandbox's, goes to stderr,
 # and `bounded` closes fd 7 for what it starts. A record is one line this
 # script writes itself (lib/sandboxci.mjs recordsIn).
 exec 7>&1 1>&2
-said_none() { [ -n "$class_said" ] || echo "miu-ci-secrets-class v2 none" >&7; }
-die() { said_none; echo "$*" >&2; exit 2; }
+# This account's own credentials that act, Docker or gh could hand a job:
+# act's option files (~/.actrc, its XDG config, /etc/xdg/act/actrc), registry
+# logins in Docker's config, a gh login. This script gives act a config of
+# its own and a gh that answers nothing (below), but another Sandbox or act
+# may still read them, and this script cannot tell. With any of them every
+# run's class is "sandbox" (withheld), a refusal's too. Checked once, here;
+# only their places go to stderr, never what they hold.
+host_creds=()
+for f in "$HOME/.actrc" "${XDG_CONFIG_HOME:-$HOME/.config}/act/actrc" "$HOME/.config/act/actrc" /etc/xdg/act/actrc; do
+  if [ -e "$f" ] || [ -L "$f" ]; then host_creds+=("$f"); fi
+done
+IFS=: read -r -a xdg_dirs <<<"${XDG_CONFIG_DIRS:-}" || true
+for d in ${xdg_dirs[@]+"${xdg_dirs[@]}"}; do
+  if [ -n "$d" ] && { [ -e "$d/act/actrc" ] || [ -L "$d/act/actrc" ]; }; then host_creds+=("$d/act/actrc"); fi
+done
+# A Docker config counts when it has any login (auths), credential store or
+# helper, or cannot be read as JSON.
+for f in "$HOME/.docker/config.json" ${DOCKER_CONFIG:+"$DOCKER_CONFIG/config.json"}; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  timeout -k 5 15 python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        c = json.load(f)
+except Exception:
+    sys.exit(1)
+sys.exit(1 if not isinstance(c, dict) or any(c.get(k) for k in ("auths", "credsStore", "credHelpers")) else 0)' "$f" </dev/null 7>&- || host_creds+=("$f")
+done
+if command -v gh >/dev/null 2>&1 && timeout -k 5 15 gh auth token </dev/null >/dev/null 2>&1 7>&-; then host_creds+=("gh auth token"); fi
+early_class=none
+if [ ${#host_creds[@]} -gt 0 ]; then
+  early_class=sandbox
+  echo "sandbox-ci: this account has credentials act, Docker or gh could hand a job (${host_creds[*]}), so Miu withholds the text of every run" >&2
+fi
+# A refusal before the secrets class is said (below) comes before any job or
+# Sandbox ran, so no CI secret reached anything: its class is this account's
+# own ("none", or "sandbox" with the credentials above), said first.
+class_said=
+said_early() { [ -n "$class_said" ] || { echo "miu-ci-secrets-class v3 $early_class" >&7; class_said=1; }; }
+die() { said_early; echo "$*" >&2; exit 2; }
 # A refusal before sb ci run started (miu-ci-started below) says so in a
 # record of its own: Miu shows its words only then. Any exit with an error
 # before that line is one, whichever step gave it.
 started=
-preflight_record() { if [ "$1" -ne 0 ] && [ -z "$started" ]; then said_none; echo "miu-ci-preflight v2 worker" >&7; fi; }
+preflight_record() { if [ "$1" -ne 0 ] && [ -z "$started" ]; then said_early; echo "miu-ci-preflight v2 worker" >&7; fi; }
 trap 'preflight_record $?' EXIT
 [ $# -ge 4 ] || die "usage: sandbox-ci <workflow> <event> <timeout-seconds> <job> [matrix-key=value...]"
 workflow=$1 event=$2 seconds=$3 job=$4
@@ -191,7 +225,7 @@ for index in range(most):
         sys.exit(0)
 sys.exit(f"not run: all {most} Sandbox CI slots on this server are in use; try again later")
 SLOTS
-) || { said_none; exit 2; }
+) || { said_early; exit 2; }
 [[ $slot =~ ^[0-9]+$ ]] || die "not run: could not take a Sandbox CI slot"
 exec 9>>"$slots/$slot.lock"
 python3 -I -c '
@@ -259,22 +293,21 @@ done
 # NAME=x line reaches only its own x, never the server's secret of that name.
 for l in ${secret_lines[@]+"${secret_lines[@]}"}; do allowed+=",${l%%=*}"; done
 # The class says whether the job had a credential. "sandbox": a name the job
-# may get from Sandbox's own ci_secrets, with a value this script never sees.
-# "token": no such name, but Miu sent values (its GitHub token, by each name
-# the workflow uses for one), which Sandbox hands to act in its secret file
-# whether or not a step names them. "none": neither, so act got no secret at
-# all: Sandbox gives act no environment token, and when its secret file has
-# no GITHUB_TOKEN act asks `gh auth token`, which here is a gh that answers
-# nothing (run_ci). Only a "none" run gives Miu any text from the job; any
-# other gives its outcomes, exit codes and test counts only. Said first, on
+# may get from Sandbox's own ci_secrets, with a value this script never sees,
+# or this account's own credentials (host_creds, above). "token": no such
+# name, but Miu sent values (its GitHub token, by each name the workflow uses
+# for one), which Sandbox hands to act in its secret file whether or not a
+# step names them. "none": neither, so act got no secret at all: Sandbox
+# gives act no environment token, and when its secret file has no
+# GITHUB_TOKEN act asks `gh auth token`, which here is a gh that answers
+# nothing (run_ci). A "sandbox" run gives Miu its outcomes, exit codes and
+# test counts only; the others give the job's text, masked, and Miu shows a
+# "token" run's only once GitHub confirmed the token revoked. Said first, on
 # the first line of this script's output, before anything from the job, as
-# "v2": Miu takes a run whose first line does not say "v2 none" as withheld
-# (lib/sandboxci.mjs secretsClassIn), and also one it sent a value to.
+# "v3": Miu takes a run whose first line has another version as withheld
+# (lib/sandboxci.mjs secretsClassIn), and one it sent a value to as "token".
 sandbox_secrets=0
-# act also reads $HOME/.actrc, which this script did not write and which can
-# give the job any secret or file. A Sandbox that runs act with a HOME of its
-# own does not read it, but this script cannot tell which Sandbox it has.
-if [ -e "$HOME/.actrc" ] || [ -L "$HOME/.actrc" ]; then sandbox_secrets=1; fi
+if [ ${#host_creds[@]} -gt 0 ]; then sandbox_secrets=1; fi
 for n in ${asked[@]+"${asked[@]}"}; do
   [ -n "$n" ] && [ -n "${listed[$n]+x}" ] || continue
   sent=0
@@ -284,7 +317,7 @@ done
 if [ "$sandbox_secrets" = 1 ]; then secrets_class=sandbox
 elif [ ${#secret_lines[@]} -gt 0 ]; then secrets_class=token
 else secrets_class=none; fi
-echo "miu-ci-secrets-class v2 $secrets_class" >&7
+echo "miu-ci-secrets-class v3 $secrets_class" >&7
 class_said=1
 
 # Miu's account runs pull request code in its fast checks, so it can call this
@@ -462,8 +495,7 @@ fi
 unset act_help
 export XDG_CONFIG_HOME="$config"
 # act asks `gh auth token` for a token when its secret file has no GITHUB_TOKEN
-# (act 0.2.9x, cmd/root.go), and a Sandbox before fix/ci-act-isolated-home
-# writes none when Miu sent none. This gh, first on the PATH of sb ci run
+# (act 0.2.9x, cmd/root.go), and Sandbox writes none when Miu sent none. This gh, first on the PATH of sb ci run
 # only, answers with nothing, whatever gh login this account has.
 mkdir "$config/no-gh"
 printf '#!/bin/sh\nexit 1\n' > "$config/no-gh/gh"
@@ -572,7 +604,7 @@ node_bin=${MIU_CI_NODE_BIN:-/opt/miu/node/bin/node}
 step_mark=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 [[ $step_mark =~ ^[0-9a-f]{12}$ ]] || die "not run: no random mark for Miu's own steps"
 export MIU_STEP_MARK=$step_mark
-# What the worker changed for the run is said only when no text of the run is withheld.
+# What the worker changed for the run is said only when the run's text goes to Miu.
 export MIU_SECRETS_CLASS=$secrets_class MIU_NOTES="$config/notes.json"
 bounded 1200 python3 -I - "$root/$workflow" "$job" "$node_bin" "$run_mem_gb" "$run_cpus" "$@" <<'PREPARE'
 import json, os, re, subprocess, sys
@@ -676,7 +708,7 @@ if changed:
     os.replace(path + ".miu", path)
 # Read back by this script, which writes each as one record (docker's output
 # from here must not reach Miu's records).
-if os.environ.get("MIU_SECRETS_CLASS") == "none":
+if os.environ.get("MIU_SECRETS_CLASS") in ("none", "token"):
     with open(os.environ["MIU_NOTES"], "w", encoding="utf-8") as f:
         json.dump([n for n in notes if isinstance(n, str)], f)
 PREPARE
@@ -765,21 +797,9 @@ done
 output_args=() output_cap=6000
 sb_help=$(bounded 30 "$sb" ci run --help </dev/null 2>/dev/null || true)
 if [[ $sb_help == *--output-limit* ]]; then output_args=(--output-limit 2097152) output_cap=2097152; fi
-# A Sandbox with --isolated runs act with an environment of its own (an
-# allow-list, empty HOME, XDG and Docker config, no gh or Git credentials, an
-# empty GITHUB_TOKEN) and says "isolation": "v1" in its result. Miu shows a
-# job's text only then (lib/sandboxci.mjs resultOf). Such an act reads no
-# act config file, so this script's options for act go as --act-arg.
-isolated=
-if [[ $sb_help == *--isolated* && $sb_help == *--act-arg* ]]; then isolated=1; fi
 unset sb_help
 run_ci() {
-  local iso=() l
-  if [ -n "$isolated" ]; then
-    iso=(--isolated)
-    while IFS= read -r l; do [ -z "$l" ] || iso+=("--act-arg=$l"); done < "$config/act/actrc"
-  fi
-  PATH="$config/no-gh:$PATH" bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json ${iso[@]+"${iso[@]}"} \
+  PATH="$config/no-gh:$PATH" bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
     --event "$event" --timeout "$seconds" --runtime none --job "$job" ${matrix_args[@]+"${matrix_args[@]}"} \
     "${artifact_differences[@]}" --as-runner --container-limit "memory=${run_mem_gb}g" --container-limit "cpus=${run_cpus}" --container-limit cgroup-parent=miu-ci.slice ${output_args[@]+"${output_args[@]}"} "$@"
 }
@@ -948,7 +968,7 @@ REDACT='
 import base64, io, json, os, re, sys
 from_job = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape")
 out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="surrogateescape", write_through=True)
-QUIET = sys.argv[1] != "none"
+QUIET = sys.argv[1] not in ("none", "token")
 KEPT = int(sys.argv[2])
 raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
 forms = set(raw)
@@ -1036,8 +1056,6 @@ def quiet_report(o):
     r = {}
     if o.get("code") == "ci_preflight_blocked":
         r["code"] = "ci_preflight_blocked"
-    if o.get("isolation") == "v1":
-        r["isolation"] = "v1"
     if isinstance(o.get("cells"), list):
         r["cells"] = []
         for i, c in enumerate(o["cells"]):
@@ -1048,7 +1066,7 @@ def quiet_report(o):
     if not r:
         return None
     # Only these keys and kinds, whatever came in.
-    assert set(r) <= {"code", "cells", "isolation"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
+    assert set(r) <= {"code", "cells"} and all(set(c) == {"cell", "status", "exit_code", "miu_closed", "miu_no_node", "miu_timed_out"} and type(c["cell"]) is int and (c["exit_code"] is None or type(c["exit_code"]) is int) for c in r.get("cells", []))
     return r
 SCHEMA = {(), ("cells", "[]"), ("preflight",), ("preflight", "blocking", "[]")}
 def walk(o, at=()):
@@ -1105,7 +1123,7 @@ for line in from_job:
 REDACT_ERR='
 import base64, collections, os, re, sys
 CAP = 64 * 1024
-QUIET = sys.argv[1] != "none"
+QUIET = sys.argv[1] not in ("none", "token")
 raw = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
 forms = set(raw)
 for v in raw:
@@ -1180,7 +1198,7 @@ resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
 import base64
 root = sys.argv[1]
 # Sandbox's own secrets may be in this job: counts only, no text from it.
-WITHHOLD = sys.argv[2] != "none"
+WITHHOLD = sys.argv[2] not in ("none", "token")
 raw_values = [v for v in os.fdopen(3, encoding="utf-8").read().split("\n") if len(v) >= 6]
 forms = set(raw_values)
 for v in raw_values:
