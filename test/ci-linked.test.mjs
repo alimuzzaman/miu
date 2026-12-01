@@ -228,7 +228,7 @@ test('the comment\'s CI section: each linked pull request, each job, failing tes
   assert.match(text, /CI is still running\. This comment is updated when it finishes\./);
   assert.match(text, /\*\*Free #696\*\* at `9668408`: 1 passed, 1 failed, 1 not run/);
   assert.match(text, /❌ CI: JS — Vitest \+ tsc \+ Vite: failed, 4 of 1830 tests failed/);
-  assert.match(text, /  - `railItems › renders  x  @\u200bsomeone` in `tests-js\/components\/railItems\.test\.tsx`: `Error: boom`/, 'a backtick in a name cannot end its code span');
+  assert.match(text, /  - `railItems › renders  x  @\u200bsomeone` in tests-js\/components\/railItems\.test\.tsx\n    <details><summary>Message<\/summary>\n\n    ```text\n    Error: boom\n    ```\n    <\/details>/, 'a backtick in a name cannot end its code span');
   assert.match(text, /  - and 3 more/);
   assert.match(text, /✅ CI: php \(8\.3\): passed \(120 of 120 tests, 0 failed\)/);
   assert.match(text, /⚪ CI: php \(7\.4\): not run: a reason/);
@@ -588,7 +588,7 @@ test('the same failing test across the PHP matrix is listed once, with the versi
   ];
   const { text } = ciBlock([{ label: 'Free', repo: 'WPDevelopers/xspeed', pr: 831, sha: SHA, rec: rec({ pr: 831, sha: SHA, jobs }) }]);
   assert.equal(text.split('PurgeAssetsInvalidatesPagesTest::test_purges').length, 2, text);
-  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed, 8329 passed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed, 8351 passed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed, 8349 passed\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in `tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294` \(php 7\.4, 8\.3, 8\.5\): `Failed asserting that file "\/tmp\/xspeed-tests-aacc0c6f1565\/x\.html" exists\.`\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in `tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122` \(php 7\.4\): `Failed asserting that false is true\.`\n- ✅ CI: JS — Vitest \+ tsc \+ Vite: passed \(849 of 849 tests, 0 failed\)$/m);
+  assert.match(text, /^- ❌ CI: php \(7\.4\): failed, 2 of 8415 tests failed, 8329 passed\n- ❌ CI: php \(8\.3\): failed, 1 of 8415 tests failed, 8351 passed\n- ❌ CI: php \(8\.5\): failed, 1 of 8415 tests failed, 8349 passed\n- ✅ CI: JS — Vitest \+ tsc \+ Vite: passed \(849 of 849 tests, 0 failed\)\n- Failing tests, CI: php \(7\.4, 8\.3, 8\.5\):\n  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent_of_the_cache_roots_are_incomplete` in tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294 \(php 7\.4, 8\.3, 8\.5\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    Failed asserting that file "\/tmp\/\*\/x\.html" exists\.\n    ```\n    <\/details>\n  - `ObjectCacheDeferredGenerationTest::test_a_write_before_alloptions_reads_the_floor_from_the_database` in tests\/Unit\/ObjectCacheDeferredGenerationTest\.php:122 \(php 7\.4\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    Failed asserting that false is true\.\n    ```\n    <\/details>$/m);
   assert.doesNotMatch(text, /XSpeed\.Tests/);
 });
 
@@ -630,10 +630,10 @@ test('the comment says why: the failed step and its reason, once for runs that f
   const jobs = [phpJob('7.4', { status: 'passed', tests: null }), phpJob('8.3', { tests: null, failure }), phpJob('8.5', { tests: null, failure: failure85 }), { label: 'CI: JS — tsc + Vite build', workflow: '.github/workflows/ci.yml', job: 'js', status: 'passed' }];
   const { text } = ciBlock([{ label: 'Pro', repo: 'WPDevelopers/xspeed-pro', pr: 315, sha: SHA, rec: rec({ repo: 'WPDevelopers/xspeed-pro', pr: 315, sha: SHA, jobs }) }]);
   assert.doesNotMatch(text, /No test report names/);
-  assert.match(text, /^- ❌ CI: php \(8\.3\): failed at step `PHPUnit \(unit suite\)` \(exit 2\)\n- ❌ CI: php \(8\.5\): failed at step `PHPUnit \(unit suite\)` \(exit 2\)\n  - Step `PHPUnit \(unit suite\)` \(exit 2\) \(php 8\.3, 8\.5\):\n    - `Tests: 4015, Assertions: 10649, Errors: 19, Skipped: 207\.`\n    - `1\) CloudflareApoEdgeRulesTest::test_turning_apo_on_removes_a_live_edge_rule_and_keeps_tiered_cache: fopen\(\/tmp\/xspeed\/tests\/Fixtures\/EdgeLockDatabase\.php\): Failed to open stream: No such file or directory`\n- ✅ CI: JS/m);
+  assert.match(text, /^- ❌ CI: php \(8\.3\): failed at step "PHPUnit \(unit suite\)" \(exit 2\)\n- ❌ CI: php \(8\.5\): failed at step "PHPUnit \(unit suite\)" \(exit 2\)\n- ✅ CI: JS — tsc \+ Vite build: passed\n- Why they failed, CI: php \(8\.3, 8\.5\):\n  - Step "PHPUnit \(unit suite\)" \(exit 2\) \(php 8\.3, 8\.5\):\n    ```text\n    Tests: 4015, Assertions: 10649, Errors: 19, Skipped: 207\.\n    1\) CloudflareApoEdgeRulesTest::test_turning_apo_on_removes_a_live_edge_rule_and_keeps_tiered_cache: fopen\(\/tmp\/xspeed\/tests\/Fixtures\/EdgeLockDatabase\.php\): Failed to open stream: No such file or directory\n    ```$/m);
   // One run alone: the reason under it; no reason at all: the dashboard pointer, as before.
-  const one = ciBlock([{ label: 'Pro', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [phpJob('8.3', { failure }), { label: 'js', status: 'failed' }] }) }]).text;
-  assert.match(one, /- ❌ CI: php \(8\.3\): failed at step `PHPUnit \(unit suite\)` \(exit 2\)\n  - `Tests: 4015/);
+  const one = ciBlock([{ label: 'Pro', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [phpJob('8.3', { failure, matrix: null }), { label: 'js', status: 'failed' }] }) }]).text;
+  assert.match(one, /- ❌ CI: php \(8\.3\): failed at step "PHPUnit \(unit suite\)" \(exit 2\)\n  ```text\n  Tests: 4015/);
   assert.match(one, /- ❌ js: failed\n  - No test report names the failing tests; the job's log is on the dashboard's CI tab\./);
 });
 
@@ -730,7 +730,7 @@ test('the same test failing differently on two versions is two lines, each with 
     phpJob('8.5', { tests: { total: 9, passed: 8, failedCount: 1, failed: [{ file: 'tests/ClientTest.php', name, message: 'TypeError: count(): Argument #1 must be of type Countable', at: 'src/Client.php:14' }] } }),
   ];
   const { text } = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs }) }]);
-  assert.match(text, /  - `ClientTest::test_fetch` in `src\/Client\.php:14` \(php 8\.3, 8\.5\): `TypeError: count\(\): Argument #1 must be of type Countable`\n  - `ClientTest::test_fetch` in `tests\/ClientTest\.php:20` \(php 7\.4\): `Failed asserting that false is true\.`/);
+  assert.match(text, /  - `ClientTest::test_fetch` in src\/Client\.php:14 \(php 8\.3, 8\.5\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    TypeError: count\(\): Argument #1 must be of type Countable\n    ```\n    <\/details>\n  - `ClientTest::test_fetch` in tests\/ClientTest\.php:20 \(php 7\.4\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    Failed asserting that false is true\.\n/);
 });
 
 test('a workflow, job or step name cannot make a link or formatting in the comment', async () => {
@@ -738,7 +738,8 @@ test('a workflow, job or step name cannot make a link or formatting in the comme
   const evil = 'Build [click here](https://evil.example/x) **now** www.evil.example _x_';
   const jobs = [{ label: evil, status: 'not_run', reason: evil }, { label: 'b', status: 'failed', failure: { step: evil, exit: 1, lines: [evil] } }];
   const { text } = ciBlock([{ label: evil, repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs }) }]);
-  const outside = text.replace(/`[^`\n]*`/g, '');
+  // A fenced block and a code span show text as it is: nothing in them links or formats.
+  const outside = text.replace(/^ *```text\n[\s\S]*?\n *```$/gm, '').replace(/`[^`\n]*`/g, '');
   assert.doesNotMatch(outside, /(?<!\\)\[click here(?<!\\)\]/);
   assert.doesNotMatch(outside, /https:\/\/|(?<!\\)\*\*now|\bwww\.evil|(?<!\\)_x/);
   assert.match(outside, /\\\[click here\\\]/);
@@ -920,8 +921,8 @@ test('different values in a message are different failures; a label is escaped o
   const f = (message) => ({ tests: { total: 2, passed: 1, failedCount: 1, failed: [{ file: 't.php', name: 'A::b', message }] } });
   const jobs = [phpJob('7.4', f('hash abcdef1234567890 is not 1234567890abcdef')), phpJob('8.3', f('hash 1234567890abcdef is not abcdef1234567890'))];
   const { text } = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs }) }]);
-  assert.match(text, /\(php 7\.4\): `hash abcdef1234567890/);
-  assert.match(text, /\(php 8\.3\): `hash 1234567890abcdef/);
+  assert.match(text, /\(php 7\.4\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    hash abcdef1234567890/);
+  assert.match(text, /\(php 8\.3\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    hash 1234567890abcdef/);
   const nolabel = [{ label: 'run_a', workflow: 'w', job: 'j', matrix: {}, status: 'failed', failure: { step: 's', exit: 1, lines: ['x'] } }, { label: 'run_b', workflow: 'w', job: 'j', matrix: {}, status: 'failed', failure: { step: 's', exit: 1, lines: ['x'] } }];
   const t2 = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: nolabel }) }]).text;
   assert.match(t2, /\(run\\_a, run\\_b\):/);
@@ -953,8 +954,8 @@ test('only a run\'s own temporary folders make two messages the same', async () 
   const f = (message) => ({ tests: { total: 2, passed: 1, failedCount: 1, failed: [{ file: 't.php', name: 'A::b', message }] } });
   const jobs = [phpJob('7.4', f('cannot read /tmp/input-a/x')), phpJob('8.3', f('cannot read /tmp/input-b/x')), phpJob('8.5', f('cannot read /tmp/miu-ci.Ab12Cd/x'))];
   const text = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs }) }]).text;
-  assert.match(text, /\(php 7\.4\): `cannot read \/tmp\/input-a\/x`/);
-  assert.match(text, /\(php 8\.3\): `cannot read \/tmp\/input-b\/x`/);
+  assert.match(text, /\(php 7\.4\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    cannot read \/tmp\/input-a\/x\n/);
+  assert.match(text, /\(php 8\.3\)\n    <details><summary>Message<\/summary>\n\n    ```text\n    cannot read \/tmp\/input-b\/x\n/);
 });
 
 // ---- third review of the CI report (Sol, 2026-11-30)
@@ -1129,7 +1130,7 @@ test('the comment calls a reason found without a failed step a possible cause', 
   const { ciBlock } = await cicomment();
   const j = { label: 'js', workflow: '.github/workflows/ci.yml', job: 'js', status: 'failed', tests: null, failure: { step: null, exit: null, lines: ['PHP Fatal error: boom'] } };
   const text = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: rec({ repo: 'o/r', pr: 1, sha: SHA, jobs: [j] }) }]).text;
-  assert.match(text, /js: failed\n  - Possible cause \(from the end of the log\):\n    - `PHP Fatal error: boom`/);
+  assert.match(text, /js: failed\n  - Possible cause \(from the end of the log\):\n    ```text\n    PHP Fatal error: boom\n    ```/);
 });
 
 // ---- fifth review of the CI report (Sol, 2026-11-30)

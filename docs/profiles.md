@@ -166,5 +166,6 @@ These files sit beside the profiles and hold what the repositories share.
 | `slack_channel` | Optional. A one-line notice goes here when a report is posted. It also needs `SLACK_USER_TOKEN`. |
 | `live_hosts` | Your production services. The test sites refuse to reach them and log each attempt as evidence, and the agent is told never to contact them. A licence server belongs here. |
 | `reset_dirs`, `reset_upload_prefix` | What your plugin writes under `wp-content` and `wp-content/uploads`. A site reset removes them. |
+| `wp_jobs` | Optional. Set `"wp_jobs": { "plugin-check": { "limit_s": 2400 } }` to change the time limit for a background Plugin Check job. The default is 1,800 seconds. The minimum is 60 seconds and the maximum is 7,200 seconds. |
 
 `project.md` holds your product's notes, added to the end of the agent's instructions: what each combo is, the plugin's wp-cli commands, and the business rules every pull request must follow. [examples/project.md](examples/project.md) is a starting point.

@@ -70,7 +70,7 @@ function line({ workflows = {}, parallel = 2, paused = { v: false }, covered = [
     dir, parallel: () => parallel, isPaused: () => paused.v, now: () => clock.t, coveredBy: () => covered, prCiFor: () => prCi,
     scrub: (t) => String(t).replace(/s3cret/g, '[secret removed]'),
     parse: (files) => files.map((f) => ({ path: f.path, doc: JSON.parse(f.text) })),
-    prepare: async () => ({ gitDir: '/bare', runSha, workflowsFrom: 'dev@1234567', base: 'dev', changed, workflows: Object.entries(workflows).map(([p, d]) => ({ path: p, text: JSON.stringify(d) })) }),
+    prepare: async () => ({ gitDir: '/bare', runSha, workflowsFrom: 'dev@1234567', base: 'dev', baseSha: 'b'.repeat(40), changed, workflows: Object.entries(workflows).map(([p, d]) => ({ path: p, text: JSON.stringify(d) })) }),
     runJob: (check, gitDir, sha, { onStart }) => new Promise((resolve) => { onStart(999999999); started.push({ check, gitDir, sha, resolve }); }),
   });
   return { ci, clock, started, dir, paused };
@@ -446,4 +446,119 @@ test('more ways a job posts, publishes or deploys are refused', () => {
   assert.ok(runs('unit', { steps: [{ name: 'Test release service in Chromium', run: 'npm test' }, { name: 'Comment out xdebug', run: 'sed -i s/^z/;z/ x.ini' }, { name: 'Verify Core Comment Disabling Functionality', run: 'wp eval-file t.php' }] }));
   for (const run of ['wrangler deploy --dry-run', 'curl -f -sSL https://getcomposer.org/installer | php', 'curl -D - https://x/y', 'wget -T 30 -t 3 https://x/y', 'docker compose up -d', 'cargo build --release']) assert.ok(runs('t', { steps: [{ run }] }), run);
   assert.equal(refused({ steps: [{ run: 'curl -fsSL https://x/y -o y && npm ci && npm test -- --json' }] }), undefined, 'a download and a test run are fine');
+});
+
+// ---- the CI section of the result comment (lib/cicomment.mjs): readable, and "also fails on <base>"
+
+const { ciBlock, ciEntries } = await import('../lib/cicomment.mjs');
+const { readCiRecords } = await import('../lib/ci.mjs');
+const php = (v, failed, extra = {}) => ({ label: `CI: php (${v})`, workflow: '.github/workflows/ci.yml', job: 'php', matrix: { php: v }, status: 'failed', secrets: 'none', classV: 3, finishedAt: 10_000, tests: { total: 8431, passed: 8431 - failed.length, failedCount: failed.length, failed }, ...extra });
+const purge = (dir = '116eeaaccc54', at = 294) => ({ file: 'tests/Unit/PurgeAssetsInvalidatesPagesTest.php', name: 'XSpeed.Tests.Unit.PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent', message: `Failed asserting that file "/tmp/xspeed-tests-${dir}/xspeed-tests/wp-content/cache/x.html" exists.`, at: `tests/Unit/PurgeAssetsInvalidatesPagesTest.php:${at}` });
+const floor = { file: 'tests/Unit/ObjectCacheDeferredGenerationTest.php', name: 'XSpeed.Tests.Unit.ObjectCacheDeferredGenerationTest::test_the_floor_comes_with_alloptions', message: 'Reads before the floor is known sent more than the counter read.\nFailed asserting that 0 is identical to 1.', at: 'tests/Unit/ObjectCacheDeferredGenerationTest.php:107' };
+const topo = { file: 'tests/Unit/ObjectCacheTopologyTest.php', name: 'XSpeed.Tests.Unit.ObjectCacheTopologyTest::test_on_cluster', message: 'Failed asserting that null is of type "array".', at: 'tests/Unit/ObjectCacheTopologyTest.php:601' };
+const js = { label: 'CI: JS — Vitest + tsc + Vite', workflow: '.github/workflows/ci.yml', job: 'js', matrix: null, status: 'passed', secrets: 'none', classV: 3, tests: { total: 837, passed: 837, failedCount: 0, failed: [] } };
+const free = (jobs, extra = {}) => ({ key: 'xspeed-1088-f729ac3fd784', repo: 'WPDevelopers/xspeed', pr: 1088, sha: SHA, at: 9000, state: 'ready', base: 'dev', baseSha: 'b'.repeat(40), jobs, ...extra });
+const section = (rec, others = []) => ciBlock([{ label: 'xspeed', repo: rec.repo, pr: rec.pr, sha: SHA, rec, others }], { now: 20_000 }).text;
+
+test('the CI section: one line per job, the matrix\'s failures once under their own line, the name the only code span', () => {
+  const text = section(free([php('7.4', [floor, purge('aaaa0c6f1565')]), php('8.3', [purge()]), php('8.5', [topo, purge('bbbb0c6f1565')]), js]));
+  const lines = text.split('\n');
+  const at = lines.indexOf('- ❌ CI: php (7.4): failed, 2 of 8431 tests failed, 8429 passed');
+  assert.ok(at > 0, text);
+  assert.deepEqual(lines.slice(at, at + 5), [
+    '- ❌ CI: php (7.4): failed, 2 of 8431 tests failed, 8429 passed',
+    '- ❌ CI: php (8.3): failed, 1 of 8431 tests failed, 8430 passed',
+    '- ❌ CI: php (8.5): failed, 2 of 8431 tests failed, 8429 passed',
+    '- ✅ CI: JS — Vitest + tsc + Vite: passed (837 of 837 tests, 0 failed)',
+    '- Failing tests, CI: php (7.4, 8.3, 8.5):',
+  ], 'every job one line first, then the failures under a line of their own, not under php (8.5)');
+  // The same test failing the same way on all three, once; the place plain, the message folded.
+  assert.equal(text.split('PurgeAssetsInvalidatesPagesTest::test_purges').length, 2);
+  assert.deepEqual(lines.slice(at + 5, at + 12), [
+    '  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent` in tests/Unit/PurgeAssetsInvalidatesPagesTest.php:294 (php 7.4, 8.3, 8.5)',
+    '    <details><summary>Message</summary>',
+    '',
+    '    ```text',
+    '    Failed asserting that file "/tmp/*/xspeed-tests/wp-content/cache/x.html" exists.',
+    '    ```',
+    '    </details>',
+  ]);
+  assert.ok(lines.includes('  - `ObjectCacheDeferredGenerationTest::test_the_floor_comes_with_alloptions` in tests/Unit/ObjectCacheDeferredGenerationTest.php:107 (php 7.4)'));
+  assert.ok(lines.includes('    Reads before the floor is known sent more than the counter read.') && lines.includes('    Failed asserting that 0 is identical to 1.'));
+  for (const l of lines.filter((x) => x.startsWith('  - `'))) assert.equal(l.split('`').length, 3, `one code span: ${l}`);
+  assert.doesNotMatch(text, /xspeed-tests-[0-9a-f]{12}|XSpeed\.Tests/);
+});
+
+test('a message keeps its first line and four more, and nothing in it can end the fence or the section', () => {
+  const f = { file: 't.php', name: 'A::b', message: ['first', '--- Expected', '+++ Actual', "-'a'", "+'b'", 'sixth', 'seventh'].join('\n'), at: 't.php:3' };
+  const text = section(free([php('8.3', [f, { file: 't.php', name: 'A::c', message: 'x ``` y </details> <!-- /miu-ci --> @owner', at: 't.php:9' }])]));
+  assert.match(text, /```text\n    first\n    --- Expected\n    \+\+\+ Actual\n    -'a'\n    \+'b'\n    ```/);
+  assert.doesNotMatch(text, /sixth|seventh/);
+  assert.match(text, /x ''' y ‹\/details› ‹!-- \/miu-ci --› @​owner/);
+  assert.equal(text.split('<!--').length, 3);
+  assert.equal(text.split('```').length % 2, 1, 'every fence closed');
+  // A single failed matrix cell still gets a separate heading.
+  assert.match(text, /^- ❌ CI: php \(8\.3\): failed, 2 of 8431 tests failed, 8429 passed\n- Failing tests, CI: php \(8\.3\):\n  - `A::b` in t\.php:3 \(php 8\.3\)\n    <details>/m);
+});
+
+test('a reason from the log is a text block, the step plain words', () => {
+  const failure = { step: 'PHPUnit (unit suite)', exit: 2, lines: ['Tests: 4015, Errors: 19.', 'fopen(/tmp/miu-ci.Ab12Cd/x.php): Failed to open stream'] };
+  const text = section(free([php('8.3', [], { tests: null, failure }), php('8.5', [], { tests: null, failure })]));
+  assert.match(text, /^- ❌ CI: php \(8\.3\): failed at step "PHPUnit \(unit suite\)" \(exit 2\)$/m);
+  assert.match(text, /^- Why they failed, CI: php \(8\.3, 8\.5\):\n  - Step "PHPUnit \(unit suite\)" \(exit 2\) \(php 8\.3, 8\.5\):\n    ```text\n    Tests: 4015, Errors: 19\.\n    fopen\(\/tmp\/\*\/x\.php\): Failed to open stream\n    ```$/m);
+  assert.doesNotMatch(text.split('\n').filter((l) => /^ *- /.test(l)).join('\n'), /`[^`\n]+`/, 'no code span in the job lines');
+});
+
+test('a test that fails the same way on another pull request into the same base is marked "also fails on <base>"', () => {
+  const mine = free([php('7.4', [floor, purge()]), php('8.3', [purge()]), php('8.5', [purge(), topo])]);
+  // #831 into dev: the same failures in other folders and at another line; topo failed differently.
+  const other = free([php('7.4', [floor, purge('cccc0c6f1565', 290)]), php('8.3', [purge('dddd0c6f1565', 290)]), php('8.5', [{ ...topo, message: 'another message' }])], { key: 'xspeed-831-x', pr: 831 });
+  const text = section(mine, [other]);
+  assert.match(text, /^  - `PurgeAssetsInvalidatesPagesTest::test_purges_under_an_unsearchable_parent` in tests\/Unit\/PurgeAssetsInvalidatesPagesTest\.php:294 \(php 7\.4, 8\.3, 8\.5\), also fails on dev for php 7\.4, 8\.3 \(#831\)$/m);
+  assert.match(text, /^  - `ObjectCacheDeferredGenerationTest::test_the_floor_comes_with_alloptions` in \S+:107 \(php 7\.4\), also fails on dev \(#831\)$/m);
+  assert.match(text, /`ObjectCacheTopologyTest::test_on_cluster` in \S+:601 \(php 8\.5\)$/m, 'a different message is not the same failure');
+  // All three versions fail on #831 and #919 too: no "for", newest first.
+  const all = free([php('7.4', [purge('e1e1e1e1e1e1')]), php('8.3', [purge('e2e2e2e2e2e2')]), php('8.5', [purge('e3e3e3e3e3e3')])], { pr: 919 });
+  assert.match(section(mine, [other, all]), /\(php 7\.4, 8\.3, 8\.5\), also fails on dev \(#919, #831\)$/m);
+});
+
+test('no base mark from another base, the same pull request, a week ago, a withheld job, or a record without its base', () => {
+  const mine = free([php('8.3', [purge()])]);
+  const twin = (over, job = {}) => free([php('8.3', [purge('ffff0c6f1565')], job)], { pr: 831, ...over });
+  assert.match(section(mine, [twin({})]), /also fails on dev \(#831\)/, 'the control');
+  for (const [why, others, rec = mine] of [
+    ['another target branch', [twin({ base: 'main' })]],
+    ['another base SHA', [twin({ baseSha: 'c'.repeat(40) })]],
+    ['a record without a base SHA', [twin({ baseSha: undefined })]],
+    ['the same pull request', [twin({ pr: 1088 })]],
+    ['a week ago', [twin({}, { finishedAt: 20_000 - 8 * 24 * 3600 * 1000 })]],
+    ['withheld', [twin({}, { secrets: 'sandbox' })]],
+    ['a record from before the base was kept', [twin({ base: undefined })]],
+    ['this record has no base', [twin({})], free([php('8.3', [purge()])], { base: null })],
+    ['another repo', [twin({ repo: 'WPDevelopers/xspeed-pro' })]],
+  ]) assert.doesNotMatch(section(rec, others), /also fails/, why);
+});
+
+test('the records a mark is read from: the repo\'s own, from disk, only for a record with a failed job', () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'recs-'));
+  const write = (r) => fs.writeFileSync(path.join(dir, `${r.key}.json`), JSON.stringify(r));
+  write(free([php('8.3', [purge('ffff0c6f1565')])], { key: `xspeed-831-${'b'.repeat(12)}`, pr: 831 }));
+  write(free([php('8.3', [purge('ffff0c6f1565')])], { key: `xspeed-pro-436-${'c'.repeat(12)}`, repo: 'WPDevelopers/xspeed-pro', pr: 436 }));
+  const read = readCiRecords(dir, 'WPDevelopers/xspeed');
+  assert.deepEqual(read.map((r) => r.pr), [831], 'xspeed-pro\'s file starts with "xspeed-" too, and is not xspeed\'s');
+  const mine = free([php('8.3', [purge()])]);
+  let asked = 0;
+  const others = (repo) => { asked++; return readCiRecords(dir, repo); };
+  const [e] = ciEntries([{ label: 'xspeed', repo: mine.repo, pr: 1088, sha: SHA }], () => mine, others);
+  assert.match(ciBlock([e], { now: 20_000 }).text, /also fails on dev \(#831\)/);
+  ciEntries([{ label: 'xspeed', repo: mine.repo, pr: 1088, sha: SHA }], () => free([js]), others);
+  assert.equal(asked, 1, 'a record with nothing failed reads no other record');
+});
+
+test('a commit\'s CI record keeps the branch its pull request goes into', async () => {
+  const l = line({ workflows: { '.github/workflows/ci.yml': { on: 'pull_request', jobs: { a: ubuntu() } } } });
+  l.ci.ensure('o/r', 1, SHA); await settle();
+  assert.equal(l.ci.get('o/r', 1, SHA).base, 'dev');
+  assert.equal(l.ci.get('o/r', 1, SHA).baseSha, 'b'.repeat(40));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(l.dir, `r-1-${SHA.slice(0, 12)}.json`), 'utf8')).base, 'dev');
 });

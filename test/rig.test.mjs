@@ -8,6 +8,15 @@ import { makeRig, rigPort, checkFile, checkConf, reloadDone, RIG_BASE_PORT } fro
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-rig-'));
 const SITES_DIR = path.join(tmp, 'Sites');
 const MOVED = path.join(SITES_DIR, '_moved', '0'); // no lane in the tests
+// rexenv's builds on this server: 7.4, 8.3 and 8.5 (8.4 is listed, not built).
+const REX_DATA = path.join(tmp, 'rexenv');
+for (const patch of ['7.4.33', '8.3.36', '8.5.12']) {
+  for (const binary of ['php', 'php-fpm']) {
+    const dir = path.join(REX_DATA, 'bin', `${binary}-${patch}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, binary), '', { mode: 0o755 });
+  }
+}
 
 // rexenv as the rig sees it: site info, php list, site server, site move.
 function fakeRex() {
@@ -19,9 +28,10 @@ function fakeRex() {
   const rex = (args) => {
     const a = args.filter((x) => x !== '--json');
     if (a[0] === 'site' && a[1] === 'info') return JSON.stringify({ edgeHttpsPort: 8543, site: { domain: a[2], ...sites[a[2]] } });
-    if (a[0] === 'php' && a[1] === 'list') return JSON.stringify({ versions: [{ minor: '7.4', fpmPort: 9774 }, { minor: '8.3', fpmPort: 9783 }] });
+    if (a[0] === 'php' && a[1] === 'list') return JSON.stringify({ versions: [{ minor: '7.4', patch: '7.4.33', fpmPort: 9774, installed: false }, { minor: '8.3', patch: '8.3.36', fpmPort: 9783, installed: true }, { minor: '8.5', patch: '8.5.12', fpmPort: 9785, installed: false }, { minor: '8.4', patch: '8.4.27', fpmPort: 9784, installed: false }] });
     calls.push(a.join(' '));
     if (a[0] === 'site' && a[1] === 'server') sites[a[2]].webServer = a[3];
+    else if (a[0] === 'site' && a[1] === 'php') sites[a[2]].phpVersion = a[3];
     else if (a[0] === 'site' && a[1] === 'move' && sites[a[2]].unmanaged) throw new Error(`rex site move: ${sites[a[2]].path} is your own folder — rexenv doesn't move it.`);
     else if (a[0] === 'site' && a[1] === 'move') sites[a[2]].path = path.join(a[3], a[2]);
     else if (a[0] === 'site' && a[1] === 'relink') sites[a[2]].path = a[3];
@@ -50,7 +60,7 @@ const newRig = (name, opts = {}) => {
   const cache = path.join(tmp, name);
   const r = fakeRex();
   const n = fakeNginx(path.join(cache, 'rig'), opts);
-  const rig = makeRig({ cache, sites: { pr: 'qa-pr-1.rex', dev: 'qa-dev-1.rex' }, rex: r.rex, run: n.run, children: n.children, isMaster: () => true, kill: (pid, sig) => n.calls.push(`kill ${sig}`), sleep: () => {}, reloadMs: 300, port: 18641, sitesDir: SITES_DIR });
+  const rig = makeRig({ cache, sites: { pr: 'qa-pr-1.rex', dev: 'qa-dev-1.rex' }, rex: r.rex, rexData: REX_DATA, run: n.run, children: n.children, isMaster: () => true, kill: (pid, sig) => n.calls.push(`kill ${sig}`), sleep: () => {}, reloadMs: 300, port: 18641, sitesDir: SITES_DIR });
   return { rig, rex: r, nginx: n, dir: path.join(cache, 'rig') };
 };
 process.env.QA_RIG_NGINX = '/fake/nginx';
@@ -277,10 +287,46 @@ test('a reset finishes when the other site\'s files break the rig: the rig stops
 test('a pid file naming some other process is not the rig', () => {
   const cache = path.join(tmp, 'reused');
   const r = fakeRex(); const n = fakeNginx(path.join(cache, 'rig'));
-  const rig = makeRig({ cache, sites: { pr: 'qa-pr-1.rex', dev: 'qa-dev-1.rex' }, rex: r.rex, run: n.run, children: n.children, isMaster: () => false, sleep: () => {}, reloadMs: 300, port: 18641, sitesDir: SITES_DIR });
+  const rig = makeRig({ cache, sites: { pr: 'qa-pr-1.rex', dev: 'qa-dev-1.rex' }, rex: r.rex, rexData: REX_DATA, run: n.run, children: n.children, isMaster: () => false, sleep: () => {}, reloadMs: 300, port: 18641, sitesDir: SITES_DIR });
   rig.start();
   // The pid file now names a process that is not this rig's nginx: start again, never signal it.
   assert.equal(rig.reload().action, 'started');
   assert.deepEqual(rig.stop(), { stopped: false, running: false });
   assert.equal(n.calls.includes('-s reload') || n.calls.includes('-s stop'), false);
+});
+
+test('qasite php: a site on another PHP version rexenv has, its rig pool with it, 8.3 again on a reset', () => {
+  const { rig, rex, dir } = newRig('php');
+  rig.start();
+  assert.deepEqual(rig.php('pr'), { domain: 'qa-pr-1.rex', php: '8.3', installed: ['7.4', '8.3', '8.5'] }, 'which it runs and which are built here, whatever rexenv\'s picker says');
+  const r = rig.php('pr', '8.5');
+  assert.deepEqual([r.was, r.php, r.next], ['8.3', '8.5', 'qasite rig reload']);
+  assert.ok(rex.calls.includes('site php qa-pr-1.rex 8.5'));
+  assert.match(fs.readFileSync(path.join(dir, 'php-pr.conf'), 'utf8'), /fastcgi_pass 127\.0\.0\.1:9785;/, 'the rig passes pr to 8.5\'s pool');
+  assert.match(fs.readFileSync(path.join(dir, 'php-dev.conf'), 'utf8'), /fastcgi_pass 127\.0\.0\.1:9783;/, 'dev stays on 8.3');
+  // A block of the agent's may pass to either site's pool, and to no other.
+  rig.put('sites/pr.conf', 'server { listen 127.0.0.1:18641; location ~ \\.php$ { fastcgi_pass 127.0.0.1:9785; } }');
+  assert.match(fs.readFileSync(path.join(dir, 'php-pr.conf'), 'utf8'), /9785/, 'its include follows the pool even when the agent wrote the block');
+  assert.throws(() => rig.put('sites/shared-x.conf', 'server { listen 127.0.0.1:18641; location ~ \\.php$ { fastcgi_pass 127.0.0.1:9774; } }'), /fastcgi_pass 127\.0\.0\.1:9774 \(only 127\.0\.0\.1:9785 or 127\.0\.0\.1:9783/);
+  // Only a version rexenv has installed; nothing that is not a version.
+  for (const v of ['8.4', '9.0', '8', '8.3; rm -rf /', '../8.3']) assert.throws(() => rig.php('pr', v), /is not built in rexenv on this server; it has 7\.4, 8\.3, 8\.5/, v);
+  // The same version again changes nothing.
+  const n = rex.calls.length;
+  assert.equal(rig.php('pr', '8.5').was, '8.5');
+  assert.equal(rex.calls.length, n);
+  // A reset puts 8.3 back, says so, and the rig's pool with it.
+  assert.deepEqual(rig.restore('pr'), ['php 8.5']);
+  assert.equal(rex.sites['qa-pr-1.rex'].phpVersion, '8.3');
+  assert.match(fs.readFileSync(path.join(dir, 'php-pr.conf'), 'utf8'), /fastcgi_pass 127\.0\.0\.1:9783;/);
+  assert.deepEqual(rig.restore('pr'), []);
+});
+
+test('qasite php reaches the agent through the wrapper and the guard, as server and move do', () => {
+  const install = fs.readFileSync(new URL('../install.sh', import.meta.url), 'utf8');
+  assert.match(install, /\|php:pr\|php:dev\|/);
+  assert.match(install, /\|job:start\|job:status\|job:output\|job:stop\|job:list\)/);
+  assert.doesNotMatch(install, /php:fix/, 'the fix site keeps its PHP');
+  const guard = fs.readFileSync(new URL('../lib/mcp-guard.mjs', import.meta.url), 'utf8');
+  assert.ok(guard.includes("qa_site_php: { sub: 'php', rig: true, arg: { name: 'version', enum: ['7.4', '8.3', '8.5'], optional: true }"), 'pr and dev, with an optional supported version');
+  assert.match(install, /\|php:7\.4\|php:8\.3\|php:8\.5\|/, 'the shorthand reaches the PR site wrapper');
 });

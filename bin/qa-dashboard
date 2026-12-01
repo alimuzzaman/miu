@@ -30,7 +30,7 @@ import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
 import * as users from '../lib/users.mjs';
-import { cloudinaryUrl, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
+import { cloudinaryUrl, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
 import * as gh from '../lib/github.mjs';
 import * as fixLib from '../lib/fix.mjs';
@@ -633,6 +633,7 @@ async function prepareNow(repo, pr, sha) {
   const changed = (await gitAsync(['-C', bare, 'diff', '--no-renames', '--name-only', `${ref(base)}...${sha}`])
     .catch((e) => { throw new Error(`could not tell what the pull request changes: ${e.message}`); })).split('\n').filter(Boolean);
   const tip = await gitAsync(['-C', bare, 'rev-parse', '--verify', `${ref(trusted)}^{commit}`]);
+  const baseSha = base === trusted ? tip : await gitAsync(['-C', bare, 'rev-parse', '--verify', `${ref(base)}^{commit}`]);
   const workflowsFrom = `${p.headRefName ?? `pull request #${pr}`}@${sha.slice(0, 7)}`;
   const workflows = await workflowsAt((args) => gitAsync(['-C', bare, ...args]), sha);
   const baseWorkflows = await workflowsAt((args) => gitAsync(['-C', bare, ...args]), tip);
@@ -651,7 +652,7 @@ async function prepareNow(repo, pr, sha) {
     for (const t of v.tops) runShaFor[t] = made;
   }
   const siblingFrom = variants ? [...new Set(variants.map((v) => v.from).filter(Boolean))].join('; ') || null : null;
-  return { gitDir: bare, sha, runSha, runShaFor, runRef: runRefs[0], runRefs, trustedSha: tip, workflows, baseWorkflows, workflowsFrom, siblingFrom, base, changed };
+  return { gitDir: bare, sha, runSha, runShaFor, runRef: runRefs[0], runRefs, trustedSha: tip, workflows, baseWorkflows, workflowsFrom, siblingFrom, base, baseSha, changed };
 }
 // The profile's sibling (Free beside Pro), shipped in the run commit (lib/ci.mjs shipSiblings).
 // Only the jobs this run runs count (runningGroups): a release workflow's own
@@ -718,12 +719,38 @@ function ciCommentsTick() {
   ciCommentsBusy = true;
   // QA runs' fast-check text held for a token run's hold, written in once it ends.
   try { sweepFastChecks(lockDirOf(process.env), Date.now(), (msg) => console.log(msg)); } catch (e) { console.error('fast checks:', e.message); }
-  sweepCiComments({ dir: path.join(RUNS, '.ci-comments'), lookup: ciLookup, rest: gh.rest, log: (msg) => console.log(`ci comment: ${msg}`) })
+  sweepCiComments({ dir: path.join(RUNS, '.ci-comments'), lookup: ciLookup, rest: gh.rest, finishManual, log: (msg) => console.log(`ci comment: ${msg}`) })
     .catch((e) => console.error('ci comment:', e.message))
     .finally(() => { ciCommentsBusy = false; });
 }
 // A pull request's CI record: at the commit, else its newest.
 const ciLookup = (repo, pr, sha) => ci.get(repo, pr, sha) ?? ci.latest(repo, pr);
+async function finishManual(name, members, why) {
+  const dir = path.join(RUNS, name);
+  const meta = runMeta(dir);
+  if (!meta || fs.existsSync(path.join(dir, 'posted.json'))) return true;
+  if (runAlive(dir, meta) || posting.has(name)) return false;
+  const log = (message) => fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] ${message}\n`);
+  if (!why && !getConfig().post) why = 'posting is off';
+  if (!why && !prCache.list.length) return false;
+  if (!why && members.some((m) => !prCache.list.some((p) => p.repo === m.repo && p.number === m.pr && p.headRefOid === m.sha))) why = 'a pull request closed or its head moved';
+  if (!why && fs.readdirSync(RUNS, { withFileTypes: true }).some((d) => {
+    if (!d.isDirectory() || d.name === name || d.name.startsWith('.')) return false;
+    const otherDir = path.join(RUNS, d.name);
+    const other = runMeta(otherDir);
+    if (!other || other.started <= meta.started) return false;
+    const tested = readJson(path.join(otherDir, 'verdict.json'))?.members ?? [];
+    return members.some((m) => [other, ...tested].some((p) => p.repo === m.repo && p.pr === m.pr));
+  })) why = 'a newer QA run exists';
+  if (why) {
+    log(`Manual run kept on the dashboard: ${why}.`);
+    return true;
+  }
+  posting.add(name);
+  try { await postRun(dir, { log, exact: true }); log('Manual run posted after CI finished.'); }
+  finally { posting.delete(name); }
+  return true;
+}
 setInterval(() => { try { ciScan(); } catch (e) { console.error('ci:', e.message); } }, 10 * 1000);
 // Why automatic testing leaves a PR alone, or null: a draft, qa:skip, or the
 // rules in Settings (lib/prrules.mjs). The Test button and /miu ignore this.
@@ -960,7 +987,7 @@ async function pump() {
   // A person's direct start keeps its own model and dry run (launch) when it
   // waited and starts again; others take Settings at the time they start.
   const launch = next.launch ?? { model: cfg.model, dryRun: !cfg.post, slack: cfg.post && cfg.slack };
-  const r = startRun({ repo: next.repo, pr: next.pr, ...launch, full: next.full, force: next.force, note: next.note });
+  const r = startRun({ repo: next.repo, pr: next.pr, ...launch, full: next.full, force: next.force, note: next.note, manual: manualStart(next) });
   if (r.error) console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`);
   else {
     const { stackWait, ...entry } = next;
@@ -1020,7 +1047,10 @@ function startPicked(prs, { full = false, by = 'someone' } = {}) {
   const bad = picks.find((x) => !repos().includes(x.repo) || !Number.isInteger(x.pr) || x.pr < 1);
   if (bad) throw new Error(`${String(bad.repo).slice(0, 60)}#${bad.pr} is not a pull request Miu tests.`);
   const front = pick(queue, picks, { full });
-  for (const q of front) q.why = `started by ${by}`;
+  for (const q of front) {
+    q.why = `started by ${by}`;
+    q.manual = true;
+  }
   saveQueue();
   for (const q of front) ciFor(q.repo, q.pr, { by: 'person' });
   console.log(`queue: ${front.map((q) => `${q.repo}#${q.pr}`).join(', ')} started by ${by}`);
@@ -1335,7 +1365,7 @@ function pruneRuns() {
 setTimeout(() => { try { pruneRuns(); } catch (e) { console.error('prune:', e.message); } }, 20 * 1000);
 setInterval(() => { try { pruneRuns(); } catch (e) { console.error('prune:', e.message); } }, 6 * 3600 * 1000);
 
-function startRun({ repo, pr, model, dryRun, full, force, note, slack }) {
+function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual }) {
   if (!repos().includes(repo)) return { error: 'Unknown repo' };
   if (!Number.isInteger(pr) || pr < 1) return { error: 'The PR number must be a whole number' };
   if (!isModel(model)) return { error: 'Unknown model' };
@@ -1353,6 +1383,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack }) {
   const effort = getConfig().effort;
   if (effort && effort !== 'default') args.push('--effort', effort);
   if (dryRun) args.push('--dry-run');
+  if (manual) args.push('--manual-queue-start');
   if (full) args.push('--full');
   if (force) args.push('--force');
   if (note) args.push('--note', String(note).slice(0, 500));
