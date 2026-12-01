@@ -40,7 +40,7 @@ test('the optional worker submits one fresh, matched code and returns only statu
 });
 
 function fixtureMail({ arrived = Date.now(), recipient = challenge.recipient, sender = 'WPDeveloper <info@wpdeveloper.com>',
-  title = subject, body = `Hi QA,\n\n${codeLine(target.url + '/')}\n\nThis code is valid for 24 hours.` } = {}) {
+  title = subject, body = `Hi QA,\r\n\r\nYour license verification code for\r\n${target.url}/ is: 123456\r\n\r\nThis code is valid for 24 hours.` } = {}) {
   return {
     internalDate: String(arrived),
     payload: {
@@ -91,8 +91,10 @@ test('code lookup distinguishes multiple QA sites and refuses two messages for t
         const url = params.message_id === newId ? target.url : secondSite;
         const mail = fixtureMail();
         const headers = mail.payload.headers;
-        mail.payload = { headers, mime_type: 'text/html',
-          body: { content: `<p>Your license verification code for <a href="${url}">${url}</a> is: <b>123456</b></p>` } };
+        mail.payload = { headers, mime_type: 'multipart/alternative', parts: [
+          { mime_type: 'text/plain', body: { content: `Your license verification code for \r\n<https://tracking.example.test/>\r\n${url} is: 123456` } },
+          { mime_type: 'text/html', parts: [], body: { content: `<p>Your license verification code for <a href="https://tracking.example.test/">${url}</a> is: <b>123456</b></p>` } },
+        ] };
         return { email: mail };
       }),
     });
