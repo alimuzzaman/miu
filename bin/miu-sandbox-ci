@@ -72,7 +72,14 @@ except Exception:
     sys.exit(1)
 sys.exit(1 if not isinstance(c, dict) or any(c.get(k) for k in ("auths", "credsStore", "credHelpers")) else 0)' "$f" </dev/null 7>&- || host_creds+=("$f")
 done
-if command -v gh >/dev/null 2>&1 && timeout -k 5 15 gh auth token </dev/null >/dev/null 2>&1 7>&-; then host_creds+=("gh auth token"); fi
+# gh says 1 for no login. Anything else counts: a login (0), a gh that hangs
+# (the timeout's 124 or 137) or that would not run.
+if command -v gh >/dev/null 2>&1; then
+  gh_rc=0
+  timeout -k 5 15 gh auth token </dev/null >/dev/null 2>&1 7>&- || gh_rc=$?
+  if [ "$gh_rc" -ne 1 ]; then host_creds+=("gh auth token (exit $gh_rc)"); fi
+  unset gh_rc
+fi
 early_class=none
 if [ ${#host_creds[@]} -gt 0 ]; then
   early_class=sandbox
@@ -481,6 +488,13 @@ if [ -L "$root/.miu-ci" ]; then rm -f "$root/.miu-ci"; fi
 # could start a container that owns this server.
 mkdir "$config/act"
 echo '--container-daemon-socket=-' > "$config/act/actrc"
+# act's cache server (actions/cache, setup-node's cache) outlives the job and
+# serves the next one: a job could leave its token there. Off for every job,
+# those with services too. actions/cache then warns ("An internal error has
+# occurred in cache backend") and the job goes on without a cache (act
+# 0.2.97 on xspeed-dev, 2026-12-01). An act without the option fails on it,
+# so no run has the cache server.
+echo '--no-cache-server' >> "$config/act/actrc"
 # Without the socket, act (0.2.9x) also restricts a workflow's container
 # options and host-path volumes, and so refuses the caps and the node this
 # worker gives a container: job (below). The workflow policy above already
@@ -756,7 +770,7 @@ SERVICES
 net=${MIU_CI_NET:-miu-ci}
 net_stamp=${MIU_CI_NET_STAMP:-/run/miu-ci-net/ok}
 if [ -n "$services" ]; then
-  if [ "$secrets_class" = none ]; then
+  if [ "$secrets_class" != sandbox ]; then
     note_records "job $services has services, so it ran on this server's own network, not on $net (act gives such a job a network of its own)"
   fi
 else
@@ -766,7 +780,7 @@ else
   [[ ${meta% *} == "${MIU_CI_NET_STAMP_OWNER:-0}" ]] && ! (( 8#${meta#* } & 8#022 )) || die "refused: $net_why (its stamp is not root's own)"
   net_id=$(bounded 30 docker network inspect -f '{{.Id}}' "$net" 2>/dev/null || true)
   [ -n "$net_id" ] && [ "$net_id" = "$(head -c 200 "$net_stamp")" ] || die "refused: $net_why (its stamp names another network)"
-  printf '%s\n' "--network=$net" --no-cache-server >> "$config/act/actrc"
+  printf '%s\n' "--network=$net" >> "$config/act/actrc"
 fi
 unset services net_why net_id meta
 

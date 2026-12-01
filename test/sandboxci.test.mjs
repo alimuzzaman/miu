@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runSandboxCi, sandboxCiProblem, reposNeeded, manifestRepos, deployKeyRepos, lockWithoutDists, sweepMirrorCopies, resultOf, fastCheckOutput, TIMED_OUT } from '../lib/sandboxci.mjs';
+import { runSandboxCi, sandboxCiProblem, reposNeeded, manifestRepos, deployKeyRepos, lockWithoutDists, sweepMirrorCopies, resultOf, fastCheckOutput, TIMED_OUT, adoptSandboxCi, liveTokenUntil, TOKEN_LIFE_MS } from '../lib/sandboxci.mjs';
 import { createFastChecks } from '../lib/fastchecks.mjs';
 import { prCiProblem, jobsOf, ciRunCommit, siblingPaths, shipSibling, runningJobs, forkOf, workflowsAt, createCi, parseWorkflows } from '../lib/ci.mjs';
 
@@ -42,7 +42,7 @@ function repo(extra = {}) {
 
 // `sudo` is the only stand-in on the way: it records how it was called and
 // runs the worker, the same as the rule install.sh writes.
-function server({ worker, home, docker = 'exit 0' }) {
+function server({ worker, home, docker = 'exit 0', lockDir = fs.mkdtempSync(path.join(tmp, 'lock-')) }) {
   const bin = fs.mkdtempSync(path.join(tmp, 'bin-'));
   script(path.join(bin, 'sudo'), `printf '%s\\n' "$@" > "${bin}/sudo-argv"\necho "$*" >> "${bin}/sudo-all"\nshift 4\nexec "$@"`);
   script(path.join(bin, 'timeout'), 'shift 3\nexec "$@"');
@@ -52,7 +52,8 @@ function server({ worker, home, docker = 'exit 0' }) {
   script(path.join(bin, 'curl'), `cat >> "${bin}/curl-stdin"\nprintf '%s\\n' "$@" >> "${bin}/curl-argv"`);
   if (!hasYaml) script(path.join(bin, 'python3'), 'exit 0');
   return {
-    env: { ...process.env, HOME: home ?? tmp, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker ?? WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_MIRRORS_CONF: path.join(tmp, 'no-deploy-keys'), MIU_CI_APPLY_LOCKS: path.join(tmp, 'no-apply.lock'), MIU_CI_RUNNER_UID: String(process.getuid()), MIU_CI_SECRET_NAMES: namesList('acme/r SLACK_WEBHOOK\n'), MIU_CI_SECRET_NAMES_OWNER: SELF, MIU_CI_NET_STAMP: netStamp(), MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
+    lockDir,
+    env: { ...process.env, MIU_CI_LOCK_DIR: lockDir, HOME: home ?? tmp, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker ?? WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_MIRRORS_CONF: path.join(tmp, 'no-deploy-keys'), MIU_CI_APPLY_LOCKS: path.join(tmp, 'no-apply.lock'), MIU_CI_RUNNER_UID: String(process.getuid()), MIU_CI_SECRET_NAMES: namesList('acme/r SLACK_WEBHOOK\n'), MIU_CI_SECRET_NAMES_OWNER: SELF, MIU_CI_NET_STAMP: netStamp(), MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
     sudoArgv: () => fs.readFileSync(path.join(bin, 'sudo-argv'), 'utf8').trim().split('\n'),
     sudoAll: () => fs.readFileSync(path.join(bin, 'sudo-all'), 'utf8').trim().split('\n'),
     curl: (f) => { try { return fs.readFileSync(path.join(bin, `curl-${f}`), 'utf8'); } catch { return ''; } },
@@ -124,7 +125,7 @@ test('jobs do not get the Docker socket, and a committed .actrc is ignored', asy
   const sandbox = sandboxHome();
   await runSandboxCi(check, repo({ '.actrc': '--privileged\n' }), server({ home: sandbox.home }).env);
   // An act that restricts container options without the socket is told the worker's own policy decides (bin/miu-sandbox-ci).
-  assert.match(sandbox.read('actrc'), /^--container-daemon-socket=-(\n--container-options-policy=allow)?\n--network=miu-ci\n--no-cache-server$/);
+  assert.match(sandbox.read('actrc'), /^--container-daemon-socket=-\n--no-cache-server(\n--container-options-policy=allow)?\n--network=miu-ci$/);
   assert.doesNotMatch(sandbox.read('files'), /actrc/);
 });
 
@@ -156,7 +157,9 @@ test('a job with services stays on the host network, said in a note, since act g
   // Without a stamp: a job with services does not need one.
   const r = await runSandboxCi(check, repo({ '.github/workflows/test.yml': wf }), { ...server({ home: sandbox.home }).env, MIU_CI_NET_STAMP: path.join(tmp, 'no-such-stamp') });
   assert.equal(r.status, 0, JSON.stringify(r));
-  assert.doesNotMatch(sandbox.read('actrc'), /--network|--no-cache-server/);
+  assert.doesNotMatch(sandbox.read('actrc'), /--network/);
+  // No cache server for it either: a job could leave a token there for the next one.
+  assert.match(sandbox.read('actrc'), /^--no-cache-server$/m);
   assert.match(r.log, /^Note: job db has services, so it ran on this server's own network, not on miu-ci/m);
 });
 
@@ -1567,7 +1570,7 @@ test('round 15: a token run\'s text is shown only when GitHub confirmed its toke
       assert.deepEqual([r.revoked, r.withheld, r.revokedAt], [false, true, undefined], name);
       assert.deepEqual(tried, [TOKEN, TOKEN, TOKEN], `${name}: three tries`);
       assert.ok(!JSON.stringify(r).includes('boom-r15'), name);
-      assert.match(fastCheckOutput(r), /could not confirm revoked/);
+      assert.match(fastCheckOutput(r), /has not confirmed revoked/);
     }
   }
 });
@@ -1595,4 +1598,87 @@ test('round 15: revokeConfirmed is true for a 204, or for a 401 on a call with t
       assert.deepEqual(calls.slice(1), answers[0] === 204 ? [] : [['GET', 'https://api.github.com/installation/repositories?per_page=1', `token ${TOKEN}`]], JSON.stringify(answers));
     }
   } finally { globalThis.fetch = real; }
+});
+
+// ---- round 16: one token at a time, and a token not confirmed revoked taints the hour
+
+// A stand-in Sandbox that stamps when sb ci run starts and ends (it takes 0.4 s).
+function stamped(sandbox, stamps, label) {
+  const sb = path.join(sandbox.home, 'sandbox/sb-src/sb');
+  fs.renameSync(sb, `${sb}.real`);
+  script(sb, `if [ "$2" = run ] && [ "$3" != --help ]; then echo "${label} start $(date +%s%3N)" >> "${stamps}"; "$0.real" "$@"; rc=$?; sleep 0.4; echo "${label} end $(date +%s%3N)" >> "${stamps}"; exit $rc; fi\nexec "$0.real" "$@"`);
+  return sandbox;
+}
+const stampsOf = (file) => Object.fromEntries(fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => { const [who, what, t] = l.split(' '); return [`${who} ${what}`, Number(t)]; }));
+const waitFor = async (ok) => { for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); assert.ok(ok(), 'waited too long'); };
+const PHP_PLAN = '{"jobs":[{"id":"php","cells":[{"matrix":{}}]}]}';
+const plainCheck = { label: 'CI', sandbox_ci: { workflow: '.github/workflows/test.yml', job: 'a' } };
+const plainRepo = () => repo({ '.github/workflows/test.yml': 'jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n' });
+const failedOut = (word) => `{"ok":false,"cells":[{"label":"a","status":"failed","exit_code":1,"output":"[t/a]   | ${word}\\n[t/a] 🏁  Job failed"}]}`;
+
+test('round 16: a token run and any other run never overlap, whichever starts first; the token run holds the lock until its revocation is confirmed', needsYaml, async () => {
+  const { dir, base } = proRepo();
+  for (const tokenFirst of [true, false]) {
+    const lockDir = fs.mkdtempSync(path.join(tmp, 'lock-'));
+    const stamps = path.join(fs.mkdtempSync(path.join(tmp, 'stamps-')), 'log');
+    fs.writeFileSync(stamps, '');
+    let minted = false;
+    const app = fakeApp();
+    const token = () => runSandboxCi(proCheck, dir, server({ home: stamped(sandboxHome({ plan: PHP_PLAN }), stamps, 'token').home, lockDir }).env, { repo: 'Acme/pro', trustedRef: base,
+      mint: async (...a) => { minted = true; return app.mint(...a); },
+      revoke: async () => { await new Promise((r) => setTimeout(r, 300)); fs.appendFileSync(stamps, `token revoked ${Date.now()}\n`); return true; } });
+    const plain = () => runSandboxCi(plainCheck, plainRepo(), server({ home: stamped(sandboxHome(), stamps, 'plain').home, lockDir }).env, { repo: 'Acme/pro', mint: app.mint, revoke: app.revoke });
+    let runs;
+    if (tokenFirst) { const t = token(); await waitFor(() => minted); runs = [t, plain()]; }
+    else { const p = plain(); await waitFor(() => fs.readFileSync(stamps, 'utf8').includes('plain start')); runs = [p, token()]; }
+    const [a, b] = await Promise.all(runs);
+    assert.deepEqual([a.status, b.status], [0, 0], JSON.stringify([a, b]));
+    const t = stampsOf(stamps);
+    if (tokenFirst) assert.ok(t['plain start'] > t['token revoked'], `the other run waits for the revocation: ${JSON.stringify(t)}`);
+    else assert.ok(t['token start'] > t['plain end'], `the token run waits for the other to end: ${JSON.stringify(t)}`);
+    assert.deepEqual(fs.readdirSync(lockDir).filter((n) => n.startsWith('live-')), [], 'confirmed: no live mark');
+  }
+});
+
+test('round 16: a token not confirmed revoked taints every run that starts within its hour, after a restart too; a confirmed one taints nothing', needsYaml, async () => {
+  const { dir, base } = proRepo();
+  const lockDir = fs.mkdtempSync(path.join(tmp, 'lock-'));
+  const before = Date.now();
+  const failed = await runSandboxCi(proCheck, dir, server({ home: sandboxHome({ plan: PHP_PLAN, stdout: failedOut('boom-token') }).home, lockDir }).env, { repo: 'Acme/pro', trustedRef: base, mint: fakeApp().mint, revoke: async () => false });
+  assert.deepEqual([failed.secrets, failed.revoked, failed.withheld], ['token', false, true]);
+  const marks = fs.readdirSync(lockDir).filter((n) => n.startsWith('live-'));
+  assert.equal(marks.length, 1, 'the live mark stays');
+  const until = Number(marks[0].split('-')[1]);
+  assert.ok(until >= before + TOKEN_LIFE_MS && until <= Date.now() + TOKEN_LIFE_MS + 3 * 60 * 1000, String(until - before));
+  // A run with no credential, after it: withheld, with the token's end kept.
+  const after = await runSandboxCi(plainCheck, plainRepo(), server({ home: sandboxHome({ stdout: failedOut('boom-later') }).home, lockDir }).env, { repo: 'Acme/pro' });
+  assert.deepEqual([after.secrets, after.status, after.withheld, after.liveTokenUntil], ['none', 1, true, until], JSON.stringify(after));
+  assert.ok(!JSON.stringify(after).includes('boom-later'));
+  assert.match(fastCheckOutput(after), /^_Not shown/);
+  // A run taken up after a restart (the lock went with the old process; the mark did not).
+  const spool = path.join(fs.mkdtempSync(path.join(tmp, 'spool-')), '0.spool');
+  fs.writeFileSync(`${spool}.out`, `miu-ci-secrets-class v3 none\nmiu-ci-started\nmiu-ci-result v2 ${failedOut('boom-adopted')}\n`);
+  fs.writeFileSync(`${spool}.err`, '');
+  const adopted = await adoptSandboxCi(plainCheck, { pid: 0, live: false, spool, sent: false, startedAt: Date.now(), lockDir });
+  assert.deepEqual([adopted.secrets, adopted.withheld, adopted.liveTokenUntil], ['none', true, until]);
+  // Once the token's hour is over, a run that starts then is not tainted.
+  assert.equal(liveTokenUntil(lockDir, until), null);
+  assert.equal(liveTokenUntil(lockDir, until - 1), until);
+  // Confirmed: the mark goes, and the next run is shown.
+  const clean = fs.mkdtempSync(path.join(tmp, 'lock-'));
+  await runSandboxCi(proCheck, dir, server({ home: sandboxHome({ plan: PHP_PLAN }).home, lockDir: clean }).env, { repo: 'Acme/pro', trustedRef: base, mint: fakeApp().mint, revoke: async () => true });
+  assert.deepEqual(fs.readdirSync(clean).filter((n) => n.startsWith('live-')), []);
+  const next = await runSandboxCi(plainCheck, plainRepo(), server({ home: sandboxHome({ stdout: failedOut('boom-shown') }).home, lockDir: clean }).env, { repo: 'Acme/pro' });
+  assert.deepEqual([next.secrets, next.withheld, next.liveTokenUntil], ['none', undefined, undefined]);
+  assert.match(next.log, /boom-shown/);
+});
+
+test('round 16: a mint that fails or gives no token leaves no live mark', needsYaml, async () => {
+  const { dir, base } = proRepo();
+  for (const mint of [async () => { throw new Error('GitHub: HTTP 500'); }, async () => ({ missing: ['Acme/pro'] })]) {
+    const lockDir = fs.mkdtempSync(path.join(tmp, 'lock-'));
+    const r = await runSandboxCi(proCheck, dir, server({ home: sandboxHome({ plan: PHP_PLAN }).home, lockDir }).env, { repo: 'Acme/pro', trustedRef: base, mint, revoke: async () => true });
+    assert.ok(r.notRun, JSON.stringify(r));
+    assert.deepEqual(fs.readdirSync(lockDir).filter((n) => n.startsWith('live-')), []);
+  }
 });

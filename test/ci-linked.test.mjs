@@ -3,7 +3,7 @@
 // and the owner's rule that Miu never runs a deploy (2026-11-18).
 // Namespace and dynamic imports, so that each test fails on its own where a
 // piece is missing rather than the whole file.
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -320,7 +320,7 @@ function server({ help = '', docker = 'exit 0', plan = '{"jobs":[{"id":"a","cell
   fs.writeFileSync(node, '#!/bin/true\n');
   return {
     bin,
-    env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_MIRRORS_CONF: path.join(tmp, 'no-keys'), MIU_CI_APPLY_LOCKS: path.join(tmp, 'no.lock'), MIU_CI_RUNNER_UID: String(process.getuid()), MIU_CI_SECRET_NAMES: names, MIU_CI_SECRET_NAMES_OWNER: SELF, MIU_CI_NODE_BIN: node, MIU_CI_NET_STAMP: stamp, MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
+    env: { ...process.env, MIU_CI_LOCK_DIR: fs.mkdtempSync(path.join(tmp, 'lock-')), HOME: home, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_MIRRORS_CONF: path.join(tmp, 'no-keys'), MIU_CI_APPLY_LOCKS: path.join(tmp, 'no.lock'), MIU_CI_RUNNER_UID: String(process.getuid()), MIU_CI_SECRET_NAMES: names, MIU_CI_SECRET_NAMES_OWNER: SELF, MIU_CI_NODE_BIN: node, MIU_CI_NET_STAMP: stamp, MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
     node,
     ran: () => fs.existsSync(path.join(home, 'workflow')),
     argv: () => fs.readFileSync(path.join(home, 'argv'), 'utf8').trim().split('\n'),
@@ -826,7 +826,8 @@ test('a job that may get Sandbox\'s own CI secrets shows status and counts only:
   const view = c.view(raw);
   assert.equal(view.jobs[0].status, 'failed');
   assert.equal(view.jobs[0].withheld, true);
-  assert.equal(c.readLog(raw.key, 0), sandboxci.WITHHELD_LOG);
+  // The note and each cell's outcome and exit code: fixed words only.
+  assert.equal(c.readLog(raw.key, 0), `${sandboxci.WITHHELD_LOG}- job 1 (failed, exit 1)\n`);
   const { ciBlock } = await cicomment();
   const comment = ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: raw }]).text;
   assert.match(comment, /❌ ci\.yml: js: failed, 1 of 2 tests failed, 1 passed\n  - Details withheld: this job may have received a credential/);
@@ -1848,7 +1849,9 @@ test('round 15: each credential of the Sandbox account that act, Docker or gh co
     ['Docker credential helpers', (s) => put(path.join(s.env.HOME, '.docker/config.json'), '{"credHelpers":{"ghcr.io":"pass"}}'), '.docker/config.json'],
     ['a Docker config that is not JSON', (s) => put(path.join(s.env.HOME, '.docker/config.json'), 'nope'), '.docker/config.json'],
     ['$DOCKER_CONFIG/config.json', (s) => { s.env.DOCKER_CONFIG = path.join(extra, 'docker'); put(path.join(extra, 'docker/config.json'), '{"auths":{"x":{}}}'); }, 'docker/config.json'],
-    ['a working gh auth token', (s) => script(path.join(s.bin, 'gh'), `[ "$1 $2" = "auth token" ] && echo ${GHS}`), 'gh auth token'],
+    ['a working gh auth token', (s) => script(path.join(s.bin, 'gh'), `[ "$1 $2" = "auth token" ] && echo ${GHS}`), 'gh auth token (exit 0)'],
+    ['a gh that hangs (the timeout\'s exit)', (s) => script(path.join(s.bin, 'gh'), 'exit 124'), 'gh auth token (exit 124)'],
+    ['a gh that would not run', (s) => script(path.join(s.bin, 'gh'), 'exit 126'), 'gh auth token (exit 126)'],
   ];
   const output = `[t/a]   | Error: ${MARK}\n[t/a] 🏁  Job failed`;
   const cells = JSON.stringify([{ label: 'a', status: 'failed', exit_code: 1, output }]);
@@ -1882,8 +1885,10 @@ test('round 15: a token run\'s text goes to Miu masked, and Miu shows it everywh
   assert.equal(out.stdout.split('\n')[0], 'miu-ci-secrets-class v3 token');
   assert.ok(out.stdout.includes(MARK), 'the worker withholds only "sandbox"');
   assert.ok(!out.stdout.includes(GHS) && !out.stderr.includes(GHS));
-  const shown = await throughMiu(sandboxci.resultOf(out, GHS, { sent: true, revokedAt: 1234 }));
-  assert.deepEqual([shown.raw.jobs[0].secrets, shown.raw.jobs[0].classV, shown.raw.jobs[0].revoked, shown.raw.jobs[0].revokedAt], ['token', 3, true, 1234]);
+  // Confirmed revoked TEXT_DELAY_MS before the dashboard's clock (1000): shown.
+  const at = 1000 - sandboxci.TEXT_DELAY_MS;
+  const shown = await throughMiu(sandboxci.resultOf(out, GHS, { sent: true, revokedAt: at }));
+  assert.deepEqual([shown.raw.jobs[0].secrets, shown.raw.jobs[0].classV, shown.raw.jobs[0].revoked, shown.raw.jobs[0].revokedAt], ['token', 3, true, at]);
   for (const [where, text] of shown.places) {
     if (where !== 'the QA run log and fast-checks.md' && where !== 'the comment') assert.ok(text.includes(MARK), `${where}: shown`);
     assert.ok(!text.includes(GHS), `${where}: masked`);
@@ -1905,4 +1910,86 @@ test('round 15: a token run taken up after a restart is withheld: the worker die
     assert.equal(miu.raw.jobs[0].revoked, false);
     for (const [where, text] of miu.places) assert.ok(!text.includes(MARK), `${cls}, ${where}: withheld`);
   }
+});
+
+// ---- round 16: the delay after a revocation, GitHub URL tokens, exit codes, outcomes
+
+// Miu's places for one job at time t (Date mocked: the dashboard's clock, the
+// comment and the fast checks all read it), and the same after a restart.
+async function miuAt(r) {
+  const dir = fs.mkdtempSync(path.join(tmp, 'ci-'));
+  const make = () => ci.createCi({ dir, now: () => Date.now(), prCiFor: () => [{ workflow: '.github/workflows/ci.yml' }], parse: (files) => files.map((f) => ({ path: f.path, doc: JSON.parse(f.text) })),
+    prepare: async () => ({ gitDir: '/bare', workflows: [{ path: '.github/workflows/ci.yml', text: JSON.stringify({ on: { workflow_dispatch: {} }, jobs: { js: ubuntu() } }) }] }),
+    runJob: async () => r });
+  const c = make();
+  c.ensure('o/r', 1, SHA); await settle(); await settle();
+  const { ciBlock } = await cicomment();
+  const at = (t, cc = c) => {
+    mock.timers.enable({ apis: ['Date'], now: t });
+    try {
+      const raw = cc.get('o/r', 1, SHA);
+      const view = cc.view(raw);
+      return { raw, view, places: [['the API', JSON.stringify(view)], ['the log endpoint', String(cc.readLog(raw.key, 0))], ['the comment', ciBlock([{ label: 'Free', repo: 'o/r', pr: 1, sha: SHA, rec: raw }]).text], ['the QA run log and fast-checks.md', r.notRun ? `not run (${sandboxci.notRunReason(r)})` : sandboxci.fastCheckOutput(r)]] };
+    } finally { mock.timers.reset(); }
+  };
+  return { at, restart: make };
+}
+
+test('round 16: a token run\'s fixed fields are shown at once, its text TEXT_DELAY_MS after the revocation, read from the record, after a restart too', needsYaml, async () => {
+  const output = `[t/a] ⭐ Run Main Unit\n[t/a]   | Error: ${MARK} ${GHS}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`;
+  const out = workerRun(server({ cells: JSON.stringify([{ label: 'a', status: 'failed', exit_code: 1, output }]) }), `miu-ci-secrets 1\nGITHUB_TOKEN=${GHS}\n`);
+  const revokedAt = Date.now();
+  const r = sandboxci.resultOf(out, GHS, { sent: true, revokedAt });
+  const miu = await miuAt(r);
+  const d = sandboxci.TEXT_DELAY_MS;
+  assert.equal(d, 5 * 60 * 1000);
+  const early = miu.at(revokedAt + d - 1);
+  assert.deepEqual([early.view.jobs[0].status, early.view.jobs[0].withheld, early.view.jobs[0].outcomes], ['failed', true, ['job 1 (failed, exit 1)']]);
+  for (const [where, text] of early.places) {
+    assert.ok(!text.includes(MARK) && !text.includes(GHS), `${where}: not yet: ${text.slice(0, 200)}`);
+  }
+  assert.match(early.places[2][1], /Details withheld/);
+  for (const m of [miu, { at: (t) => miu.at(t, miu.restart()) }]) {
+    const late = m.at(revokedAt + d);
+    assert.equal(late.view.jobs[0].withheld, undefined);
+    for (const [where, text] of late.places) {
+      assert.ok(!text.includes(GHS), `${where}: masked`);
+      if (where !== 'the comment') assert.ok(text.includes(MARK), `${where}: shown: ${text.slice(0, 200)}`);
+    }
+    assert.doesNotMatch(late.places[2][1], /Details withheld/);
+  }
+});
+
+test('round 16: a token or jwt in a GitHub URL\'s query is masked on every shown path', async () => {
+  const urls = [`https://codeload.github.com/o/r/legacy.tar.gz/refs/heads/main?token=AAB${MARK}`, `https://objects.githubusercontent.com/github-production-release-asset/1?X-Amz-Date=1&jwt=eyJ.${MARK}&k=v`, `https://github.com/o/r/archive/main.zip?TOKEN=x${MARK}#x`];
+  const output = `[t/a] ⭐ Run Main Unit\n[t/a]   | Error: ${urls.join(' ')}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`;
+  const tests = `miu-ci-tests ${JSON.stringify({ total: 1, passed: 0, failedCount: 1, failed: [{ name: 't', message: urls[0] }] })}`;
+  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 none\nmiu-ci-started\n${tests}\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', exit_code: 1, output }], miu_kept: 6000 })}\n`, stderr: '' });
+  assert.equal(r.secrets, 'none');
+  const miu = await throughMiu(r);
+  for (const [where, text] of miu.places) assert.ok(!text.includes(MARK), `${where}: ${text.slice(0, 300)}`);
+  assert.match(miu.places.find(([w]) => w === 'the log endpoint')[1], /codeload\.github\.com\/o\/r\/legacy\.tar\.gz\/refs\/heads\/main\?token=\[secret removed\]/);
+  // Not another host's.
+  assert.equal(sandboxci.maskField('https://example.com/x?token=keep'), 'https://example.com/x?token=keep');
+});
+
+test('round 16: a nonzero exit is failed, whatever "Job succeeded" line the output has (a prerequisite\'s, or one the job printed)', () => {
+  const output = '[t/prep] 🏁  Job succeeded\n[t/a] ⭐ Run Main Unit\n[t/a]   | boom';
+  for (const [cls, cell] of [['none', { label: 'a', status: 'failed', exit_code: 2, output }], ['none', { label: 'a', status: 'failed', exit_code: 1, output: `${output}\n[t/a] 🏁  Job succeeded` }], ['sandbox', { cell: 0, status: 'failed', exit_code: 1, miu_closed: ['succeeded'], miu_no_node: false, miu_timed_out: false }]]) {
+    const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 ${cls}\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [cell], miu_kept: 6000 })}\n`, stderr: '' });
+    assert.deepEqual([r.notRun, r.status, r.outcomes?.[0]?.status], [undefined, 1, 'failed'], `${cls}: ${JSON.stringify(r)}`);
+  }
+});
+
+test('round 16: a withheld job keeps each cell\'s outcome and exit code, in the API and its log', async () => {
+  const cells = [{ cell: 0, status: 'failed', exit_code: 2, miu_closed: ['failed'], miu_no_node: false, miu_timed_out: false }, { cell: 1, status: 'passed', exit_code: 0, miu_closed: ['succeeded'], miu_no_node: false, miu_timed_out: false }];
+  const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 sandbox\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ cells })}\n`, stderr: '' });
+  const miu = await throughMiu(r);
+  const job = miu.view.jobs[0];
+  assert.deepEqual([job.withheld, job.status, job.outcomes], [true, 'failed', ['job 1 (failed, exit 2)', 'job 2 (passed, exit 0)']]);
+  const logText = miu.places.find(([w]) => w === 'the log endpoint')[1];
+  assert.ok(logText.startsWith(sandboxci.WITHHELD_LOG), logText);
+  assert.match(logText, /^- job 1 \(failed, exit 2\)\n- job 2 \(passed, exit 0\)$/m);
+  // Only fixed lines come back from a record, whatever it holds.
+  assert.equal(ci.withheldJob({ ...miu.raw.jobs[0] }), true);
 });
