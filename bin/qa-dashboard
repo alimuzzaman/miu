@@ -42,6 +42,7 @@ import { execFile } from 'node:child_process';
 import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
+import { sweepFastChecks } from '../lib/fastchecks.mjs';
 import { runSandboxCi, adoptSandboxCi, sweepMirrorCopies, drainCi, lockDirOf } from '../lib/sandboxci.mjs';
 import { ensureRepo } from '../lib/worktrees.mjs';
 import { createStacks, sudoRunner, WORKER as STACK_WORKER } from '../lib/prstackctl.mjs';
@@ -710,6 +711,8 @@ function ciCommentsTick() {
   if (ciCommentsBusy || Date.now() - ciCommentsAt < 30 * 1000) return;
   ciCommentsAt = Date.now();
   ciCommentsBusy = true;
+  // QA runs' fast-check text held for a token run's hold, written in once it ends.
+  try { sweepFastChecks(lockDirOf(process.env), Date.now(), (msg) => console.log(msg)); } catch (e) { console.error('fast checks:', e.message); }
   sweepCiComments({ dir: path.join(RUNS, '.ci-comments'), lookup: ciLookup, rest: gh.rest, log: (msg) => console.log(`ci comment: ${msg}`) })
     .catch((e) => console.error('ci comment:', e.message))
     .finally(() => { ciCommentsBusy = false; });

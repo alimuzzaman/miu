@@ -1066,20 +1066,25 @@ def no_node(c):
         return not any(ANY_FAILURE.match(l) for l in after) and any(
             (e := JOB_FAILED.match(l)) is not None and e.group(1) == start.group(1) for l in after)
     return False
-# Every step of the job act ran last passed, by the step lines of act, the
-# job closed as succeeded, and no step of any job failed: a nonzero exit is
-# then the teardown of the runner (lib/sandboxci.mjs cleanupIn, the same).
+# A nonzero exit from the teardown of the runner, by positive evidence only:
+# the "[job] Error while stop job container:" line act itself writes, from the job act
+# ran last, which then closed as succeeded with every step passed; no job
+# closed as failed and no step failed (lib/sandboxci.mjs cleanupIn, the same).
 STEP_START = re.compile(P + r"⭐\s+Run (.*?)\s*$")
 STEP_OK = re.compile(P + r"✅\s+Success - (.*?)(?:\s+\[[^\]\n]*\])?\s*$")
 JOB_END = re.compile(P + r"🏁\s+Job (succeeded|failed)\s*$")
+TEARDOWN = re.compile(P + r"Error while stop job container: ")
 def cleanup(c):
     ls = c.split("\n")
-    if any(ANY_FAILURE.match(l) for l in ls):
+    ends = [(i, m) for i, m in ((i, JOB_END.match(l)) for i, l in enumerate(ls)) if m]
+    if any(ANY_FAILURE.match(l) for l in ls) or any(m.group(2) == "failed" for _, m in ends):
         return False
-    ends = [m for m in (JOB_END.match(l) for l in ls) if m]
-    if not ends or ends[-1].group(2) != "succeeded":
+    if not ends:
         return False
-    job = ends[-1].group(1)
+    end_at, end = ends[-1]
+    job = end.group(1)
+    if not any((t := TEARDOWN.match(l)) is not None and t.group(1) == job for l in ls[:end_at]):
+        return False
     started = [m.group(2) for m in (STEP_START.match(l) for l in ls) if m and m.group(1) == job]
     ok = [m.group(2) for m in (STEP_OK.match(l) for l in ls) if m and m.group(1) == job]
     return len(started) > 0 and started == ok

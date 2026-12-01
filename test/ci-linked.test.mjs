@@ -2005,9 +2005,10 @@ test('round 16: a withheld job keeps each cell\'s outcome and exit code, in the 
 
 // ---- round 17: runner errors, held comments and fast checks, signed links
 
-test('round 17: a nonzero exit after every step of the job passed is a runner error (cleanup), kept with its exit; a step that failed stays failed', needsYaml, async () => {
+test('a nonzero exit is a runner error (cleanup) only with act\'s own teardown error after every step of the job passed; anything else stays failed', needsYaml, async () => {
   const P = '[t/a]';
-  const clean = [`${P} ⭐ Run Set up job`, `${P}   ✅  Success - Set up job`, `${P} ⭐ Run Main Unit`, `${P}   | ok ${MARK}`, `${P}   ✅  Success - Main Unit [1s]`, `${P} ⭐ Run Complete job`, `${P}   ✅  Success - Complete job`, `${P} 🏁  Job succeeded`].join('\n');
+  const clean = [`${P} ⭐ Run Set up job`, `${P}   ✅  Success - Set up job`, `${P} ⭐ Run Main Unit`, `${P}   | ok ${MARK}`, `${P}   ✅  Success - Main Unit [1s]`, `${P} ⭐ Run Complete job`, `${P} Cleaning up container for job a`, `${P} Error while stop job container: Error response from daemon: removal of container x is already in progress`, `${P}   ✅  Success - Complete job`, `${P} 🏁  Job succeeded`].join('\n');
+  const TEARDOWN = `\n${P} Error while stop job container: Error response from daemon: removal of container x is already in progress`;
   const res = (cls, cell) => sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 ${cls}\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [cell], miu_kept: 6000 })}\n`, stderr: '' });
   const r = res('none', { label: 'a', status: 'failed', exit_code: 1, output: `${clean}\ntime="2026-12-01T00:00:00Z" level=error msg="failed to remove container: Error response from daemon"` });
   assert.match(r.notRun, /^a: runner error \(cleanup\): every step of the job passed, then act exited 1 while it cleaned up; not the pull request's failure$/);
@@ -2019,6 +2020,11 @@ test('round 17: a nonzero exit after every step of the job passed is a runner er
     ['a step with no result of its own', clean.replace(`\n${P}   ✅  Success - Main Unit [1s]`, '')],
     ['a needed job that failed', `[t/prep] ⭐ Run Main x\n[t/prep]   ❌  Failure - Main x [1s]\n${clean}`],
     ['a job that closed as failed', clean.replace('Job succeeded', 'Job failed')],
+    // A prerequisite closes as failed with no failed step of its own, then a parallel job succeeds.
+    ['a prerequisite that failed, then a parallel job that passed', `[t/prep] ⭐ Run Main x\n[t/prep]   ✅  Success - Main x [1s]\n[t/prep] 🏁  Job failed\n${clean}`],
+    ['no teardown error from act', clean.replace(TEARDOWN, '')],
+    ['the teardown words printed by a step', clean.replace(TEARDOWN, `\n${P}   | [t/a] Error while stop job container: x`)],
+    ['another job\'s teardown error', clean.replace(TEARDOWN, '\n[t/b] Error while stop job container: x')],
   ]) {
     const f = res('none', { label: 'a', status: 'failed', exit_code: 1, output });
     assert.deepEqual([f.status, f.notRun, f.outcomes[0].status], [1, undefined, 'failed'], name);
@@ -2061,24 +2067,46 @@ test('round 17: a comment posted while a token run\'s text is held stays pending
   assert.match(bodies.get(11), new RegExp(`adds up ${MARK}`));
   assert.doesNotMatch(bodies.get(11), /held until/);
   assert.deepEqual(fs.readdirSync(dir), [], 'done');
+  // An edit that fails after the release keeps the release as the basis of the give-up time.
+  bodies.set(11, putCiBlock('## Free verdict\n\n<sub>Tested by Miu</sub>', first.text));
+  let down = true;
+  const flaky = async (method, p, opts) => { if (method === 'PATCH' && down) throw new Error('HTTP 502'); return rest(method, p, opts); };
+  savePending(dir, 'run-2', { members, text: first.text, releaseAt: first.releaseAt, comments: [{ repo: 'o/r', id: 11, fallback: false }], now: release - 3 * CI_WAIT_MS });
+  assert.equal(await sweepCiComments({ dir, lookup, rest: flaky, collaborator: () => null, now: release + 1000 }), 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'run-2.json'), 'utf8')).releaseAt, release, 'kept after a failed edit');
+  down = false;
+  assert.equal(await sweepCiComments({ dir, lookup, rest: flaky, collaborator: () => null, now: release + CI_WAIT_MS }), 1, 'tried again, not given up');
+  assert.match(bodies.get(11), new RegExp(`adds up ${MARK}`));
+  assert.deepEqual(fs.readdirSync(dir), []);
 });
 
-test('round 17: fast checks show a held token run\'s fixed fields at once and its text once its time comes', async () => {
+test('fast checks: a held token run shows fixed fields at once, and the dashboard writes its text in after the QA run ended', async () => {
+  const { holdFastChecks, sweepFastChecks } = await import('../lib/fastchecks.mjs');
   let clock = 1_000_000;
-  let timer = null;
-  const files = {};
-  const fc = createFastChecks({ checks: [{ label: 'CI', sandbox_ci: { workflow: '.github/workflows/ci.yml', job: 'a' } }], write: (n, t) => { files[n] = t; }, log: () => {}, now: () => clock, later: (fn, ms) => { timer = { fn, ms }; } });
+  const ctx = path.join(fs.mkdtempSync(path.join(tmp, 'run-')), 'context');
+  fs.mkdirSync(ctx);
+  const file = path.join(ctx, 'fast-checks.md');
+  const data = fs.mkdtempSync(path.join(tmp, 'data-'));
+  const fc = createFastChecks({ checks: [{ label: 'CI', sandbox_ci: { workflow: '.github/workflows/ci.yml', job: 'a' } }], write: (n, t) => fs.writeFileSync(path.join(ctx, n), t), log: () => {}, now: () => clock, hold: (text, at) => holdFastChecks(data, file, text, at) });
   const output = `[t/a] ⭐ Run Main Unit\n[t/a]   | Error: ${MARK}\n[t/a]   ❌  Failure - Main Unit [1s]\n[t/a] 🏁  Job failed`;
   const r = sandboxci.resultOf({ stdout: `miu-ci-secrets-class v3 token\nmiu-ci-started\nmiu-ci-result v2 ${JSON.stringify({ ok: false, cells: [{ label: 'a', status: 'failed', exit_code: 1, output }], miu_kept: 6000 })}\n`, stderr: '' }, null, { sent: true, revokedAt: clock });
   await fc.runAll({ prDir: '/pr', run: async () => r });
   fc.flush(true);
-  assert.ok(!files['fast-checks.md'].includes(MARK));
-  assert.match(files['fast-checks.md'], /- CI: FAILED \(exit 1\)[\s\S]*Not shown[\s\S]*- job 1 \(failed, exit 1\)/);
-  assert.ok(timer && timer.ms >= sandboxci.TEXT_DELAY_MS, JSON.stringify(timer));
-  clock += sandboxci.TEXT_DELAY_MS;
-  timer.fn();
-  assert.match(files['fast-checks.md'], new RegExp(MARK));
-  assert.doesNotMatch(files['fast-checks.md'], /Still running/, 'refreshed as the file stood');
+  // The QA run ends here: nothing of it is left running.
+  const shown = () => fs.readFileSync(file, 'utf8');
+  assert.ok(!shown().includes(MARK));
+  assert.match(shown(), /- CI: FAILED \(exit 1\)[\s\S]*Not shown[\s\S]*- job 1 \(failed, exit 1\)/);
+  assert.equal(sweepFastChecks(data, clock + sandboxci.TEXT_DELAY_MS - 1), 0);
+  assert.ok(!shown().includes(MARK), 'not before its time');
+  assert.equal(sweepFastChecks(data, clock + sandboxci.TEXT_DELAY_MS), 1);
+  assert.match(shown(), new RegExp(MARK));
+  assert.doesNotMatch(shown(), /Still running|Not shown/);
+  assert.deepEqual(fs.readdirSync(path.join(data, 'fast-held')), [], 'done');
+  // A run whose text is shown at once keeps nothing; one gone writes nothing anywhere.
+  holdFastChecks(data, path.join(tmp, 'gone', 'context', 'fast-checks.md'), 'x', 0);
+  holdFastChecks(data, path.join(tmp, 'elsewhere.md'), 'x', 0);
+  assert.equal(sweepFastChecks(data, clock), 0);
+  assert.deepEqual([fs.readdirSync(path.join(data, 'fast-held')), fs.existsSync(path.join(tmp, 'elsewhere.md'))], [[], false]);
 });
 
 test('round 17: the signing values of an object store\'s URL are masked on every shown path, the fragment left alone', async () => {
@@ -2093,4 +2121,7 @@ test('round 17: the signing values of an object store\'s URL are masked on every
   // A host normalised before it is matched; another host's token= is its own business.
   assert.equal(sandboxci.maskField('https://CodeLoad.GitHub.com./o/r?Token=abc'), 'https://CodeLoad.GitHub.com./o/r?Token=[secret removed]');
   assert.equal(sandboxci.maskField('https://example.com/x?token=keep#token=keep'), 'https://example.com/x?token=keep#token=keep');
+  // The fragment is found first: a ? inside it is no query.
+  assert.equal(sandboxci.maskField('https://x.example/a#f?sig=keep&se=keep'), 'https://x.example/a#f?sig=keep&se=keep');
+  assert.equal(sandboxci.maskField('https://x.example/a?sig=gone#sig=keep'), 'https://x.example/a?sig=[secret removed]#sig=keep');
 });

@@ -1727,7 +1727,14 @@ test('live marks fail closed: a mark too far ahead of its writing, a clock behin
   fs.writeFileSync(path.join(behind, 'live-bb.json'), JSON.stringify({ written: now + 3600e3, until: now + 3700e3 }));
   assert.equal(liveTokenUntil(behind, now + 7200e3, null, now), Number.MAX_SAFE_INTEGER, 'the clock reads earlier than its writing');
   put('not json');
-  assert.equal(liveTokenUntil(dir, now), Number.MAX_SAFE_INTEGER);
+  // Held for good, the file named for whoever removes it, and the marks past it still pruned.
+  fs.writeFileSync(path.join(dir, 'live-ee.json'), JSON.stringify({ written: now - 50 * 3600e3, until: now - 49 * 3600e3 }));
+  const said = [];
+  const err = console.error;
+  console.error = (m) => said.push(String(m));
+  try { assert.equal(liveTokenUntil(dir, now), Number.MAX_SAFE_INTEGER); } finally { console.error = err; }
+  assert.ok(!fs.existsSync(path.join(dir, 'live-ee.json')), 'a mark a day past its end goes, after an unreadable one too');
+  assert.ok(said.some((m) => m.includes(dir) && /live-[0-9a-f]+\.json cannot be read/.test(m)), said.join('\n'));
   assert.equal(liveTokenUntil(path.join(dir, 'no-such-folder'), now), Number.MAX_SAFE_INTEGER);
 });
 

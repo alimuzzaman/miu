@@ -39,8 +39,8 @@ import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../li
 import { sudoRunner } from '../lib/prstackctl.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
-import { runSandboxCi } from '../lib/sandboxci.mjs';
-import { createFastChecks } from '../lib/fastchecks.mjs';
+import { runSandboxCi, lockDirOf } from '../lib/sandboxci.mjs';
+import { createFastChecks, holdFastChecks } from '../lib/fastchecks.mjs';
 import { readCiRecord } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
@@ -643,7 +643,9 @@ const checkSlot = (label) => {
   ensureDeps(dir, { env: depsEnv, fallbackEnv: depsFallback });
   return dir;
 };
-const fast = createFastChecks({ checks: profile.fast_checks ?? [], write, log });
+// A Sandbox CI check's held text is kept in Miu's data folder, and the
+// dashboard writes it in once its time comes (lib/fastchecks.mjs), also after this run ended.
+const fast = createFastChecks({ checks: profile.fast_checks ?? [], write, log, hold: (text, at) => { try { holdFastChecks(lockDirOf(process.env), path.join(ctx, 'fast-checks.md'), text, at); } catch (e) { log(`fast checks: could not keep the held text: ${e.message}`); } } });
 const runCmd = (cmd, dir) => new Promise((resolve) => {
   const tmp = checkEnv({ ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: freeDirFor(dir, srcs) });
   // Its own process group: at the limit the whole check goes (composer's
