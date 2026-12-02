@@ -96,3 +96,25 @@ test('a session that could not be ended stays listed (names only), and the next 
   assert.deepEqual(tried, ['pr-hub-7']);
   assert.equal(fs.existsSync(path.join(runDir, 'private')), false);
 });
+
+test('an unreadable evidence staging folder preserves the retry for a WordPress session', (t) => {
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-wpsession-'));
+  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  const priv = path.join(runDir, 'private');
+  const stage = path.join(runDir, 'evidence', '.staging');
+  fs.mkdirSync(priv);
+  fs.mkdirSync(stage, { recursive: true });
+  fs.writeFileSync(path.join(priv, 'wp-sessions.json'), JSON.stringify(['pr-hub-7']));
+  fs.writeFileSync(path.join(priv, 'wp-pr-hub-7.json'), '{"cookies":[]}');
+  const remove = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (p, opts) => {
+    if (p === stage) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return remove(p, opts);
+  });
+  assert.deepEqual(dropSessions(runDir, { endWp: () => false }), ['pr-hub-7']);
+  assert.deepEqual(fs.readdirSync(priv), ['wp-sessions.json']);
+  const tried = [];
+  assert.deepEqual(dropSessions(runDir, { endWp: (stack) => { tried.push(stack); return true; } }), []);
+  assert.deepEqual(tried, ['pr-hub-7']);
+  assert.equal(fs.existsSync(priv), false);
+});

@@ -15,8 +15,9 @@ test('license activation is disabled by default and skips with missing setup', a
 });
 
 test('the optional worker submits one fresh, matched code and returns only status', async () => {
-  const calls = [];
+  const calls = [], stages = [];
   const result = await prepareQaLicense(args, {
+    onStage: (stage) => stages.push(stage),
     helperReady: () => true,
     helper: async (request) => {
       calls.push(request);
@@ -33,6 +34,7 @@ test('the optional worker submits one fresh, matched code and returns only statu
     }),
   });
   assert.equal(result, 'active');
+  assert.deepEqual(stages, ['activation_request', 'mailbox_lookup', 'otp_submission']);
   assert.deepEqual(calls, [
     { action: 'start', target },
     { action: 'submit', target, reference: challenge.reference, otp: '123456' },

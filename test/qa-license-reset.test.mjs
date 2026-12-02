@@ -31,6 +31,17 @@ test('an unsuccessful activation leaves a clean site and a non-blocking status',
   assert.equal(resets, 2);
 });
 
+test('a failed licensed reset says which stage it reached without the error text', async () => {
+  const result = await resetLicensedSite('cache', 'pr', async () => site, {
+    permits: () => true, connection,
+    activate: async (_, { onStage }) => {
+      onStage('mailbox_lookup');
+      throw new Error('private error detail');
+    },
+  });
+  assert.deepEqual(result, { ...site, license: 'unavailable', license_stage: 'mailbox_lookup' });
+});
+
 test('an exact site and the live run lock are required, and cleanup revokes the grant', { skip: process.platform !== 'linux' }, async (t) => {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-licensed-reset-'));
   t.after(() => fs.rmSync(cache, { recursive: true, force: true }));
