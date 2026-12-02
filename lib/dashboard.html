@@ -835,7 +835,7 @@ function queueBar(v) {
   const waiting = c.queue.filter((q) => q.waits === 'manual').length;
   const text = c.paused ? 'Paused' + (c.pausedBy ? ' by ' + c.pausedBy : '') + (c.pausedAt ? ', ' + ago(Date.parse(c.pausedAt)) : '') + '. Nothing new starts, tests or CI; what is running goes on. Resume picks up the line where it is.'
     : c.mode === 'manual' ? 'Manual: Miu lines up new pull requests and new commits' + (waiting ? ' (' + waiting + ' waiting)' : '') + ', and runs only the ones you start. Tick pull requests to start them.'
-    : 'Auto: new pull requests and new commits are tested on their own, one at a time, with their CI.';
+    : 'Auto: new pull requests and new commits are tested on their own, one at a time.';
   return '<div class="qbar' + (c.paused ? ' paused' : '') + '" aria-label="Queue controls"><span class="seg" role="group" aria-label="Testing mode">' +
     [['auto', 'Auto'], ['manual', 'Manual']].map(([m, l]) => '<button data-qmode="' + m + '" class="' + (c.mode === m ? 'on' : '') + '" aria-pressed="' + (c.mode === m) + '"' + (ui.admin === false ? ' disabled' : '') + ' title="' + (ui.admin === false ? 'Only an admin can switch between auto and manual' : m === 'auto' ? 'Test new pull requests and commits on their own' : 'Line them up; test only what a person starts') + '">' + l + '</button>').join('') + '</span>' +
     '<button class="btn" data-qpause="' + (c.paused ? '0' : '1') + '" title="' + (c.paused ? 'Let the queue start tests and CI again' : 'Start nothing new until resumed; what is running goes on') + '">' + (c.paused ? 'Resume' : 'Pause') + '</button>' +
@@ -845,7 +845,7 @@ function queueBar(v) {
 function selBar(v) {
   const keys = [...ui.sel].filter((k) => v.prs.some((p) => p.repo + '#' + p.number === k));
   if (!keys.length) return '';
-  return '<div class="selbar" role="region" aria-label="Selected pull requests"><b>' + keys.length + ' selected</b><span class="muted">' + (v.control?.paused ? 'The queue is paused: they go first and start when you resume.' : 'They go first in the line, with their CI.') + '</span><span class="sp"></span>' +
+  return '<div class="selbar" role="region" aria-label="Selected pull requests"><b>' + keys.length + ' selected</b><span class="muted">' + (v.control?.paused ? 'The queue is paused: they go first and start when you resume.' : 'They go first in the line.') + '</span><span class="sp"></span>' +
     '<button class="btn" data-startsel data-full="1" title="Test every claim again, not only what changed">Full test</button><button class="btn primary" data-startsel>Start now</button><button class="linkbtn" data-selclear>Clear</button></div>';
 }
 const CI_WORD = { passed: 'CI passed', failed: 'CI failed', running: 'CI running', queued: 'CI queued', not_run: 'CI not run', none: 'No PR CI', no_jobs: 'No CI job to run', detecting: 'Reading CI' };
@@ -1707,7 +1707,7 @@ function prRow(p) {
     const wait = { paused: ['Queued, paused', 'starts when the queue resumes'], held: ['Held', 'kept in the line; release it to run'], manual: ['Waiting for you', 'manual mode: start it to test'] }[p.waits];
     lab = '<span class="v ' + (wait ? 'waiting' : 'queued') + '">' + (wait ? wait[0] : 'Queued') + (full ? ', full test' : '') + '</span><small>' + (wait ? wait[1] + (pos ? ', ' + pos + ' of ' + n : '') : pos ? (pos === 1 ? 'next' : pos + ' of ' + n) : '') + '</small>';
     // One quiet menu for the line: start it, hold it, move it, or take it out.
-    action = (p.waits === 'manual' || p.waits === 'held' ? '<button class="btn primary" data-startone="' + id + '" title="Start this test now, with its CI">Start</button>' : '') + queueMenu(id, pos, n, p.waits);
+    action = (p.waits === 'manual' || p.waits === 'held' ? '<button class="btn primary" data-startone="' + id + '" title="Start this test now">Start</button>' : '') + queueMenu(id, pos, n, p.waits);
   }
   else if (p.state === 'stale') { lab = '<span class="v stale">New commits</span><small>last test: ' + esc(run.verdict ? VERDICT[run.verdict] : stateOf(run)) + '</small>'; action = (run.verdict && !['inconclusive', 'no_result'].includes(run.verdict) ? '<button class="btn" data-test="' + id + '" data-full="1" title="Test every claim again, not only what changed">Full test</button><button class="btn primary" data-test="' + id + '" title="Test what changed since the last round, plus regressions">Test changes</button>' : '<button class="btn primary" data-test="' + id + '">Test</button>'); }
   else if (p.state === 'tested_by_person') { const r = p.qa.lastPerson; lab = '<span class="v ' + esc(r.verdict) + '">' + esc(r.kind === 'label' ? (r.verdict === 'ok' ? 'Ready for merge' : 'Reported bugs') : (VERDICT[r.verdict] || 'Tested')) + '</span><small>by ' + esc(r.by) + ', ' + ago(Date.parse(r.at)) + (r.url ? ' · <a href="' + esc(r.url) + '" target="_blank" rel="noopener" data-ext>report</a>' : r.kind === 'label' ? ' · label' : '') + '</small>'; action = '<button class="btn" data-test="' + id + '" title="Miu tests it as well">Test with Miu</button>'; }
@@ -2023,7 +2023,7 @@ function ciTab(d) {
   const key = esc(c.repo) + '#' + c.pr;
   const again = c.state !== 'detecting' && !(c.jobs || []).some((j) => j.status === 'running') ? '<button class="btn" data-ci-run="' + key + '" title="Read the base branch\'s workflows again and run them on the pull request\'s head in Miu\'s Sandbox CI">' + (c.state === 'not_started' ? 'Run CI' : 'Run CI again') + '</button>' : '';
   const s = c.summary;
-  const line = { not_started: 'CI has not started for this commit. It starts when Miu tests the pull request, or now with Run CI.', detecting: 'Reading the workflows…', none: 'No PR CI in this repo. ' + (c.reason || ''), not_run: 'CI did not run: ' + (c.reason || 'unknown reason') }[c.state]
+  const line = { not_started: 'CI has not started for this commit. Use Run CI or comment /miu ci on the pull request.', detecting: 'Reading the workflows…', none: 'No PR CI in this repo. ' + (c.reason || ''), not_run: 'CI did not run: ' + (c.reason || 'unknown reason') }[c.state]
     || (s.state === 'no_jobs' ? 'No CI job runs here for this pull request: each one says why below.'
       : s.passed + ' of ' + s.total + ' passed' + (s.failed ? ', ' + s.failed + ' failed' : '') + (s.running ? ', ' + s.running + ' running' : '') + (s.queued ? ', ' + s.queued + ' queued' + (c.paused ? ' (the queue is paused)' : '') : '') + (s.not_run ? ', ' + s.not_run + ' not run' : '') + '.');
   const at = (c.sha || '').slice(0, 7);

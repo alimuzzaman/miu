@@ -42,8 +42,8 @@ import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../li
 import { sudoRunner } from '../lib/prstackctl.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
-import { runSandboxCi, lockDirOf } from '../lib/sandboxci.mjs';
-import { createFastChecks, holdFastChecks } from '../lib/fastchecks.mjs';
+import { lockDirOf } from '../lib/sandboxci.mjs';
+import { createFastChecks, holdFastChecks, runFastCommand } from '../lib/fastchecks.mjs';
 import { readCiRecord, readCiRecords } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, ciInProgress, exactCi, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, jobs, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
@@ -676,27 +676,11 @@ const checkSlot = (label) => {
 // A Sandbox CI check's held text is kept in Miu's data folder, and the
 // dashboard writes it in once its time comes (lib/fastchecks.mjs), also after this run ended.
 const fast = createFastChecks({ checks: profile.fast_checks ?? [], write, log, hold: (text, at) => { try { holdFastChecks(lockDirOf(process.env), path.join(ctx, 'fast-checks.md'), text, at); } catch (e) { log(`fast checks: could not keep the held text: ${e.message}`); } } });
-const runCmd = (cmd, dir) => new Promise((resolve) => {
+const runCmd = async (check, dir) => {
   const tmp = checkEnv({ ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: freeDirFor(dir, srcs) });
-  // Its own process group: at the limit the whole check goes (composer's
-  // phpunit too, which no longer stops itself at 300 s), and a process left
-  // holding the output cannot keep the check open.
-  const child = spawn('bash', ['-c', cmd], { cwd: dir, env: tmp.env, detached: true });
-  let out = '', done = false;
-  const finish = (r) => { if (done) return; done = true; clearTimeout(timer); clearTimeout(hard); tmp.done(); resolve(r); };
-  const group = (sig) => { try { process.kill(-child.pid, sig); } catch { /* gone */ } };
-  child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { out += d; });
-  let hard = null;
-  const timer = setTimeout(() => {
-    group('SIGTERM');
-    hard = setTimeout(() => { group('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); finish({ status: 124, out: `${out}\nstopped after 20 minutes` }); }, 10000);
-  }, 20 * 60 * 1000);
-  child.on('close', (status) => finish({ status, out }));
-  child.on('error', (e) => finish({ status: -1, out: String(e) }));
-});
-// A sandbox_ci check runs the PR's own workflow; the server's CI secrets it may
-// name are those the base branch's (the dev checkout's) workflows name.
-const runCheck = (c, dir) => (c.sandbox_ci ? runSandboxCi(c, dir, envVars, { repo, secretsFrom: slotInfo[devLabel]?.sha ?? null }) : runCmd(c.cmd, dir));
+  try { return await runFastCommand(check, dir, tmp.env); }
+  finally { tmp.done(); }
+};
 async function runFastChecks() {
   fast.flush(false);
   let prSrc = null;
@@ -704,9 +688,8 @@ async function runFastChecks() {
   await fast.runAll({
     prDir: prSrc,
     devDir: slotInfo[devLabel] ? () => checkSlot(devLabel) : null,
-    // Like GitHub: a fork's or Dependabot's pull request gets none of the server's CI secrets, so its workflow does not run here.
-    skip: (c) => (mode !== 'full' || !touches(c.when) ? 'diff does not touch it' : c.sandbox_ci && (String(prData.headRepo ?? '').toLowerCase() !== repo.toLowerCase() || prData.author?.login === 'dependabot[bot]') ? 'a pull request from a fork or from Dependabot does not get the server\'s CI secrets' : null),
-    run: runCheck,
+    skip: (c) => c.sandbox_ci ? 'CI runs only by request' : mode !== 'full' || !touches(c.when) ? 'diff does not touch it' : null,
+    run: runCmd,
   });
   const fastLines = fast.lines;
   // A fresh build that changes the committed bundle means the PR ships stale assets.

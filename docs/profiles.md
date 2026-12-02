@@ -46,42 +46,26 @@ The quickest way to get one: on the dashboard's **GitHub** page, press **Make a 
 | `not_in_ci` | Optional. Things the QA machine cannot cover. The report lists them as not covered. |
 | `stack` | Optional, for `role: "app"`. `{ "kind": "full" }` tests the pull request on its own test stack on the Sandbox server, `pr-hub-<n>` (a whole Hub with its admin console, renderer and a WordPress site), instead of Hubs on the QA machine. The "before" is `pr-hub-base`, one more stack that follows `dev` everywhere and is kept for good: it holds one of the 10 test-stack slots, so 9 are left for pull requests. A Free or Pro pull request that names the Hub pull request shares its stack. Miu signs its agent in to both: the seeded QA account on the app, and staff on the admin console when the pull request touches the profile's `admin` area (the Hub mails only a few staff sign-in links an hour). A profile with no `admin` area signs in to the console every time. Needs test stacks on in Settings. |
 
-## A CI workflow as a fast check
+A local command gets 1200 seconds by default. Set `timeout_seconds` on its
+fast check to an integer from 1 to 3600. If the PR check times out, Miu reports
+no result and skips the base-branch comparison. A command that exits with a
+failure still runs on the base branch for comparison.
 
-A fast check can run one of the repository's GitHub Actions workflows instead of a command. Miu runs it with Sandbox on its own server, so the server has to be set up first ([install.md](install.md#ci-workflows-through-sandbox)).
+## Run CI on request
 
-```json
-{
-  "label": "CI",
-  "when": "\\.php$",
-  "sandbox_ci": {
-    "workflow": ".github/workflows/test.yml",
-    "job": "phpunit",
-    "matrix": { "php": "8.3" },
-    "timeout_minutes": 30
-  }
-}
-```
+Comment `/miu ci` on an open pull request, choose **Run CI** in the dashboard,
+or run `miu-queue ci owner/repo#12 --again` on Miu's server. The comment uses
+the same team permission as `/miu test` and requires PR commands to be enabled.
+QA runs still run their local fast checks. For workflow jobs, use `pr_ci`
+instead of the old `sandbox_ci` fast-check entries.
 
-| Field | Meaning |
-|---|---|
-| `workflow` | The workflow file, directly in `.github/workflows`. Required. |
-| `job` | The job id to run. Required. |
-| `matrix` | The matrix values to run, when the job has a matrix. They must pick out exactly one combination; add one fast check for each combination you want. |
-| `event` | The GitHub event the run simulates. The default is `pull_request`. |
-| `timeout_minutes` | The time limit, 1 to 240. The default is 30. |
+Miu reads `.github/workflows` from the pull request's head, as GitHub does, so a pull request that edits its CI runs the edited jobs. The worker gets a commit of Miu's own: the pull request's tree, with the profile's sibling shipped in it. The worker never uses an `.actrc`, and drops a symbolic link at `.env`, `.vars`, `.input` or `.secrets`. A pull request chooses its jobs, not what holds them in: the worker's rules below, no Docker socket, the `runner` user and the memory and CPU caps apply to any workflow. What a job may reach comes from the tip of the profile's `base_branch`: the repositories in its token, and the CI secrets it may name (a workflow that names a secret that job on that branch does not name is not run, nor one the server's `/etc/miu/ci-secret-names` does not list for the repository). By default, each workflow that would run on GitHub for this pull request adds its jobs, one for each matrix combination. That means one triggered by `pull_request`, with its `types`, `branches` and `paths` filters applied. Failing that, one triggered by `push` with no branch or tag filter. A push to named branches or tags is a release or deploy, so it is not run. A job those rules refuse is listed as "not run here", with the reason, and is not run.
 
-The result goes in the same place as the other fast checks, and a failure is run again on the base branch. These are reported as "not run", never as a failure of the pull request: Sandbox not set up, a job that could not start or ran out of time, and a workflow that names a CI secret the base branch's same job does not name, or that the server's list (`/etc/miu/ci-secret-names`) does not give the repository. The check runs the pull request's own workflow, edited or not; what holds a job in (below) applies to whatever it says. Steps that look like a deploy or a publish are skipped. A workflow is refused, and reported as not run, if the job (or a job it needs) does not name `ubuntu-latest` or `ubuntu-22.04` in `runs-on` directly, or if its job containers or services mount folders, set Docker options other than `--health-*`, or call a reusable workflow, if the job needs another job and either one has an `if`, or if `.github` holds a symbolic link. The workflow runs on its own: Miu does not start a Sandbox WordPress site for it, because that would run the repository's own Docker setup with the server's Docker access.
-
-## CI on every pull request
-
-With Sandbox set up on the server, every pull request Miu tests also gets its CI, without a profile entry. Miu reads `.github/workflows` from the pull request's head, as GitHub does, so a pull request that edits its CI runs the edited jobs. The worker gets a commit of Miu's own: the pull request's tree, with the profile's sibling shipped in it. The worker never uses an `.actrc`, and drops a symbolic link at `.env`, `.vars`, `.input` or `.secrets`. A pull request chooses its jobs, not what holds them in: the worker's rules below, no Docker socket, the `runner` user and the memory and CPU caps apply to any workflow. What a job may reach comes from the tip of the profile's `base_branch`: the repositories in its token, and the CI secrets it may name (a workflow that names a secret that job on that branch does not name is not run, nor one the server's `/etc/miu/ci-secret-names` does not list for the repository). By default, each workflow that would run on GitHub for this pull request adds its jobs, one for each matrix combination. That means one triggered by `pull_request`, with its `types`, `branches` and `paths` filters applied. Failing that, one triggered by `push` with no branch or tag filter. A push to named branches or tags is a release or deploy, so it is not run. Each job runs with the same worker and the same rules as a `sandbox_ci` fast check. A job those rules refuse is listed as "not run here", with the reason, and is not run. A job that a `sandbox_ci` fast check already covers is not run twice: its result is under the repo's test suites.
-
-CI starts when the pull request's test starts, or as soon as it is queued in auto mode. It runs beside the QA run and beside the CI of other pull requests. Two jobs run at a time by default; set `ciParallel` (1 to 8) in `runs/.config.json` to change that. The worker on the server keeps its own memory and CPU caps (`miu-ci.slice`, at a low CPU weight so the server's sites come first). A busy CPU never holds a job back: a job starts when it gets one of the worker's two slots and the server has 4 GB of memory free (the job's 2 GB plus 2 GB to spare). When the server has no room, a job waits in the line and tries again every minute, for up to two hours. Some pull requests get no CI here, and their CI runs only on GitHub. A pull request from a fork or from Dependabot is one: like GitHub, Miu does not run that code with the server's CI secrets, and the same goes for a `sandbox_ci` fast check. A workflow the worker would refuse as a whole is listed as not run. A job that another job needs runs as part of that job. A job whose own `if:` leaves it out is shown as not run here. A matrix value written as an unquoted whole number with a decimal point, such as `8.0`, cannot be picked out by Sandbox CI: write `"8.0"` to run it here. The run page's **CI** tab shows each job: its status, how long it took and its log. Secrets Miu knows are taken out of the log. Nothing is triggered on GitHub Actions. The tab links to GitHub's own checks, read only. When no workflow is for pull requests (only release, deploy or manual ones), the tab says "No PR CI in this repo". When workflows are for pull requests but their path or branch filters leave this one out, each says so.
+Two jobs run at a time by default; set `ciParallel` (1 to 8) in `runs/.config.json` to change that. The worker on the server keeps its own memory and CPU caps (`miu-ci.slice`, at a low CPU weight so the server's sites come first). A busy CPU never holds a job back: a job starts when it gets one of the worker's two slots and the server has 4 GB of memory free (the job's 2 GB plus 2 GB to spare). When the server has no room, a job waits in the line and tries again every minute, for up to two hours. Some pull requests get no CI here, and their CI runs only on GitHub. A pull request from a fork or from Dependabot is one: like GitHub, Miu does not run that code with the server's CI secrets. A workflow the worker would refuse as a whole is listed as not run. A job that another job needs runs as part of that job. A job whose own `if:` leaves it out is shown as not run here. A matrix value written as an unquoted whole number with a decimal point, such as `8.0`, cannot be picked out by Sandbox CI: write `"8.0"` to run it here. The run page's **CI** tab shows each job: its status, how long it took and its log. Secrets Miu knows are taken out of the log. Nothing is triggered on GitHub Actions. The tab links to GitHub's own checks, read only. When no workflow is for pull requests (only release, deploy or manual ones), the tab says "No PR CI in this repo". When workflows are for pull requests but their path or branch filters leave this one out, each says so.
 
 ### Choosing the workflows: `pr_ci`
 
-Some repos run their tests only by hand (`workflow_dispatch`) or from another workflow (`workflow_call`), so the default finds nothing. For those, list in the profile what to run on every pull request:
+Some repos run their tests only by hand (`workflow_dispatch`) or from another workflow (`workflow_call`), so the default finds nothing. For those, list in the profile what to run when CI is requested:
 
 ```json
 "pr_ci": [

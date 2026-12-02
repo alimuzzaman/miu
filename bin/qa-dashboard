@@ -3,8 +3,8 @@
 //
 // Local page for QA runs. Lists the open pull requests in the three repos,
 // tests new ones and new commits automatically (one at a time) or only
-// those a person starts (manual mode), runs their CI beside the test, lets you
-// watch the agent, switch its model mid-run, and read the result. Reads and writes only the run
+// those a person starts (manual mode). Run CI separately on request. Watch the
+// agent, switch its model mid-run, and read the result. Reads and writes only the run
 // directories bin/qa-run uses. Listens on 127.0.0.1 only.
 import http from 'node:http';
 import fs from 'node:fs';
@@ -677,36 +677,20 @@ drainCi({ dir: lockDirOf(process.env), log: (m) => console.log(m) }).catch((e) =
 // Deploy-key copies of runs that a stop cut short (lib/sandboxci.mjs).
 try { const n = sweepMirrorCopies(); if (n) console.log(`ci: removed ${n} deploy-key copies left by runs that did not finish`); } catch { /* nothing to sweep */ }
 const ci = createCi({
-  dir: CI_DIR, prepare: ciPrepare, parallel: ciParallel, isPaused: () => queueState().paused, scrub: ciScrub,
-  coveredBy: (repo) => profiles().find((p) => p.repo === repo)?.fast_checks ?? [],
+  dir: CI_DIR, prepare: ciPrepare, parallel: ciParallel, manualOnly: true, isPaused: () => queueState().paused, scrub: ciScrub,
   prCiFor: (repo) => profiles().find((p) => p.repo === repo)?.pr_ci,
   runJob: (check, gitDir, sha, { onStart, repo, trustedRef, spool }) => runSandboxCi(check, gitDir, process.env, { ref: sha, onStart, repo, trustedRef, spool }),
   // A job the previous dashboard started goes on through a restart or a deploy.
   adoptJob: (check, job) => adoptSandboxCi(check, job),
   log: (m) => console.log(m),
 });
-// A pull request's CI at its head, lined up once per commit.
-function ciFor(repo, pr, { again = false, by = 'auto' } = {}) {
+// Only a CI command or the Run CI button calls this.
+function ciFor(repo, pr, { again = false } = {}) {
   const sha = prCache.list.find((p) => p.repo === repo && p.number === pr)?.headRefOid;
-  return sha ? ci.ensure(repo, pr, sha, { again, by }) : null;
+  return sha ? ci.ensure(repo, pr, sha, { again, by: 'manual-ci' }) : null;
 }
-// What gets CI: the run going now, and what in the queue may start (all of it
-// in auto mode, what a person picked in manual mode). Paused: nothing new.
 function ciScan() {
-  // Comments posted earlier still get their CI section while the queue is paused.
   ciCommentsTick();
-  if (queueState().paused) return;
-  const st = queueState();
-  for (const q of queue) if (!holdReason(q, st)) ciFor(q.repo, q.pr);
-  const live = liveRun();
-  const pr = live && readJson(path.join(RUNS, live, 'context/pr.json'));
-  const m = pr?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
-  if (m && pr.headRefOid) ci.ensure(m[1], Number(m[2]), pr.headRefOid);
-  // A paired run's other pull requests (Free, Pro, Hub: context/pair.json) get
-  // their own CI too, each on its own repo at its own current head.
-  for (const x of linkedPrs(live && readJson(path.join(RUNS, live, 'context/pair.json')), repos())) ciFor(x.repo, x.pr);
-  // Open pull requests whose CI an older worker made, one at a time while the line has room.
-  ci.refreshStale(prCache.list.filter((p) => repos().includes(p.repo)), { max: 1, room: ciParallel() });
   ci.tick();
 }
 
@@ -992,8 +976,6 @@ async function pump() {
   else {
     const { stackWait, ...entry } = next;
     rememberStart(r.name, entry);
-    // Its CI starts beside it, if it has not already.
-    ciFor(next.repo, next.pr);
   }
 }
 
@@ -1039,8 +1021,7 @@ function unqueue(repo, pr) {
 }
 
 // Start the chosen pull requests now: first in the line, as a person's pick,
-// so they start in auto and manual mode alike (one QA run at a time; their CI
-// starts at once, beside whatever runs). Paused: they wait at the front.
+// so they start in auto and manual mode alike. While paused, they wait at the front.
 function startPicked(prs, { full = false, by = 'someone' } = {}) {
   if (!Array.isArray(prs) || !prs.length || prs.length > 20) throw new Error('Choose from 1 to 20 pull requests.');
   const picks = prs.map((x) => ({ repo: x?.repo, pr: Number(x?.pr) }));
@@ -1052,7 +1033,6 @@ function startPicked(prs, { full = false, by = 'someone' } = {}) {
     q.manual = true;
   }
   saveQueue();
-  for (const q of front) ciFor(q.repo, q.pr, { by: 'person' });
   console.log(`queue: ${front.map((q) => `${q.repo}#${q.pr}`).join(', ')} started by ${by}`);
   pump();
   return { ok: true, started: front.map((q) => `${q.repo}#${q.pr}`), ...queueStatus() };
@@ -1083,7 +1063,7 @@ async function inboxAction(r) {
       return queueStatus();
     }
     case 'unqueue': { const { repo, pr } = key(r.pr); unqueue(repo, pr); return queueStatus(); }
-    case 'ci': { const { repo, pr } = key(r.pr); if (!repos().includes(repo)) throw new Error(`${repo} is not a repo Miu tests`); const rec = ciFor(repo, pr, { again: r.again === true, by: 'person' }); if (!rec) throw new Error(`Miu does not know the head of ${repo}#${pr} yet`); return ci.view(rec); }
+    case 'ci': { const { repo, pr } = key(r.pr); if (!repos().includes(repo)) throw new Error(`${repo} is not a repo Miu tests`); const rec = ciFor(repo, pr, { again: r.again === true }); if (!rec) throw new Error(`Miu does not know the head of ${repo}#${pr} yet`); return ci.view(rec); }
     case 'stop': { if (!safeName(String(r.run ?? ''))) throw new Error('Name the run to stop'); const x = stopRun(String(r.run)); if (x.error) throw new Error(x.error); return x; }
     default: throw new Error(`Unknown action ${String(r.action).slice(0, 30)}`);
   }
@@ -1678,7 +1658,7 @@ async function scanCommands() {
       // Miu's own comments (reports, replies) are never commands.
       if ((c.body ?? '').includes(`<!-- ${project().marker}`)) continue;
       const w = waive.parseWaive(c.body ?? '');
-      const m = !w && (c.body ?? '').match(/^\s*\/miu\s+(retest|test)\b(.*)$/im);
+      const m = !w && (c.body ?? '').match(/^\s*\/miu[ \t]+(retest|test|ci)\b([^\r\n]*)$/im);
       if ((!m && !w) || st.done.includes(c.id) || !/\/pull\/\d+/.test(c.html_url)) continue;
       st.done.push(c.id);
       if (!waive.mayCommand(c)) continue;
@@ -1693,6 +1673,17 @@ async function scanCommands() {
         continue;
       }
       const rest = m[2].trim();
+      if (m[1].toLowerCase() === 'ci') {
+        if (rest) continue;
+        try {
+          const pull = await gh.prBasic(repo, pr);
+          if (pull?.state !== 'OPEN') continue;
+          fs.writeFileSync(CMD_FILE, JSON.stringify(st, null, 2));
+          const rec = ci.ensure(repo, pr, pull.headRefOid, { by: 'manual-ci', again: true });
+          if (rec) console.log(`queued CI for ${repo}#${pr} from /miu ci by ${c.user.login}`);
+        } catch (e) { console.error(`CI command on ${repo}#${pr}:`, e.message); }
+        continue;
+      }
       const full = /^full\b/i.test(rest);
       const note = (full ? rest.replace(/^full\b/i, '') : rest).trim();
       enqueue(repo, pr, `/miu from ${c.user.login}`, { full, note: note ? `${c.user.login}: ${note}` : '', by: 'github', asked: true });
@@ -2247,7 +2238,7 @@ const server = http.createServer((req, res) => {
       // Pause is for any member; the mode decides what Miu spends on its own, so it is an admin's, as auto-test was.
       if (url.pathname === '/api/queue/control' && data.mode !== undefined && cfg.required && !admin) return deny('Only a Miu admin can switch between auto and manual. Members can pause and start tests.');
       if (url.pathname === '/api/queue/control') { setQueueState({ mode: data.mode, paused: data.paused }, who).then(json, (e) => json({ error: e.message })); return; }
-      // Start the chosen pull requests now (with their CI), in either mode.
+      // Start the chosen QA runs now, in either mode.
       if (url.pathname === '/api/queue/start') { try { return json(startPicked(data.prs, { full: data.full === true, by: who })); } catch (e) { return json({ error: e.message }); } }
       // Set one queued pull request aside, or let it go again.
       if (url.pathname === '/api/queue/hold') {
@@ -2260,7 +2251,7 @@ const server = http.createServer((req, res) => {
       // Run a pull request's CI (again) at its head, without a QA run.
       if (url.pathname === '/api/ci/run') {
         if (!repos().includes(data.repo) || !Number.isInteger(Number(data.pr))) return json({ error: 'Unknown pull request' });
-        const r = ciFor(data.repo, Number(data.pr), { again: true, by: 'person' });
+        const r = ciFor(data.repo, Number(data.pr), { again: true });
         return json(r ? ci.view(r) : { error: 'Miu does not know this pull request\'s head yet. Refresh the list and try again.' });
       }
       if (url.pathname === '/api/unqueue') { unqueue(data.repo, Number(data.pr)); return json({ ok: true }); }

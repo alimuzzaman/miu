@@ -42,3 +42,16 @@ test('project.json values that could break a regex or a path are ignored', () =>
   assert.deepEqual(p.reset_dirs, ['ok-dir']);
   assert.deepEqual(p.live_hosts, ['api.acme.com']);
 });
+
+test('only a local fast check can set a bounded timeout', async () => {
+  const { saveProfile } = await import('../lib/newprofile.mjs');
+  const repo = 'acme/slow';
+  put('slow.json', { repo });
+  const save = (check) => saveProfile(repo, JSON.stringify({ repo, fast_checks: [check] }));
+  save({ label: 'PHP tests', cmd: 'composer test', timeout_seconds: 1800 });
+  assert.equal(profileOf(repo).fast_checks[0].timeout_seconds, 1800);
+  assert.throws(() => save({ label: 'PHP tests', cmd: 'composer test', timeout_seconds: 3601 }), /1 to 3600/);
+  assert.throws(() => save({
+    label: 'CI', sandbox_ci: { workflow: '.github/workflows/ci.yml' }, timeout_seconds: 1800,
+  }), /needs a local command/);
+});

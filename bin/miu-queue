@@ -4,7 +4,7 @@
 //   miu-queue status                       mode, paused, the line, CI
 //   miu-queue auto | manual                start tests on their own, or only when asked
 //   miu-queue pause | resume               hold the whole queue (tests and CI), or go on
-//   miu-queue start owner/repo#12 [...]    test these now, with their CI (--full: every claim)
+//   miu-queue start owner/repo#12 [...]    test these now (--full: every claim)
 //   miu-queue hold | release owner/repo#12 set one queued pull request aside, or let it go
 //   miu-queue unqueue owner/repo#12        take it out of the line
 //   miu-queue ci owner/repo#12 [--again]   run its CI at its head (again)

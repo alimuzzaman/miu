@@ -63,11 +63,11 @@ test('reads YAML, with `on` kept as a key', { skip: hasYaml ? false : 'needs pyt
 });
 
 // A CI line with stand-ins: workflows come as JSON, jobs finish when the test says.
-function line({ workflows = {}, parallel = 2, paused = { v: false }, covered = [], prCi, runSha, changed, dir = fs.mkdtempSync(path.join(tmp, 'ci-')) } = {}) {
+function line({ workflows = {}, parallel = 2, paused = { v: false }, manualOnly = false, covered = [], prCi, runSha, changed, dir = fs.mkdtempSync(path.join(tmp, 'ci-')) } = {}) {
   const clock = { t: 1000 };
   const started = [];
   const ci = createCi({
-    dir, parallel: () => parallel, isPaused: () => paused.v, now: () => clock.t, coveredBy: () => covered, prCiFor: () => prCi,
+    dir, manualOnly, parallel: () => parallel, isPaused: () => paused.v, now: () => clock.t, coveredBy: () => covered, prCiFor: () => prCi,
     scrub: (t) => String(t).replace(/s3cret/g, '[secret removed]'),
     parse: (files) => files.map((f) => ({ path: f.path, doc: JSON.parse(f.text) })),
     prepare: async () => ({ gitDir: '/bare', runSha, workflowsFrom: 'dev@1234567', base: 'dev', baseSha: 'b'.repeat(40), changed, workflows: Object.entries(workflows).map(([p, d]) => ({ path: p, text: JSON.stringify(d) })) }),
@@ -97,6 +97,29 @@ test('jobs from every pull request share the line, at most `parallel` at once, t
   assert.equal(done.status, 'passed');
   assert.equal(l.ci.readLog(l.ci.get('o/r', 1, SHA).key, 0), 'all good [secret removed]');
   assert.equal(summaryOf(l.ci.get('o/r', 1, SHA)).state, 'running');
+});
+
+test('manual CI discards stored automatic work and accepts an explicit request', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'manual-ci-'));
+  const old = line({ dir, workflows: three, paused: { v: true } });
+  old.ci.ensure('o/r', 1, SHA);
+  old.ci.ensure('o/r', 2, SHA, { by: 'person' });
+  await settle();
+  assert.equal(old.ci.queued(), 6);
+
+  const manual = line({ dir, manualOnly: true, workflows: three, parallel: 1 });
+  assert.deepEqual(manual.ci.view(manual.ci.get('o/r', 1, SHA)).jobs.map((j) => j.status), Array(3).fill('not_run'));
+  assert.equal(manual.ci.queued(), 0);
+  assert.equal(manual.ci.ensure('o/r', 3, SHA), null);
+  assert.deepEqual(manual.ci.refreshStale([{ repo: 'o/r', number: 2, headRefOid: SHA }]), []);
+  manual.ci.tick();
+  assert.equal(manual.started.length, 0);
+
+  manual.ci.ensure('o/r', 1, SHA, { by: 'manual-ci' });
+  await settle();
+  assert.equal(manual.started.length, 1);
+  assert.equal(manual.ci.queued(), 2);
+  assert.equal(manual.ci.get('o/r', 1, SHA).by, 'manual-ci');
 });
 
 test('a busy server puts the job back in the line and tries it a minute later', async () => {
