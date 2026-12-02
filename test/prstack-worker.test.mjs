@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'miu-pr-stack');
 
-function harness({ fail = '', list = '' } = {}) {
+function harness({ fail = '', list = '{"ok":true,"stacks":[]}', admission = 'wp wp-pr-free-412\nfull pr-hub-88\n' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-pr-stack-'));
   const log = path.join(dir, 'calls');
   const sb = path.join(dir, 'sb');
@@ -25,9 +25,11 @@ console.log('{"ok":true}');
   fs.writeFileSync(path.join(dir, 'meminfo'), 'MemTotal:       24608768 kB\nMemAvailable:   13963264 kB\n');
   const root = path.join(dir, 'follow');
   fs.mkdirSync(path.join(root, 'work'), { recursive: true });
+  const disposable = path.join(dir, 'disposable');
+  fs.writeFileSync(disposable, admission);
   const run = (...args) => spawnSync('bash', [WORKER, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, MIU_PR_STACK_SB: sb, MIU_PR_STACK_FOLLOW_ROOT: root, MIU_PR_STACK_MEMINFO: path.join(dir, 'meminfo'), FAIL: fail.split(':')[0] ?? '', FAIL_CODE: fail.split(':')[1] ?? '', LIST: list },
+    env: { ...process.env, MIU_PR_STACK_SB: sb, MIU_PR_STACK_DISPOSABLE: disposable, MIU_PR_STACK_FOLLOW_ROOT: root, MIU_PR_STACK_MEMINFO: path.join(dir, 'meminfo'), FAIL: fail.split(':')[0] ?? '', FAIL_CODE: fail.split(':')[1] ?? '', LIST: list },
   });
   const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
   return { run, calls, root };
@@ -44,13 +46,13 @@ test('add (WordPress only): the fixed org, setup main, licensing, template and r
   const h = harness();
   const r = h.run('add', 'wp-pr-free-412', 'wp', 'free=fix/thing', 'pro=dev');
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(h.calls(), [['host', 'follow', 'add', '--name', 'wp-pr-free-412',
+  assert.deepEqual(h.calls(), [['host', 'stack', 'list', '--here', '--json'], ['host', 'follow', 'add', '--name', 'wp-pr-free-412',
     '--repo', 'setup=WPDevelopers/xspeed-dev-setup@main',
     '--repo', 'free=WPDevelopers/xspeed@fix/thing',
     '--repo', 'pro=WPDevelopers/xspeed-pro@dev',
     '--repo', 'licensing=WPDevelopers/licensing@main',
-    '--stack-template', '{dir}/stage/sandbox.hosting.yml', '--ref', 'stack/wp-pr-free-412',
-    '--prepare', '{repo:setup}/stacks/follow-prepare.sh wp {name}', '--prepare-timeout', '3600',
+    '--stack-template', '{dir}/stage/sandbox.rexenv.hosting.yml', '--ref', 'stack/wp-pr-free-412',
+    '--prepare', '{repo:setup}/stacks/follow-prepare.sh wp {name} rexenv', '--prepare-timeout', '3600',
     '--owner', 'miu', '--generate', '--here', '--json']]);
 });
 
@@ -58,11 +60,45 @@ test('add (full): the Hub follows too, with the overlay template', () => {
   const h = harness();
   const r = h.run('add', 'pr-hub-88', 'full', 'free=dev', 'pro=dev', 'hub=feat/x');
   assert.equal(r.status, 0, r.stderr);
-  const a = h.calls()[0];
+  const a = h.calls().at(-1);
   assert.ok(a.includes('hub=WPDevelopers/xspeed-hub@feat/x'));
-  assert.equal(a[a.indexOf('--stack-template') + 1], '{dir}/hub-pr-hub-88/sandbox.full.hosting.yml');
+  assert.equal(a[a.indexOf('--stack-template') + 1], '{dir}/hub-pr-hub-88/sandbox.full.rexenv.hosting.yml');
   assert.equal(a[a.indexOf('--ref') + 1], 'sandbox-env/pr-hub-88');
-  assert.equal(a[a.indexOf('--prepare') + 1], '{repo:setup}/stacks/follow-prepare.sh full {name}');
+  assert.equal(a[a.indexOf('--prepare') + 1], '{repo:setup}/stacks/follow-prepare.sh full {name} rexenv');
+});
+
+test('add can pin a new follow to Docker', () => {
+  const h = harness();
+  const r = h.run('add', 'wp-pr-free-412', 'wp', 'backend=docker', 'free=dev', 'pro=dev');
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(h.calls().at(-1).includes('{dir}/stage/sandbox.hosting.yml'));
+  assert.ok(h.calls().at(-1).includes('{repo:setup}/stacks/follow-prepare.sh wp {name} docker'));
+});
+
+test('unadmitted PRs use Docker and a rebranch keeps the original template', () => {
+  const stack = 'wp-pr-free-412';
+  const h = harness({ admission: '' });
+  assert.equal(h.run('add', stack, 'wp', 'free=dev', 'pro=dev').status, 0);
+  assert.ok(h.calls().at(-1).includes('{dir}/stage/sandbox.hosting.yml'));
+  const admitted = harness();
+  fs.mkdirSync(path.join(admitted.root, 'follows'));
+  fs.writeFileSync(path.join(admitted.root, 'follows', stack + '.json'), JSON.stringify({
+    name: stack, template: '{dir}/stage/sandbox.hosting.yml',
+  }));
+  assert.equal(admitted.run('add', stack, 'wp', 'free=next', 'pro=dev').status, 0);
+  assert.ok(admitted.calls().at(-1).includes('{dir}/stage/sandbox.hosting.yml'));
+  assert.notEqual(admitted.run('add', stack, 'wp', 'backend=rexenv', 'free=next', 'pro=dev').status, 0);
+  assert.equal(admitted.calls().filter(a => a.includes('add')).length, 1);
+});
+
+test('an applied Docker stack keeps its backend when its follow record is absent', () => {
+  const stack = 'pr-hub-88';
+  const h = harness({ list: JSON.stringify({ ok: true, stacks: [{
+    slug: stack, project: 'xspeed-hub-' + stack, remote_record: 'present',
+    template: '/run/checkout/sandbox.full.hosting.yml',
+  }] }) });
+  assert.equal(h.run('add', stack, 'full', 'free=dev', 'pro=dev', 'hub=dev').status, 0);
+  assert.ok(h.calls().at(-1).includes('{dir}/hub-pr-hub-88/sandbox.full.hosting.yml'));
 });
 
 test('add refuses names, kinds and branches it did not make, before calling Sandbox', () => {
@@ -167,7 +203,7 @@ test('add: pr-hub-base is a full stack name; a WordPress-only base is refused', 
 
 // wp-session: Docker stands in for the stack's wp-setup container. It records
 // each call's argv and stdin, lists IDS for `ps`, and answers `exec` with ANSWER.
-function dockerHarness({ ids = 'c0ffee', answer = '{"ok":true}' } = {}) {
+function dockerHarness({ ids = 'c0ffee', rexenvId = '', answer = '{"ok":true}' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-pr-stack-docker-'));
   const log = path.join(dir, 'calls');
   const docker = path.join(dir, 'docker');
@@ -175,12 +211,12 @@ function dockerHarness({ ids = 'c0ffee', answer = '{"ok":true}' } = {}) {
 const fs = require('fs'); const a = process.argv.slice(2);
 let stdin = ''; if (a[0] === 'exec') { try { stdin = fs.readFileSync(0, 'utf8'); } catch {} }
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ a, stdin }) + '\\n');
-if (a[0] === 'ps') { if (process.env.IDS) console.log(process.env.IDS); process.exit(0); }
+if (a[0] === 'ps') { const id = a.some(s => s.startsWith('ancestor=xspeed-test-site/setup:wp-')) ? process.env.REXENV_ID : process.env.IDS; if (id) console.log(id); process.exit(0); }
 // HOLD_MS: how long an exec takes, with its start and end logged, to see overlap.
 if (process.env.HOLD_MS) { fs.appendFileSync(${JSON.stringify(log)} + '.spans', 'start ' + Date.now() + '\\n'); const until = Date.now() + Number(process.env.HOLD_MS); while (Date.now() < until) {} fs.appendFileSync(${JSON.stringify(log)} + '.spans', 'end ' + Date.now() + '\\n'); }
 console.log(process.env.ANSWER);
 `, { mode: 0o755 });
-  const env = { ...process.env, MIU_PR_STACK_DOCKER: docker, MIU_PR_STACK_SB: '/nonexistent-sb', MIU_PR_STACK_LOCKS: path.join(dir, 'locks'), IDS: ids, ANSWER: answer };
+  const env = { ...process.env, MIU_PR_STACK_DOCKER: docker, MIU_PR_STACK_SB: '/nonexistent-sb', MIU_PR_STACK_LOCKS: path.join(dir, 'locks'), IDS: ids, REXENV_ID: rexenvId, ANSWER: answer };
   const run = (args, input) => spawnSync('bash', [WORKER, ...args], { encoding: 'utf8', input, env });
   const spawnRun = (args, input, extra = {}) => new Promise((resolve) => {
     const c = spawn('bash', [WORKER, ...args], { env: { ...env, ...extra } });
@@ -201,12 +237,22 @@ test('wp-session: the token goes to the stack\'s wp-setup on stdin, never in arg
   assert.equal(r.stdout.trim(), '{"ok":true,"host":"wp-pr-hub-7.xspeedcdn.online"}');
   const [ps, ex] = h.calls();
   assert.deepEqual(ps.a, ['ps', '-q', '--filter', 'label=com.docker.compose.project=sandbox-host-xspeed-hub-pr-hub-7-sandbox', '--filter', 'label=com.docker.compose.service=wp-setup']);
-  assert.deepEqual(ex.a.slice(0, 10), ['exec', '-i', '-u', '33:33', '-w', '/var/www/html', '-e', 'HOME=/tmp', '-e', 'MIU_RUN=xspeed-hub-7-run']);
-  assert.deepEqual(ex.a.slice(10, 15), ['c0ffee', 'wp', 'eval', '--skip-plugins', '--skip-themes']);
-  assert.match(ex.a[15], /session_tokens/);
+  assert.deepEqual(ex.a.slice(0, 8), ['exec', '-i', '-w', '/var/www/html', '-e', 'HOME=/tmp', '-e', 'MIU_RUN=xspeed-hub-7-run']);
+  assert.deepEqual(ex.a.slice(8, 13), ['c0ffee', 'wp', 'eval', '--skip-plugins', '--skip-themes']);
+  assert.match(ex.a[13], /session_tokens/);
   assert.equal(ex.stdin, `${TOKEN}\n`);
   assert.ok(!JSON.stringify(h.calls().map((c) => c.a)).includes(TOKEN), 'the token is in no argv');
   assert.ok(!r.stdout.includes(TOKEN) && !r.stderr.includes(TOKEN));
+});
+
+test('wp-session-end uses the RexEnv installer under its configured user', () => {
+  const h = dockerHarness({ ids: '', rexenvId: 'face' });
+  const r = h.run(['wp-session-end', 'pr-hub-7', 'run']);
+  assert.equal(r.status, 0, r.stderr);
+  const [, ps, ex] = h.calls();
+  assert.ok(ps.a.includes('label=com.docker.compose.service=wordpress'));
+  assert.ok(ex.a.includes('face'));
+  assert.ok(!ex.a.includes('-u'));
 });
 
 test('wp-session-end: no stdin, the same container and run', () => {

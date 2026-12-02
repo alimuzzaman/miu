@@ -8,7 +8,7 @@
 # stack, a kind and branches:
 #
 #   pr-stack mem                                   MB of memory available
-#   pr-stack add <stack> <wp|full> free=<branch> pro=<branch> [hub=<branch>]
+#   pr-stack add <stack> <wp|full> [backend=rexenv|docker] free=<branch> pro=<branch> [hub=<branch>]
 #   pr-stack status <stack>                        the follow's status, JSON
 #   pr-stack ports <stack>                         the stack's ports and incarnation, JSON
 #   pr-stack remove <stack>                        follow and stack, gone
@@ -35,7 +35,8 @@ OWNER=miu
 PREPARE_TIMEOUT=3600
 # Only a test can point these elsewhere: under sudo they are dropped, whatever
 # this server's sudoers keeps.
-[ -z "${SUDO_USER:-}" ] || unset MIU_PR_STACK_SB MIU_PR_STACK_FOLLOW_ROOT MIU_PR_STACK_MEMINFO MIU_PR_STACK_DOCKER MIU_PR_STACK_LOCKS
+[ -z "${SUDO_USER:-}" ] || unset MIU_PR_STACK_SB MIU_PR_STACK_FOLLOW_ROOT MIU_PR_STACK_MEMINFO MIU_PR_STACK_DOCKER MIU_PR_STACK_LOCKS MIU_PR_STACK_DISPOSABLE
+disposable=${MIU_PR_STACK_DISPOSABLE:-/etc/xs-rexenv/disposable}
 sb=${MIU_PR_STACK_SB:-$HOME/sandbox/sb-src/sb}
 docker=${MIU_PR_STACK_DOCKER:-docker}
 locks=${MIU_PR_STACK_LOCKS:-$HOME/sandbox/runtime/miu-pr-stack}
@@ -64,6 +65,10 @@ run_ok() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$ ]]; }
 wp_container() {
   local ids
   ids=$("$docker" ps -q --filter "label=com.docker.compose.project=sandbox-host-xspeed-hub-$1-sandbox" --filter label=com.docker.compose.service=wp-setup)
+  if [ -z "$ids" ]; then
+    ids=$("$docker" ps -q --filter "label=com.docker.compose.project=sandbox-host-xspeed-hub-$1-sandbox" \
+      --filter label=com.docker.compose.service=wordpress --filter "ancestor=xspeed-test-site/setup:wp-$1")
+  fi
   [ -n "$ids" ] || { echo '{"ok":false,"code":"wp_container_not_found"}'; exit 1; }
   [ "$(printf '%s\n' "$ids" | wc -l)" -eq 1 ] || { echo '{"ok":false,"code":"wp_container_ambiguous"}'; exit 1; }
   printf '%s\n' "$ids"
@@ -110,10 +115,10 @@ if ($all) update_user_meta($u->ID, 'session_tokens', $all); else delete_user_met
 $say(['ok' => true, 'ended' => $ended]);
 PHP
 wp_eval() { # wp_eval <container> <run> <php>; stdin goes through
-  "$docker" exec -i -u 33:33 -w /var/www/html -e HOME=/tmp -e "MIU_RUN=$2" "$1" wp eval --skip-plugins --skip-themes "$3"
+  "$docker" exec -i -w /var/www/html -e HOME=/tmp -e "MIU_RUN=$2" "$1" wp eval --skip-plugins --skip-themes "$3"
 }
 
-[ $# -ge 1 ] || die "usage: pr-stack mem | add <stack> <wp|full> free=<b> pro=<b> [hub=<b>] | status <stack> | ports <stack> | remove <stack> | wp-session <stack> <run> | wp-session-end <stack> <run>"
+[ $# -ge 1 ] || die "usage: pr-stack mem | add <stack> <wp|full> [backend=rexenv|docker] free=<b> pro=<b> [hub=<b>] | status <stack> | ports <stack> | remove <stack> | wp-session <stack> <run> | wp-session-end <stack> <run>"
 verb=$1; shift
 case $verb in
   mem)
@@ -123,7 +128,7 @@ case $verb in
     echo $((kb / 1024))
     ;;
   add)
-    [ $# -ge 4 ] || die "usage: pr-stack add <stack> <wp|full> free=<branch> pro=<branch> [hub=<branch>]"
+    [ $# -ge 4 ] || die "usage: pr-stack add <stack> <wp|full> [backend=rexenv|docker] free=<branch> pro=<branch> [hub=<branch>]"
     stack=$1 kind=$2; shift 2
     name_ok "$stack" || die "not a PR stack name: $stack"
     case $kind in
@@ -131,6 +136,11 @@ case $verb in
       full) [[ $stack != wp-* ]] || die "a full stack is pr-...: $stack" ;;
       *) die "kind is wp or full: $kind" ;;
     esac
+    backend=
+    if [[ ${1:-} == backend=* ]]; then
+      backend=${1#backend=}; shift
+      [[ $backend == rexenv || $backend == docker ]] || die "backend must be rexenv or docker"
+    fi
     declare -A br=()
     for pair in "$@"; do
       role=${pair%%=*} b=${pair#*=}
@@ -141,17 +151,61 @@ case $verb in
     done
     [ -n "${br[free]:-}" ] && [ -n "${br[pro]:-}" ] || die "free and pro are both needed"
     if [ "$kind" = full ]; then [ -n "${br[hub]:-}" ] || die "a full stack needs hub"; else [ -z "${br[hub]:-}" ] || die "a WordPress-only stack has no hub"; fi
+    # A rebranch replaces the follow declaration, sometimes before its first apply.
+    inventory=$(here stack list) || die "cannot read the stack inventory"
+    backend=$(python3 -I - "$follow_root/follows/$stack.json" "$disposable" "$kind" "$stack" "$backend" 3<<<"$inventory" <<'PYBACKEND'
+import json
+import sys
+from pathlib import Path
+follow, admission, kind, stack, requested = sys.argv[1:]
+inventory = json.load(open(3))
+if inventory.get("ok") is not True or inventory.get("remote_error"):
+    sys.exit("cannot verify the stack inventory")
+prefix = "sandbox.full" if kind == "full" else "sandbox"
+templates = {prefix + ".hosting.yml": "docker", prefix + ".rexenv.hosting.yml": "rexenv"}
+choices = []
+try:
+    saved = json.loads(Path(follow).read_text())
+except FileNotFoundError:
+    pass
+else:
+    if saved["name"] != stack:
+        sys.exit(f"invalid saved follow for {stack}")
+    choices.append(templates.get(Path(saved["template"]).name))
+rows = [row for row in inventory["stacks"] if row.get("slug") == stack]
+if rows:
+    project = f"xspeed-hub-{stack}" if kind == "full" else f"xspeed-{stack}"
+    if len(rows) != 1 or rows[0].get("remote_record") != "present" or rows[0].get("project") != project:
+        sys.exit(f"cannot identify existing stack {stack}")
+    choices.append(templates.get(Path(rows[0]["template"]).name))
+if choices:
+    if None in choices or len(set(choices)) != 1 or (requested and requested != choices[0]):
+        sys.exit(f"cannot change the backend of {stack}")
+    print(choices[0])
+else:
+    try:
+        lines = Path(admission).read_text().splitlines()
+    except FileNotFoundError:
+        lines = []
+    admitted = any(line.split("#", 1)[0].split() == [kind, stack] for line in lines)
+    if requested == "rexenv" and not admitted:
+        sys.exit(f"{kind} {stack} requires owner admission in {admission}")
+    print(requested or ("rexenv" if admitted else "docker"))
+PYBACKEND
+    )
+    suffix=
+    [ "$backend" = docker ] || suffix=.rexenv
     args=(follow add --name "$stack"
       --repo "setup=$ORG/xspeed-dev-setup@$SETUP_BRANCH"
       --repo "free=$ORG/xspeed@${br[free]}"
       --repo "pro=$ORG/xspeed-pro@${br[pro]}"
       --repo "licensing=$ORG/licensing@$LICENSING_BRANCH")
     if [ "$kind" = full ]; then
-      args+=(--repo "hub=$ORG/xspeed-hub@${br[hub]}" --stack-template "{dir}/hub-$stack/sandbox.full.hosting.yml" --ref "sandbox-env/$stack")
+      args+=(--repo "hub=$ORG/xspeed-hub@${br[hub]}" --stack-template "{dir}/hub-$stack/sandbox.full${suffix}.hosting.yml" --ref "sandbox-env/$stack")
     else
-      args+=(--stack-template "{dir}/stage/sandbox.hosting.yml" --ref "stack/$stack")
+      args+=(--stack-template "{dir}/stage/sandbox${suffix}.hosting.yml" --ref "stack/$stack")
     fi
-    args+=(--prepare "{repo:setup}/stacks/follow-prepare.sh $kind {name}" --prepare-timeout "$PREPARE_TIMEOUT" --owner "$OWNER" --generate)
+    args+=(--prepare "{repo:setup}/stacks/follow-prepare.sh $kind {name} $backend" --prepare-timeout "$PREPARE_TIMEOUT" --owner "$OWNER" --generate)
     here "${args[@]}"
     ;;
   status)
