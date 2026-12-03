@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { prepareQaLicense } from '../lib/qa-license-otp.mjs';
 import { clearQaLicense, grantQaLicense, resetLicensedSite } from '../lib/qa-license-reset.mjs';
 
 const site = { id: 'qa-pr', domain: 'qa-pr.rex', url: 'https://qa-pr.rex:8543' };
@@ -40,6 +41,31 @@ test('a failed licensed reset says which stage it reached without the error text
     },
   });
   assert.deepEqual(result, { ...site, license: 'unavailable', license_stage: 'mailbox_lookup' });
+});
+
+test('the fallback reset keeps the sanitized diagnosis from the activation attempt', async () => {
+  const calls = [];
+  const cleaned = { ...site, url: 'https://qa-pr.rex:8544' };
+  const result = await resetLicensedSite('cache', 'pr', async (side) => {
+    calls.push(['reset', side]);
+    return calls.length === 1 ? site : cleaned;
+  }, {
+    permits: () => true,
+    connection: () => ({ bin: 'fixture', env: { CODEX_HOME: '/test-codex' } }),
+    activate: (request, callbacks) => prepareQaLicense(request, {
+      ...callbacks,
+      helperReady: () => true,
+      helper: ({ target }) => {
+        calls.push(['activate', target.url]);
+        return { status: 'unavailable', diagnostic: { code: 'provider_http', http_status: 503, body: 'private response' } };
+      },
+    }),
+  });
+  assert.deepEqual(calls, [['reset', 'pr'], ['activate', site.url], ['reset', 'pr']]);
+  assert.deepEqual(result, {
+    ...cleaned, license: 'unavailable', license_stage: 'activation_request',
+    license_diagnostic: { code: 'provider_http', http_status: 503 },
+  });
 });
 
 test('an exact site and the live run lock are required, and cleanup revokes the grant', { skip: process.platform !== 'linux' }, async (t) => {
