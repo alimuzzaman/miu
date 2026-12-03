@@ -14,8 +14,10 @@ test('totpCode matches the RFC 6238 vectors', () => {
 });
 
 // A fake Hub admin and Mailpit with the routes and checks lib/hubsignin.mjs relies on.
-function fakeHub({ hasFactor = false, appLinkHost = 'hub-pr-hub-9.xspeedcdn.online', appTwoFactor = false, enrollAnswers = null } = {}) {
+function fakeHub({ hasFactor = false, appLinkHost = 'hub-pr-hub-9.xspeedcdn.online', appTwoFactor = false, appLegacy = false, appCsrf = true, enrollAnswers = null } = {}) {
   let t = Date.UTC(2026, 10, 17, 6, 0, 0);
+  const appToken = `apptok${'y'.repeat(30)}`;
+  const appCsrfValue = 'z'.repeat(32);
   const state = { tokens: new Set(), sessions: new Map(), mails: [], factor: hasFactor ? 'OTHERSECRETOTHERSECRETOTHERSECRE' : null, pending: null, lastStep: null, calls: [], seen: [] };
   const ok = (body, cookie) => {
     const headers = new Headers({ 'content-type': 'application/json' });
@@ -25,7 +27,9 @@ function fakeHub({ hasFactor = false, appLinkHost = 'hub-pr-hub-9.xspeedcdn.onli
   const no = (status, error) => new Response(JSON.stringify({ error }), { status, headers: { 'content-type': 'application/json' } });
   const fetch = async (url, init = {}) => {
     const u = new URL(url);
-    const body = init.body ? JSON.parse(init.body) : {};
+    const body = init.headers?.['content-type'] === 'application/x-www-form-urlencoded'
+      ? Object.fromEntries(new URLSearchParams(init.body))
+      : init.body ? JSON.parse(init.body) : {};
     state.calls.push(`${init.method ?? 'GET'} ${u.pathname}`);
     state.seen.push(JSON.stringify({ url, headers: init.headers, body }));
     if (u.port === '18123') {
@@ -36,13 +40,29 @@ function fakeHub({ hasFactor = false, appLinkHost = 'hub-pr-hub-9.xspeedcdn.onli
     }
     if (u.hostname === 'hub-pr-hub-9.xspeedcdn.online' || u.hostname === 'elsewhere.example') {
       if (u.pathname === '/auth/email/request' && init.method === 'POST') {
-        state.mails.push({ at: t, text: `Sign in: https://${appLinkHost}/auth/email/verify?token=apptok${'y'.repeat(30)}&amp;return=https%3A%2F%2Fhub-pr-hub-9.xspeedcdn.online` });
+        state.tokens.add(appToken);
+        state.mails.push({ at: t, text: `Sign in: https://${appLinkHost}/auth/email/verify?token=${appToken}&amp;return=https%3A%2F%2Fhub-pr-hub-9.xspeedcdn.online` });
         return ok({ sent: true });
       }
-      if (u.pathname === '/auth/email/verify' && u.searchParams.get('token')?.startsWith('apptok')) {
+      if (u.pathname === '/auth/email/verify') {
+        assert.equal(init.redirect, 'manual');
+        if (!appLegacy && init.method !== 'POST') {
+          if (!state.tokens.has(u.searchParams.get('token'))) return no(404, 'invalid_link');
+          const headers = new Headers({ 'content-type': 'text/html' });
+          if (appCsrf) headers.append('set-cookie', `xspeed_hub_link_csrf=${appCsrfValue}; Path=/; HttpOnly; SameSite=Strict; Max-Age=900; Secure`);
+          return new Response('<form method="post" action="verify"></form>', { status: 200, headers });
+        }
+        if (!appLegacy) {
+          assert.equal(init.headers.origin, u.origin);
+          assert.equal(init.headers.cookie, `xspeed_hub_link_csrf=${appCsrfValue}`);
+          assert.equal(body.csrf, appCsrfValue);
+          assert.equal(body.return, u.origin);
+          assert.equal(u.search, '');
+        }
+        if (!state.tokens.delete(appLegacy ? u.searchParams.get('token') : body.token)) return no(404, 'invalid_link');
         const headers = new Headers({ location: appTwoFactor ? 'https://hub-pr-hub-9.xspeedcdn.online/two-factor' : 'https://hub-pr-hub-9.xspeedcdn.online/' });
-        headers.append('set-cookie', `${APP_COOKIE}=app1; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure`);
-        return new Response('', { status: 302, headers });
+        if (!appTwoFactor) headers.append('set-cookie', `${APP_COOKIE}=app1; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure`);
+        return new Response('', { status: appLegacy ? 302 : 303, headers });
       }
       return no(404, 'nf');
     }
@@ -179,6 +199,22 @@ test('the app side: the seeded QA account is signed in by its emailed link, and 
   assert.equal(r.cookie.domain, 'hub-pr-hub-9.xspeedcdn.online');
   assert.equal(r.cookie.sameSite, 'Lax');
   assert.equal(hub.state.mails.length, 0);
+  assert.ok(hub.state.calls.includes('POST /auth/email/verify'));
+  assert.equal(hub.state.tokens.size, 0);
+});
+
+test('the app side still signs in on older Hubs that set a session on GET', async () => {
+  const hub = fakeHub({ appLegacy: true });
+  const r = await signInApp({ hub: 'https://hub-pr-hub-9.xspeedcdn.online', mailpit: 'http://127.0.0.1:18123/mail', ...hub });
+  assert.equal(r.cookie.value, 'app1');
+  assert.ok(!hub.state.calls.includes('POST /auth/email/verify'));
+});
+
+test('the app side leaves a token unconsumed when the confirmation cookie is missing', async () => {
+  const hub = fakeHub({ appCsrf: false });
+  await assert.rejects(signInApp({ hub: 'https://hub-pr-hub-9.xspeedcdn.online', mailpit: 'http://127.0.0.1:18123/mail', ...hub }), /did not set a valid CSRF cookie/);
+  assert.ok(!hub.state.calls.includes('POST /auth/email/verify'));
+  assert.equal(hub.state.tokens.size, 1);
 });
 
 test('the app side never follows a mailed link to another host, and stops at two-factor', async () => {
