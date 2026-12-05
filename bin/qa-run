@@ -973,7 +973,8 @@ await clearQaLicense(CACHE, reset).catch(() => log('QA license cleanup will be c
 const testedBases = Object.fromEntries(Object.entries(slotInfo).filter(([label]) => label.endsWith('-dev')).flatMap(([label, { repo, sha }]) => {
   if (hubStack && label === 'hub-dev') return [];
   const urls = label === 'hub-dev' ? hubUrls : pluginUrls;
-  return [[label, { repo, sha, devUrls: urls('dev'), prUrls: urls('pr') }]];
+  const siteIds = label === 'hub-dev' ? {} : { devSiteId: qaSites?.dev?.id, prSiteId: qaSites?.pr?.id };
+  return [[label, { repo, sha, devUrls: urls('dev'), prUrls: urls('pr'), ...siteIds }]];
 }));
 if (hubStack) {
   for (const [role, sha] of Object.entries(stackHubs?.dev?.applied ?? {})) {
