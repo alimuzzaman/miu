@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { issueId, parseWaive, mayCommand, applyCommand, forPr, readStore, writeStore, markWaived, ID_RE, FORMAT, plain, waivable, writeRunWaivers, loadRunWaivers } from '../lib/waivers.mjs';
+import { issueId, parseWaive, mayCommand, applyCommand, forPr, readStore, writeStore, markWaived, ID_RE, FORMAT, plain, waivable, writeRunWaivers, loadRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { endLabels, LABELS } from '../lib/publish.mjs';
-import { validate, computeVerdict, renderComment, renderFull, loadLedger } from '../lib/report.mjs';
+import { validate, computeVerdict, renderComment, renderFull, loadLedger, forMember } from '../lib/report.mjs';
 import { findings } from '../lib/fix.mjs';
 
 const RULE = 'A guided switch never replaces another plugin\'s drop-in';
@@ -224,4 +224,31 @@ test('the fixer matches a waived rule however the business row writes it', () =>
   const b = business();
   const r = { issues: [{ ...b, waive_id: issueId(b), waived: { by: 'alim' } }], business: [{ rule: `${RULE.toUpperCase()}.`, status: 'conflicts' }], criteria: [] };
   assert.deepEqual(findings(r), []);
+});
+
+test('a failed criterion with matching evidence supplies the missing PR scope for a waiver', () => {
+  const b = business();
+  const id = issueId(b);
+  const free = { repo: 'acme/shop', pr: 7, key: 'acme/shop#7', label: 'Free' };
+  const pro = { repo: 'acme/shop-pro', pr: 15, key: 'acme/shop-pro#15', label: 'Pro' };
+  const dir = runDir();
+  writeRunWaivers(dir, { members: [free, pro], waivers: [{ ...waiverFor(b), key: free.key }] });
+  const minor = { pr: pro.key, severity: 'minor', title: 'A help label is unclear', evidence: ['ev-001'] };
+  const failed = { ...passing[0], pr: free.key, restates: id, results: { A: { status: 'fail', evidence: b.evidence } } };
+  const raw = { ...results([b, minor]), criteria: [failed, { ...passing[0], id: 2, pr: pro.key }] };
+  const score = (report) => validate(report, loadLedger(dir), dir).results;
+  const scored = score(raw);
+  assert.equal(scored.issues[0].pr, free.key);
+  assert.equal(scored.issues[0].waived.by, 'alim');
+  assert.equal(scored.criteria[0].waived_with, id);
+  assert.equal(computeVerdict(scored), 'ok');
+  for (const member of [free, pro]) {
+    assert.equal(computeVerdict(forMember(scored, member.key, memberMatcher([free, pro]))), 'ok');
+  }
+  const conflicting = score({ ...raw, criteria: [...raw.criteria, { ...failed, id: 3, pr: pro.key }] });
+  assert.equal(conflicting.issues[0].waived, undefined);
+  assert.equal(computeVerdict(conflicting), 'not_ok');
+  const unrelated = score({ ...raw, criteria: [{ ...failed, results: { A: { status: 'fail', evidence: ['ev-001'] } } }] });
+  assert.equal(unrelated.issues[0].waived, undefined);
+  assert.equal(computeVerdict(unrelated), 'not_ok');
 });

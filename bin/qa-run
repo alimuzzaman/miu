@@ -41,6 +41,7 @@ import { startStub } from '../lib/stub-renderer.mjs';
 import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../lib/hubstack.mjs';
 import { sudoRunner } from '../lib/prstackctl.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
+import { deleteRexScratch } from '../lib/rex-scratch.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
 import { lockDirOf } from '../lib/sandboxci.mjs';
 import { createFastChecks, holdFastChecks, runFastCommand } from '../lib/fastchecks.mjs';
@@ -565,6 +566,8 @@ const hubUrl = (which) => {
 // QA_REDACT_FILE: the run's session tokens, which bin/qa-evidence keeps out of evidence (lib/redact.mjs).
 const envVars = { ...process.env, QA_RUN_DIR: runDir, QA_CACHE_DIR: CACHE, ...hubPorts, QA_EVIDENCE_DIR: path.join(runDir, 'evidence'), QA_REDACT_FILE: path.join(runDir, 'private', 'redact.list') };
 let rexBefore = null;
+const scratchSites = new Map();
+const onScratchCreated = (site) => scratchSites.set(site.id, site);
 let qaSites = null;
 const rexSites = (r) => (Array.isArray(r) ? r : (r?.sites ?? [])).map((x) => ({ id: x.id, domain: x.domain }));
 if (runtimeReady && hubStack) {
@@ -678,8 +681,11 @@ async function rexCleanup() {
   try {
     await withRex(async (rex) => {
       for (const site of rexSites(await rex.call('list_sites'))) {
-        if (rexBefore.has(site.id) || !/\.scratch\./.test(site.domain)) continue;
-        try { await rex.call('scratch_delete_site', { site_id: site.id }); log(`rexenv: deleted ${site.domain}`); } catch (e) { log(`rexenv: could not delete ${site.domain}: ${e.message}`); }
+        if (rexBefore.has(site.id) || scratchSites.get(site.id)?.domain !== site.domain) continue;
+        const repos = [...new Set(Object.values(slotInfo).map(({ repo }) => path.join(CACHE, 'repos', `${repo.split('/')[1]}.git`)))];
+        const retained = path.join(CACHE, 'retained-scratch', path.basename(runDir), site.id);
+        try { await deleteRexScratch(rex, site, repos, retained); log(`rexenv: deleted ${site.domain}`); } catch (e) { log(`rexenv: could not delete ${site.domain}: ${e.message}`); }
+        if (fs.existsSync(retained)) log(`rexenv: retained worktrees in ${retained}`);
       }
     });
   } catch (e) { log(`rexenv cleanup skipped: ${e.message}`); }
@@ -888,7 +894,7 @@ if (runtimeRegressions.length) {
   fs.writeFileSync(path.join(runDir, 'prompt.md'), prompt);
   log(`agent start (model ${model}, ${engine}${effort ? `, effort ${effort}` : ''})`);
   const { ok, result } = !auth ? { ok: false, result: { subtype: 'not connected' } } : await runAgent({
-    prompt, runDir, model, env: agentEnv, log, settings: auth.settings, extraArgs: auth.args, effort,
+    prompt, runDir, model, env: agentEnv, log, onScratchCreated, settings: auth.settings, extraArgs: auth.args, effort,
     maxTurns: turnBudget,
     timeoutMin: Number(opt('--timeout-min', '100')),
     permissionMode: process.env.CI ? 'bypassPermissions' : 'acceptEdits',
@@ -900,7 +906,7 @@ if (runtimeRegressions.length) {
     log('agent finish pass: writing results from the evidence so far');
     const finish = await runAgent({
       prompt: instr('finish') + `\n\nRun directory: ${runDir}\nRepo: ${repo}  PR: #${pr}  head: ${sha}  round: ${round}\n${pairList.length ? `PAIR: tested together with ${pairList.map((p) => `${p.repo}#${p.number}`).join(' and ')}; give each criterion its "pr".\n` : ''}`,
-      runDir, model, env: agentEnv, log, settings: auth.settings, extraArgs: auth.args, effort: passEffort, maxTurns: 25, timeoutMin: 15,
+      runDir, model, env: agentEnv, log, onScratchCreated, settings: auth.settings, extraArgs: auth.args, effort: passEffort, maxTurns: 25, timeoutMin: 15,
       permissionMode: process.env.CI ? 'bypassPermissions' : 'acceptEdits',
     });
     log(`agent finish pass exit (${finish.result?.subtype ?? 'no result'})`);
@@ -918,7 +924,7 @@ if (runtimeRegressions.length) {
       const r = await runAgent({
         prompt: instr('steer').replace(/<!-- engine:(\w+) -->\n?([\s\S]*?)\n?<!-- \/engine -->\n?/g, (_, tag, body) => (tag === engine ? body + '\n' : ''))
           + `\n\nRun directory: ${runDir}\nRepo: ${repo}  PR: #${pr}  head: ${sha}  round: ${round}\nInfrastructure problems so far: ${JSON.stringify(infra)}\n`,
-        runDir, model, env: agentEnv, log, settings: auth.settings, extraArgs: auth.args, effort: passEffort,
+        runDir, model, env: agentEnv, log, onScratchCreated, settings: auth.settings, extraArgs: auth.args, effort: passEffort,
         maxTurns: Math.max(30, Math.round(turnBudget / 3)), timeoutMin: 30,
         permissionMode: process.env.CI ? 'bypassPermissions' : 'acceptEdits',
       });
@@ -939,7 +945,7 @@ if (runtimeRegressions.length) {
     const r = await runAgent({
       prompt: instr('resolve').replace(/<!-- engine:(\w+) -->\n?([\s\S]*?)\n?<!-- \/engine -->\n?/g, (_, tag, body) => (tag === engine ? body + '\n' : ''))
         + `\n\nRun directory: ${runDir}\nRepo: ${repo}  PR: #${pr}  head: ${sha}  round: ${round}\nInfrastructure problems so far: ${JSON.stringify(infra)}\n\nNot proven yet:\n${list}\n`,
-      runDir, model, env: agentEnv, log, settings: auth.settings, extraArgs: auth.args, effort: passEffort,
+      runDir, model, env: agentEnv, log, onScratchCreated, settings: auth.settings, extraArgs: auth.args, effort: passEffort,
       maxTurns: Math.max(40, Math.round(turnBudget / 3)), timeoutMin: 30,
       permissionMode: process.env.CI ? 'bypassPermissions' : 'acceptEdits',
     });

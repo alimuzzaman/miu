@@ -84,7 +84,7 @@ function replay(t, change = {}) {
   }
   const known = change.staleBase ? 'c'.repeat(40) : SHA;
   writeRunWaivers(dir, {
-    members, waivers: [], testedBases: { 'free-dev': { repo: 'WPDevelopers/xspeed', sha: known,
+    members, waivers: change.waived ? [{ id: 'm9c3b', key: members[0].key, severity: 'blocker', by: 'owner' }] : [], testedBases: { 'free-dev': { repo: 'WPDevelopers/xspeed', sha: known,
       devUrls: [DEV], prUrls: [PR], devSiteId: 'fixture-dev', prSiteId: 'fixture-pr' } },
   });
   const results = {
@@ -96,7 +96,7 @@ function replay(t, change = {}) {
       title: `Free imports ${name} settings despite the Pro tier entry.`,
       kind: 'business', rule: `| ${n} | Import from ${name} | 💎 | Pro. |`, severity: 'blocker', pr: 'WPDevelopers/xspeed#1109',
       evidence: ['ev-438', 'ev-452', 'ev-467', ...(change.extraNewPath ? ['ev-460'] : []), ...(change.httpMethod ? ['ev-468'] : [])], baseline: { status: 'same_failure', build: 'free-dev', sha: SHA,
-        observed: tierObserved, evidence: ['ev-435', 'ev-437', ...(change.httpMethod ? ['ev-469'] : [])], note: 'The same Free import completes on dev.' },
+        observed: change.observed ?? tierObserved, evidence: ['ev-435', 'ev-437', ...(change.httpMethod ? ['ev-469'] : [])], note: 'The same Free import completes on dev.' },
     })), {
       title: 'The legacy import accepts an array as the CDN address.',
       claim_broken: 'Invalid settings are skipped with a reason.', severity: 'major',
@@ -145,4 +145,25 @@ test('the replay still blocks a new path, worse response, wrong side, stale capt
   assert.equal(scoped.results.issues.at(-2).already_on_dev, true);
   assert.equal(scoped.results.issues.at(-1).already_on_dev, undefined);
   assert.equal(failuresOf({ verdict: computeVerdict(scoped.results), results: scoped.results }).length, 1);
+});
+
+test('a proven baseline can also record an active waiver', (t) => {
+  const { results, problems } = replay(t, { waived: true });
+  const finding = results.issues[0];
+  assert.ok(finding.already_on_dev);
+  assert.equal(finding.waived.by, 'owner');
+  const comment = renderComment(results, computeVerdict(results), { problems });
+  assert.match(comment, /Already on dev[\s\S]*WP Rocket/);
+  assert.match(comment, /Waived, tested and not counted:[\s\S]*m9c3b/);
+});
+
+test('Rex baseline proof can quote fields from the captured result without quoting a JSON string', (t) => {
+  const observed = { pro_active: false, status: 200, outcome: 'complete' };
+  const { results } = replay(t, { observed });
+  assert.ok(results.issues.slice(0, 3).every((i) => i.already_on_dev));
+  for (const variant of [{ observed, worse: true }, { observed: { ...observed, outcome: 'different' } },
+    { observed: { pro_active: 'false' } }, { observed: {} }]) {
+    const { results: rejected } = replay(t, variant);
+    assert.ok(rejected.issues.slice(0, 3).every((i) => !i.already_on_dev));
+  }
 });
