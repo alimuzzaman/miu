@@ -7,7 +7,7 @@ import path from 'node:path';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-warm-'));
 process.env.QA_REX_SITES = path.join(tmp, 'Sites');
 process.env.QA_CACHE_DIR = path.join(tmp, 'cache');
-const { mount, webFresh, SITES } = await import('../lib/warmsites.mjs');
+const { clearImportFixture, mount, webFresh, SITES } = await import('../lib/warmsites.mjs');
 
 // A fake PHP: answers each probe from a script of states.
 const fakePhp = (answers) => {
@@ -64,4 +64,27 @@ test('a standalone reset (no mount in this process) still resets and waits', asy
   const php = fakePhp([{ opcache: true, reset: true, pending: true, in_progress: false }, { opcache: true, reset: null, pending: false, in_progress: false }]);
   await webFresh('fix', { probe: php.probe, ...clock() });
   assert.deepEqual(php.calls, ['reset', 'status']);
+});
+
+test('a clean reset removes the import guard fixture and preserves other MU plugins', () => {
+  const folder = path.join(process.env.QA_REX_SITES, SITES.dev, 'wp-content', 'mu-plugins');
+  fs.mkdirSync(folder, { recursive: true });
+  for (const name of ['qa-import-guard.php', 'rexenv-login.php', 'qa-fixture.php']) fs.writeFileSync(path.join(folder, name), 'fixture');
+  clearImportFixture(SITES.dev);
+  clearImportFixture(SITES.dev);
+  assert.deepEqual(fs.readdirSync(folder).sort(), ['qa-fixture.php', 'rexenv-login.php']);
+});
+
+test('a clean reset never removes an import fixture in a redirected MU plugin folder', () => {
+  const folder = path.join(process.env.QA_REX_SITES, SITES.pr, 'wp-content', 'mu-plugins');
+  const other = fs.mkdtempSync(path.join(tmp, 'other-lane-'));
+  const fixture = path.join(other, 'qa-import-guard.php');
+  fs.writeFileSync(fixture, 'fixture');
+  fs.symlinkSync(other, folder);
+  try {
+    assert.throws(() => clearImportFixture(SITES.pr), /Unsafe MU plugin folder/);
+    assert.equal(fs.readFileSync(fixture, 'utf8'), 'fixture');
+  } finally {
+    fs.unlinkSync(folder);
+  }
 });
