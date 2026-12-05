@@ -23,6 +23,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { validate, loadLedger, forMember } from '../lib/report.mjs';
+import { loadRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { engineOf, ENGINES } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
@@ -86,7 +87,9 @@ if (blocked) await finish('refused', { reason: blocked });
 // A paired run's findings for this pull request: its own and the shared ones.
 const all = validate(readJson(path.join(runDir, 'results.json')) ?? { criteria: [], issues: [] }, loadLedger(runDir), runDir).results;
 const own = repo.split('/')[1];
-const mine = forMember(all, `${repo}#${pr}`, (ref) => {
+const members = loadRunWaivers(runDir).members;
+const key = members?.find((m) => m.repo.toLowerCase() === repo.toLowerCase() && Number(m.pr) === Number(pr))?.key ?? `${repo}#${pr}`;
+const mine = forMember(all, key, members?.length ? memberMatcher(members) : (ref) => {
   const s = String(ref ?? '').toLowerCase();
   const n = Number(s.match(/#\s*(\d+)/)?.[1] ?? s.match(/(\d+)\s*$/)?.[1]);
   // The longest name first: "plugin" is in "plugin-pro".

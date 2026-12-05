@@ -31,6 +31,10 @@ The PR comment opens with one of these headings, and nothing else:
 
 Only a blocker fails a PR, so a critical failed claim is also recorded as a blocker issue; a failed cell alone does not fail it. `## 🔁 FOUND PARTIALLY OK` is no longer given; reports before 2026-11-23 may carry it. Labels and the commit status follow the heading: FOUND OK gets the same pass label and a green status whether or not majors are listed.
 
+A finding goes under **Already on dev** when the run captures the same
+failure on its pinned dev build and on the PR. It does not count as a release
+blocker for the PR or pair. A new affected path or a worse result still counts.
+
 ## 3. The PR comment
 
 Short. A reviewer reads it in a minute. Structure, in order:

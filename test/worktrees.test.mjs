@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-wt-test-'));
 process.env.QA_CACHE_DIR = path.join(tmp, 'cache');
-const { ensureDeps, checkEnv, checkoutCheckSlot, checkSiblings, freeDirFor, CACHE } = await import('../lib/worktrees.mjs');
+const { ensureDeps, checkEnv, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, CACHE } = await import('../lib/worktrees.mjs');
 
 const script = (f, body) => fs.writeFileSync(f, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
 const git = (dir, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
@@ -282,5 +282,20 @@ test('deps stamps: a check side\'s checkout is named by its folder, a top-level 
     fs.writeFileSync(path.join(dir, 'composer.json'), '{}');
     ensureDeps(dir, { env: { ...s.env, MIU_CI_MIRRORS_CONF: keyList('') } });
     assert.ok(fs.existsSync(path.join(CACHE, 'deps', stamp)), stamp);
+  }
+});
+
+test('runtime builds use the pinned sibling on the same side and survive a separate check checkout', () => {
+  const sha = bareRepo('runtime-pro', 'tsconfig.json');
+  for (const side of ['pr', 'dev']) {
+    const free = fs.mkdtempSync(path.join(tmp, `runtime-free-${side}-`));
+    const runtime = checkoutRuntimeSlot('Acme/runtime-pro', side, sha, { xspeed: free });
+    const bundle = path.join(runtime, 'admin.js');
+    fs.writeFileSync(bundle, side);
+    const check = checkoutCheckSlot('Acme/runtime-pro', side, sha, { xspeed: free });
+    assert.equal(git(runtime, 'rev-parse', 'HEAD').stdout.trim(), sha);
+    assert.equal(fs.realpathSync(freeDirFor(runtime, {})), fs.realpathSync(free));
+    assert.notEqual(runtime, check);
+    assert.equal(fs.readFileSync(bundle, 'utf8'), side);
   }
 });

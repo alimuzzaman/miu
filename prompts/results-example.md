@@ -28,7 +28,7 @@ A filled-in example of every field. Copy its shape; the values are from an old r
       "claim": "Copied files are served with a one-year immutable cache policy",
       "source": "pr_body",
       "visible": false,
-      "restates": "only on a criterion that restates a finding in context/waivers.json: its id, e.g. m3f9a",
+      "restates": "finding id, e.g. m3f9a, when the criterion only restates that finding",
       "results": { "A": { "status": "untestable", "needs": "server", "evidence": ["ev-020"], "note": "needs the plugin's nginx rule installed and nginx reloaded, which the QA site may not do; Apache is not available. Tried a reset, a fresh copy and an anonymous GET: 200 without the header (ev-020)" } }
     }
   ],
@@ -43,7 +43,8 @@ A filled-in example of every field. Copy its shape; the values are from an old r
       "before_after": { "columns": ["What users get", "What it should be"], "images": ["ev-032", ""] },
       "code_ref": "src/components/ProTabBody.tsx:41",
       "suggested_fix": "…",
-      "from_source_analysis": false
+      "from_source_analysis": false,
+      "baseline": { "status": "same_failure", "build": "free-dev", "sha": "full dev commit", "evidence": ["ev-012"], "observed": "License required", "note": "The same restore panel asks for a licence on dev." }
     },
     {
       "kind": "business",

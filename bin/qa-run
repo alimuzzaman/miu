@@ -41,12 +41,13 @@ import { startStub } from '../lib/stub-renderer.mjs';
 import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../lib/hubstack.mjs';
 import { sudoRunner } from '../lib/prstackctl.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
-import { fetchRef, checkoutSlot, checkoutCheckSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
+import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
 import { lockDirOf } from '../lib/sandboxci.mjs';
 import { createFastChecks, holdFastChecks, runFastCommand } from '../lib/fastchecks.mjs';
 import { readCiRecord, readCiRecords } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, ciInProgress, exactCi, savePending, commentId } from '../lib/cicomment.mjs';
-import { ensureSites, jobs, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
+import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
+import { buildRuntimeAssets, hasRuntimeBuild, verifyRuntimeAssets } from '../lib/runtime-assets.mjs';
 import { LANE, qasiteShim } from '../lib/lane.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
 
@@ -415,9 +416,8 @@ if (!dryRun && !manual && !noLabels) await withAppToken(async (asApp) => {
 }, log);
 
 // ---------------------------------------------------------------- 3. prepare
-// Code comes from git worktrees that persist between runs (lib/worktrees.mjs):
-// a fetch and a checkout, no clone, no build. Both plugins commit their built
-// assets, so the worktree is what the pull request ships.
+// Each lane fetches into reusable worktrees. Rex serves a fresh build when
+// the plugin profile declares an npm build.
 // Git reads for every repo of the org go through the same App token (or the
 // fallback), carried in the environment of each git call.
 const gitAuth = await gh.gitAuthEnv(repo);
@@ -447,19 +447,27 @@ if (LANE) log(`lane ${LANE}: worktrees in ${CACHE}, QA sites ${SITES.pr} and ${S
 
 const builds = [];
 const slotInfo = {};
+const buildFailures = {};
 fs.mkdirSync(path.join(ctx, 'builds'), { recursive: true });
 fs.mkdirSync(path.join(runDir, 'src'), { recursive: true });
-function useSlot(label, r, ref, slotName) {
+async function useSlot(label, r, ref, slotName, expected, pinnedSha = null) {
   const t0 = Date.now();
   try {
-    const sha = fetchRef(r, ref, gitAuth, gitFallback);
-    const dir = checkoutSlot(r, slotName, sha);
+    const sha = pinnedSha ?? fetchRef(r, ref, gitAuth, gitFallback);
+    if (expected && sha !== expected) throw new Error(`${label} changed from ${expected} to ${sha} before checkout`);
+    const runtimeBuild = mode === 'full' && hasRuntimeBuild(profileOf(r));
+    const dir = runtimeBuild
+      ? checkoutRuntimeSlot(r, slotName, sha, checkSiblings(srcs, slotName, REPO_OF, r))
+      : checkoutSlot(r, slotName, sha);
     const did = ensureDeps(dir, { env: depsEnv, fallbackEnv: depsFallback });
     const mf = mainFile(profileOf(r));
     const main = mf && fs.readdirSync(dir).find((f) => f === mf);
     const version = main ? (fs.readFileSync(path.join(dir, main), 'utf8').match(/Version:\s*(\S+)/) ?? [])[1] ?? null : null;
-    write(`builds/${label}.json`, { label, ok: true, repo: r, ref, sha, version, dir, deps: did });
-    slotInfo[label] = { repo: r, sha };
+    if (runtimeBuild && !version) throw new Error('the plugin header has no Version');
+    const assets = runtimeBuild ? await buildRuntimeAssets(dir, r === REPO_OF.free ? dir : freeDirFor(dir, srcs)) : null;
+    if (assets) did.push('npm run build');
+    write(`builds/${label}.json`, { label, ok: true, repo: r, ref, sha, version, dir, deps: did, ...(assets ? { assets } : {}) });
+    slotInfo[label] = { repo: r, sha, dir, assets, version };
     builds.push({ label, ok: true });
     const link = path.join(runDir, 'src', label);
     fs.rmSync(link, { force: true });
@@ -467,6 +475,10 @@ function useSlot(label, r, ref, slotName) {
     log(`checkout ${label}: ${sha.slice(0, 7)}${version ? ` v${version}` : ''}${did.length ? ` (${did.join(', ')})` : ''} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     return dir;
   } catch (e) {
+    if (e.buildResult) {
+      buildFailures[label] = e.buildResult;
+      log(`build ${label}: ${e.message}`);
+    }
     // The line that says what went wrong, not a tool's usage text.
     const lines = String(e.stderr || e.message).split('\n').map((l) => l.trim()).filter(Boolean);
     const msg = (lines.find((l) => /could not|failed to|error:|not found|denied|\b40[134]\b|unable to/i.test(l) && !/^\[|^install \[/.test(l)) ?? lines[0] ?? 'unknown error').slice(0, 300).replace(/AUTHORIZATION: basic \S+/gi, 'AUTHORIZATION: ***');
@@ -495,10 +507,19 @@ const hubStack = needHub && mode === 'full' && profileOf(REPO_OF.hub)?.stack?.ki
 for (const role of [...(needWp ? ['free', 'pro'] : []), ...(needHub ? ['hub'] : [])].filter((r) => REPO_OF[r])) {
   const own = role === selfRole;
   if (!own && mode !== 'full') continue;
-  if (prRefFor(role)) srcs[`${role}-pr`] = useSlot(`${role}-pr`, REPO_OF[role], prRefFor(role), 'pr');
-  if (mode === 'full') srcs[`${role}-dev`] = useSlot(`${role}-dev`, REPO_OF[role], profile.base_branch, 'dev');
+  if (prRefFor(role) && !(role === 'pro' && prRefFor('free') && !srcs['free-pr'] && mode === 'full')) srcs[`${role}-pr`] = await useSlot(`${role}-pr`, REPO_OF[role], prRefFor(role), 'pr', own ? sha : partners[role].headRefOid);
+  if (mode === 'full') srcs[`${role}-dev`] = await useSlot(`${role}-dev`, REPO_OF[role], profileOf(REPO_OF[role]).base_branch, 'dev');
+  if (role === 'pro' && !prRefFor(role) && srcs['free-pr'] && srcs['pro-dev'] && hasRuntimeBuild(profileOf(REPO_OF.pro))) {
+    const base = slotInfo['pro-dev'];
+    srcs['pro-pr'] = await useSlot('pro-pr', REPO_OF.pro, profileOf(REPO_OF.pro).base_branch, 'pr', null, base.sha);
+  }
 }
 srcs.pr = srcs[`${selfRole}-pr`];
+// A reproducible compiler failure that's absent on dev is a PR result.
+const runtimeRegressions = ['free', 'pro'].filter((role) => {
+  const failure = buildFailures[`${role}-pr`];
+  return failure?.status > 0 && failure.status < 126 && !failure.timeoutSeconds && srcs[`${role}-dev`] && slotInfo[`${role}-dev`]?.assets;
+});
 // A UI source change without a rebuilt bundle runs the old UI on every site,
 // for a repo that commits its build (the profile's `built_ui`).
 const bu = profile.built_ui;
@@ -520,7 +541,8 @@ const freePort = (start) => new Promise((resolve) => {
 // answers the agent scripts (lib/stub-renderer.mjs).
 const hubPorts = {};
 let stub = null;
-if (needHub && mode === 'full' && !hubStack) {
+const runtimeReady = !builds.some((b) => !b.ok);
+if (runtimeReady && needHub && mode === 'full' && !hubStack) {
   hubPorts.QA_HUB_PORT_PR = String(await freePort(18787));
   hubPorts.QA_HUB_PORT_DEV = String(await freePort(Number(hubPorts.QA_HUB_PORT_PR) + 1));
   hubPorts.QA_HUB_APP_PORT_PR = String(await freePort(15173));
@@ -542,10 +564,10 @@ const hubUrl = (which) => {
 };
 // QA_REDACT_FILE: the run's session tokens, which bin/qa-evidence keeps out of evidence (lib/redact.mjs).
 const envVars = { ...process.env, QA_RUN_DIR: runDir, QA_CACHE_DIR: CACHE, ...hubPorts, QA_EVIDENCE_DIR: path.join(runDir, 'evidence'), QA_REDACT_FILE: path.join(runDir, 'private', 'redact.list') };
-let rexBefore = new Set();
+let rexBefore = null;
 let qaSites = null;
 const rexSites = (r) => (Array.isArray(r) ? r : (r?.sites ?? [])).map((x) => ({ id: x.id, domain: x.domain }));
-if (hubStack) {
+if (runtimeReady && hubStack) {
   // Both Hubs are stacks the dashboard keeps (pr-hub-<n> and pr-hub-base); wait for each to be at its commit.
   const t0 = Date.now();
   if (!process.env.MIU_SANDBOX_USER) infra.push({ what: 'The Hub profile asks for test stacks, but this Miu has no Sandbox account (install.sh --sandbox-user)', impact: 'no Hub to test on', blocking: true });
@@ -570,7 +592,7 @@ if (hubStack) {
   write('hubs.json', stackHubs ?? {});
   log(`hub stacks: ${Object.entries(stackHubs ?? {}).map(([k, v]) => `${k} ${v.stack}${v.admin_state || v.admin_skipped ? '' : ' (admin not signed in)'}${v.app_state ? '' : ' (app not signed in)'}${v.wp_state ? '' : ' (wp-admin not signed in)'}`).join(', ') || 'none ready'} in ${((Date.now() - t0) / 1000).toFixed(0)}s`);
 }
-if (mode === 'full') {
+if (mode === 'full' && runtimeReady) {
   try {
     await withRex(async (rex) => {
       const st = await rex.call('stack_status');
@@ -605,11 +627,17 @@ if (mode === 'full') {
         // A stack's Hub is https; only the QA machine's Hubs need plain http allowed.
         await setConstants(w, { [pc.url]: on ? hubUrl(w) : null, ...(pc.allow_http ? { [pc.allow_http]: on && !hubStack ? true : null } : {}) });
       }
-      // Slot folders are <repo>-<slot>; the longer repo name first ("plugin-pro" starts with "plugin").
-      const names = Object.entries(REPO_OF).map(([k, v]) => [k, v.split('/')[1]]).sort((x, y) => y[1].length - x[1].length);
-      const label = (dir) => { if (!dir) return 'none'; const b = path.basename(dir); const hit = names.find(([, n]) => b.startsWith(`${n}-`)); return hit ? `${hit[0]}-${b.slice(hit[1].length + 1)}` : b; };
       for (const w of ['pr', 'dev']) {
-        qaSites[w].runs = Object.fromEntries(Object.entries(runs[w]).map(([k, v]) => [k, label(v)]));
+        qaSites[w].runs = {};
+        qaSites[w].assets = {};
+        for (const [slug, dir] of Object.entries(runs[w])) {
+          const [label, build] = Object.entries(slotInfo).find(([, b]) => b.dir === dir) ?? ['none', null];
+          qaSites[w].runs[slug] = label;
+          if (build?.assets) {
+            await verifyRuntimeAssets((file, max) => rexGet(SITES[w], file, max), slug, build.version, build.assets);
+            qaSites[w].assets[slug] = build.assets;
+          }
+        }
         if (needHub) qaSites[w].hub = hubUrl(w);
       }
       write('sites.json', qaSites);
@@ -642,6 +670,7 @@ if (mode === 'full') {
   }
 }
 async function rexCleanup() {
+  if (!rexBefore) return;
   for (const which of Object.keys(qaSites ?? {})) {
     try { await jobs().stopSite(which, 'the QA run ended'); }
     catch (e) { log(`WP-CLI job cleanup on ${which}: ${e.message}`); }
@@ -706,7 +735,16 @@ async function runFastChecks() {
   fast.flush(true);
   log('checks finished');
 }
-const fastDone = runFastChecks();
+const fastDone = runtimeReady ? runFastChecks() : Promise.resolve();
+
+const hubTargets = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(ctx, 'hubs.json'), 'utf8')); } catch { return {}; }
+})();
+const pluginUrls = (side) => [qaSites?.[side]?.url].filter(Boolean);
+const hubUrls = (side) => {
+  const h = hubTargets[side];
+  return [h?.hub, h?.admin, h?.app, h?.renderer].filter((v) => typeof v === 'string' && /^https?:\/\//.test(v));
+};
 
 // ---------------------------------------------------------------- 5. agent
 fs.mkdirSync(path.join(runDir, 'docs'), { recursive: true });
@@ -770,7 +808,30 @@ async function waitAndExit(reasons) {
   process.exit(0);
 }
 
-if (!flag('--skip-agent')) {
+if (runtimeRegressions.length) {
+  const evidenceDir = path.join(runDir, 'evidence');
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const criteria = [], issues = [];
+  for (const role of runtimeRegressions) {
+    const before = slotInfo[`${role}-dev`];
+    const scope = members.find((m) => m.repo === before.repo) ?? (role === 'pro' && !partners.pro ? members.find((m) => m.repo === REPO_OF.free) : null);
+    const prScope = scope ? { pr: scope.key } : {};
+    const capture = (side, label, output, exit) => {
+      const id = `ev-build-${role}-${side}`;
+      const file = `${id}.log`;
+      fs.writeFileSync(path.join(evidenceDir, file), scrub(output, secrets()));
+      fs.appendFileSync(path.join(evidenceDir, 'index.jsonl'), JSON.stringify({ id, kind: 'cmd', label, file, exit }) + '\n');
+      return id;
+    };
+    const devEvidence = capture('dev', `${role} dev build`, `Build passed at ${before.sha}\n`, 0);
+    const failure = buildFailures[`${role}-pr`];
+    const prEvidence = capture('pr', `${role} PR build`, String(failure.out ?? '').slice(-12000), failure.status);
+    const title = `The ${role === 'pro' ? 'Pro' : 'Free'} UI build fails on the PR`;
+    criteria.push({ id: criteria.length + 1, claim: `The ${role === 'pro' ? 'Pro' : 'Free'} UI builds`, visible: false, ...prScope, baseline: { status: 'same_before', evidence: [devEvidence], note: 'The dev build passed.' }, results: { rex: { status: 'blocked', evidence: [prEvidence], note: title } } });
+    issues.push({ title, kind: 'ci', severity: 'major', ...prScope, evidence: [prEvidence], user_impact: 'Rex cannot test the UI because the PR bundle did not build.' });
+  }
+  fs.writeFileSync(path.join(runDir, 'results.json'), JSON.stringify({ repo, pr, criteria, issues, environments: [{ id: 'rex', label: 'Rex' }] }));
+} else if (!flag('--skip-agent')) {
   // The agent account has its own node, claude and codex (lib/agentuser.mjs).
   // miu-bin comes first: it links bwrap to the copy bundled with Codex, the
   // one file the AppArmor profile lets create a user namespace (Ubuntu 24.04
@@ -909,7 +970,19 @@ await clearQaLicense(CACHE, reset).catch(() => log('QA license cleanup will be c
 // ---------------------------------------------------------------- 6. report
 // What validate() applies, from the list taken at the start, written after the
 // agent so that nothing it left in the run folder counts as a waiver.
-try { writeRunWaivers(runDir, waivers, { rm: rmAny }); } catch (e) { log(`waivers not applied: ${e.message}`); try { rmAny(path.join(runDir, 'waivers.json')); } catch { /* reported above */ } }
+const testedBases = Object.fromEntries(Object.entries(slotInfo).filter(([label]) => label.endsWith('-dev')).flatMap(([label, { repo, sha }]) => {
+  if (hubStack && label === 'hub-dev') return [];
+  const urls = label === 'hub-dev' ? hubUrls : pluginUrls;
+  return [[label, { repo, sha, devUrls: urls('dev'), prUrls: urls('pr') }]];
+}));
+if (hubStack) {
+  for (const [role, sha] of Object.entries(stackHubs?.dev?.applied ?? {})) {
+    if (!REPO_OF[role]) continue;
+    const urls = role === 'hub' ? hubUrls : (side) => [hubTargets[side]?.wp].filter(Boolean);
+    testedBases[`${role}-stack-dev`] = { repo: REPO_OF[role], sha, devUrls: urls('dev'), prUrls: urls('pr') };
+  }
+}
+try { writeRunWaivers(runDir, { ...waivers, testedBases }, { rm: rmAny }); } catch (e) { log(`waivers not applied: ${e.message}`); try { rmAny(path.join(runDir, 'waivers.json')); } catch { /* reported above */ } }
 const ledger = loadLedger(runDir);
 let raw;
 try { raw = JSON.parse(fs.readFileSync(path.join(runDir, 'results.json'), 'utf8')); } catch { raw = { criteria: [], environments: [], issues: [] }; }

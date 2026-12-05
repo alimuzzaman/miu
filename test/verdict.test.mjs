@@ -5,22 +5,34 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { validate, computeVerdict, forMember, renderComment, renderFull, loadLedger, summary } from '../lib/report.mjs';
+import { validate, computeVerdict, forMember, renderComment, renderFull, loadLedger, summary, pairBlockers } from '../lib/report.mjs';
 import { issueId, memberMatcher, writeRunWaivers } from '../lib/waivers.mjs';
-import { endLabels, LABELS } from '../lib/publish.mjs';
+import { endLabels, LABELS, failuresOf } from '../lib/publish.mjs';
 import { findings } from '../lib/fix.mjs';
 
 const MEMBERS = [{ key: 'acme/shop#7', repo: 'acme/shop', pr: 7, label: 'Free' }, { key: 'acme/shop-pro#3', repo: 'acme/shop-pro', pr: 3, label: 'Pro' }];
 const EV = ['ev-001', 'ev-002'];
+const DEV_EV = 'ev-003';
+const DEV_SHA = 'd'.repeat(40);
+const OBSERVED = 'The current cache loader was replaced.';
+const TESTED_BASES = {
+  'free-dev': { repo: 'acme/shop', sha: DEV_SHA, devUrls: ['https://dev.qa.test'], prUrls: ['https://pr.qa.test'] },
+  'pro-dev': { repo: 'acme/shop-pro', sha: DEV_SHA, devUrls: ['https://dev.qa.test'], prUrls: ['https://pr.qa.test'] },
+};
+const BASE = { observed: OBSERVED, status: 'same_failure', build: 'free-dev', sha: DEV_SHA, evidence: [DEV_EV], note: 'The approved switch replaces the same loader on both builds.' };
 const RULE = 'Never modify another plugin settings, drop-ins or .htaccess.';
 const handover = (extra = {}) => ({ kind: 'business', severity: 'blocker', title: 'The guided switch replaces the other cache plugin file.', rule: RULE, evidence: EV, ...extra });
 const crit = (id, status, extra = {}) => ({ id, claim: `claim ${id}`, visible: false, baseline: { status: 'reproduced', evidence: ['ev-001'] }, results: { A: { status, ...(status === 'pass' || status === 'fail' ? { evidence: EV } : {}) } }, ...extra });
 
-function run({ criteria, issues = [], waivers = null, members = [] }) {
+function run({ criteria, issues = [], waivers = null, members = [], testedBases = null, rowOf = (row) => row }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-verdict-'));
   fs.mkdirSync(path.join(dir, 'evidence'));
-  fs.writeFileSync(path.join(dir, 'evidence', 'index.jsonl'), EV.map((id) => { fs.writeFileSync(path.join(dir, 'evidence', `${id}.log`), 'x'); return JSON.stringify({ id, kind: 'cmd', label: id, file: `${id}.log`, exit: 0 }); }).join('\n') + '\n');
-  if (waivers) writeRunWaivers(dir, { members, waivers });
+  fs.writeFileSync(path.join(dir, 'evidence', 'index.jsonl'), [...EV, DEV_EV].map((id) => {
+    fs.writeFileSync(path.join(dir, 'evidence', `${id}.log`), `$ fixture\n${OBSERVED}\n`);
+    const side = id === DEV_EV ? 'dev' : 'pr';
+    return JSON.stringify(rowOf({ id, kind: 'cmd', label: id, file: `${id}.log`, cmd: `fixture https://${side}.qa.test/wp-admin/admin.php?page=migration`, exit: 0 }));
+  }).join('\n') + '\n');
+  if (waivers || testedBases) writeRunWaivers(dir, { members, waivers: waivers ?? [], testedBases });
   const { results, problems } = validate({ repo: 'acme/shop', pr: 7, head_sha: 'abcdef1234', environments: [{ id: 'A', label: 'A' }], criteria, issues }, loadLedger(dir), dir);
   const match = memberMatcher(members);
   return {
@@ -134,4 +146,58 @@ test('a pass with majors gets the same labels as a clean pass', () => {
   assert.deepEqual(endLabels(majors.verdict, majors.results, []), endLabels(clean.verdict, clean.results, []));
   assert.ok(endLabels(majors.verdict, majors.results, []).add.includes(LABELS.miuOk));
   assert.ok(endLabels('not_ok', majors.results, []).add.includes(LABELS.miuBugs));
+});
+
+test('the same failure on the pinned dev build is reported without blocking either PR or its pair', () => {
+  const issue = handover({ pr: 'acme/shop#7', baseline: BASE });
+  const r = run({
+    members: MEMBERS,
+    testedBases: TESTED_BASES,
+    criteria: [crit(1, 'fail', { pr: 'acme/shop#7', restates: issueId(issue) }), crit(2, 'pass', { pr: 'acme/shop-pro#3' })],
+    issues: [issue],
+  });
+  const free = r.member('acme/shop#7');
+  const pro = r.member('acme/shop-pro#3');
+  assert.equal(r.verdict, 'ok');
+  assert.equal(free.verdict, 'ok');
+  assert.deepEqual(pairBlockers(r.results, pro.results, () => 'Free #7'), []);
+  assert.deepEqual(failuresOf(r), []);
+  assert.deepEqual(findings(r.results), []);
+  assert.equal(r.results.criteria[0].results.A.status, 'fail');
+  assert.match(renderComment(free.results, free.verdict, { problems: r.problems }), /Already on dev[\s\S]*Dev evidence: ev-003\. PR evidence: ev-001, ev-002/);
+  assert.match(renderFull(r.results, r.verdict, { problems: r.problems, ledger: loadLedger(r.dir), runDir: r.dir }), /## Already on dev[\s\S]*ev-003/);
+});
+
+test('a new, worse, mismatched or unproven dev result still blocks', () => {
+  for (const baseline of [
+    { ...BASE, status: 'worse' }, { ...BASE, status: 'new_path' },
+    { ...BASE, sha: 'f'.repeat(40) }, { ...BASE, build: 'pro-dev' },
+    { ...BASE, evidence: ['ev-404'] }, { ...BASE, evidence: EV },
+  ]) {
+    const issue = handover({ pr: 'acme/shop#7', baseline, already_on_dev: true });
+    const r = run({
+      members: MEMBERS, criteria: [crit(1, 'fail', { restates: issueId(issue), already_on_dev_with: issueId(issue) })], issues: [issue],
+      testedBases: TESTED_BASES,
+    });
+    assert.equal(r.verdict, 'not_ok', JSON.stringify(baseline));
+    assert.equal(r.results.issues[0].already_on_dev, undefined);
+    assert.equal(r.results.criteria[0].already_on_dev_with, undefined);
+  }
+});
+
+
+test('baseline proof needs a separate target, the same path and symptom, and fresh confirming captures', () => {
+  for (const mutate of [
+    (row) => row.id === DEV_EV ? { ...row, cmd: row.cmd.replace('dev.qa.test', 'pr.qa.test') } : row,
+    (row) => row.id === DEV_EV ? { ...row, cmd: row.cmd.replace('page=migration', 'page=other') } : row,
+    (row) => row.id === EV[1] ? { ...row, file: `${EV[0]}.log` } : row,
+    (row) => row.id === EV[1] ? { ...row, carried_from: { round: 1 } } : row,
+    (row) => ({ ...row, kind: 'http', args: row.cmd, status: row.id === DEV_EV ? 403 : 500 }),
+    (row) => row.id === DEV_EV ? { ...row, exit: 1 } : row,
+  ]) {
+    const { verdict } = run({ criteria: [crit(1, 'pass')], issues: [handover({ baseline: BASE })], testedBases: TESTED_BASES, rowOf: mutate });
+    assert.equal(verdict, 'not_ok');
+  }
+  const { verdict } = run({ criteria: [crit(1, 'pass')], issues: [handover({ baseline: { ...BASE, observed: 'Different symptom.' } })], testedBases: TESTED_BASES });
+  assert.equal(verdict, 'not_ok');
 });

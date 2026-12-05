@@ -339,14 +339,14 @@ function buildSummary(dir) {
   return {
     context: r.context_line ?? '',
     claims: (r.criteria ?? []).map((c) => ({
-      id: c.id, claim: c.claim, state: failed(c) ? 'fail' : passed(c) ? 'pass' : setAside(c) ? 'untestable' : 'open', carried: c.carried_from ?? null,
+      id: c.id, claim: c.claim, alreadyOnDev: !!c.already_on_dev_with, state: failed(c) ? 'fail' : passed(c) ? 'pass' : setAside(c) ? 'untestable' : 'open', carried: c.carried_from ?? null,
       evidence: [...new Set(cells(c).flatMap((x) => x.evidence ?? []))],
       before: [...new Set(c.baseline?.evidence ?? [])],
       results: Object.entries(c.results ?? {}).map(([env, x]) => ({ env: (r.environments ?? []).find((e) => e.id === env)?.label ?? env, status: x.status, note: x.note ?? '', evidence: x.evidence ?? [] })),
       baseline: c.baseline ? { status: c.baseline.status, note: c.baseline.note ?? '', evidence: c.baseline.evidence ?? [] } : null,
     })),
     issues: [...(r.issues ?? [])].sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity)).map((i) => ({
-      severity: i.severity, title: i.title, impact: i.user_impact, claim: i.claim_broken, steps: i.steps ?? [], fix: i.suggested_fix ?? null,
+      severity: i.severity, title: i.title, impact: i.user_impact, claim: i.claim_broken, steps: i.steps ?? [], fix: i.suggested_fix ?? null, alreadyOnDev: i.already_on_dev ? i.baseline : null,
       evidence: [...new Set([...(i.evidence ?? []), ...((i.before_after?.images ?? []).filter((x) => /^ev-p?\d+$/.test(x ?? '')))])],
     })),
     notCovered: r.not_covered ?? [],
