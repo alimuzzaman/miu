@@ -21,7 +21,7 @@ import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, openCells, pairBlockers } from '../lib/report.mjs';
 import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
-import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, partnerSettled, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
+import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, markSettledPartners, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { codexBinary } from '../lib/codex.mjs';
 import { grantQaLicense, clearQaLicense } from '../lib/qa-license-reset.mjs';
@@ -383,17 +383,7 @@ const members = [
     return { key: keyOf(p), repo: p.repo, pr: p.number, sha: p.headRefOid, label: p.label, round: r };
   })),
 ];
-// A settled partner (lib/publish.mjs partnerSettled) is tested as code only:
-// the run never writes a status, a label or a comment to it.
-for (const m of members.slice(1)) {
-  if (noLabels) {
-    m.readOnly = true;
-    continue;
-  }
-  try { m.readOnly = partnerSettled(await getLabels(m.repo, m.pr)); }
-  catch (e) { m.readOnly = true; log(`labels not read on ${m.key}, so the run leaves it alone:`, e.message.split('\n')[0]); }
-  if (m.readOnly) log(`${m.key}: has a person's result or a test running, so this run tests its code and writes nothing to it`);
-}
+await markSettledPartners(members, { noLabels, log });
 const writable = members.filter((m) => !m.readOnly);
 // Findings people waived on these PRs before the round (lib/waivers.mjs),
 // taken now: a waiver given while the round runs counts from the next one.

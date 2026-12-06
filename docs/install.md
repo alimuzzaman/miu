@@ -202,9 +202,9 @@ For a direct CLI run that publishes a result without using labels, pass
 directory and the same service account, environment file, and encrypted systemd
 credential as `miu.service`. The slug is the App name in its GitHub URL,
 without `[bot]`. Miu verifies it with GitHub and stops if the App cannot
-access the repository. It posts the result to the primary PR through that App.
-Paired PRs are tested and reported in the run directory without posting to them.
-The normal license checks apply. Run this command without `--dry-run` or
+access the repository. The App posts a separate result to each PR in the run.
+On the same head, it edits its existing comment. This mode never reads or
+changes labels. The normal license checks apply. Run this command without `--dry-run` or
 `--manual-queue-start`.
 
 Install a trusted executable at `/usr/local/lib/miu/qa-license`. Miu requires

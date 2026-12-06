@@ -27,7 +27,7 @@ mock.module('../lib/ghuser.mjs', { namedExports: {
   collaborator() { assert.fail('A collaborator token was requested'); },
 } });
 const gh = await import('../lib/github.mjs');
-const { postMember } = await import('../lib/publish.mjs');
+const { markSettledPartners, postMember } = await import('../lib/publish.mjs');
 const { postRun } = await import('../lib/postrun.mjs');
 
 test('CLI reads PR metadata and posts as the App without requesting label data', async (t) => {
@@ -89,4 +89,59 @@ test('dashboard post rejects a label-free CLI run before it opens a GitHub conne
     fs.writeFileSync(path.join(dir, 'qa-run.json'), JSON.stringify({ githubApp: slug }));
     await assert.rejects(postRun(dir), /can only publish through its GitHub App/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a label-free pair posts each partner comment through the App and edits a same-head comment', async (t) => {
+  installed = true;
+  const members = [
+    { repo, pr: 12, sha },
+    { repo: 'owner/plugin-pro', pr: 13, sha: 'c'.repeat(40) },
+    { repo: 'owner/hub', pr: 14, sha: 'd'.repeat(40) },
+  ].map((member) => ({ ...member, key: `${member.repo}#${member.pr}`, body: `## Result for #${member.pr}\nFixture` }));
+  const existing = 'https://github.com/owner/plugin-pro/pull/13#issuecomment-91';
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method, headers, body }) => {
+    const endpoint = new URL(url).pathname;
+    assert.equal(headers.Authorization, 'Bearer test-app-token');
+    assert.doesNotMatch(endpoint, /\/labels\b/);
+    if (endpoint === '/graphql') {
+      const { query, variables } = JSON.parse(body);
+      assert.doesNotMatch(query, /\blabels\b/);
+      const member = members.find((m) => m.pr === variables.n);
+      assert.ok(member);
+      return Response.json({ data: { repository: { pullRequest: { headRefOid: member.sha } } } });
+    }
+    for (const m of members) {
+      const comments = `/repos/${m.repo}/issues/${m.pr}/comments`;
+      if (endpoint === comments && method === 'GET') {
+        if (m.pr !== 13) return Response.json([]);
+        const body = `<!-- miu pr=13 -->\n<!-- miu-sha=${m.sha} -->`;
+        return Response.json([
+          { id: 90, user: { login: 'person' }, body },
+          { id: 91, user: { login: actor }, body, html_url: existing },
+        ]);
+      }
+      if ((endpoint === comments && method === 'POST') ||
+        (m.pr === 13 && endpoint === `/repos/${m.repo}/issues/comments/91` && method === 'PATCH')) {
+        if (m.pr === 13) assert.equal(method, 'PATCH');
+        const comment = JSON.parse(body).body;
+        assert.ok(comment.startsWith(m.body));
+        assert.ok(comment.includes(`<!-- miu-sha=${m.sha} -->`));
+        writes.push([m.pr, method]);
+        return Response.json({ html_url: `https://github.com/${m.repo}/pull/${m.pr}#issuecomment-${m.pr}`, user: { login: actor } });
+      }
+      if (endpoint === `/repos/${m.repo}/statuses/${m.sha}` && method === 'POST') return Response.json({});
+    }
+    assert.fail(`Unexpected request: ${method} ${endpoint}`);
+  });
+
+  await gh.requireGitHubApp(slug);
+  await markSettledPartners(members, { noLabels: true, log: assert.fail });
+  const posted = [];
+  for (const member of members.filter((m) => !m.readOnly)) {
+    posted.push(await postMember({ ...member, round: 1, comment: member.body, fullMd: 'Fixture report', verdict: 'ok', appAuthor: actor, log: assert.fail }));
+  }
+  assert.deepEqual(writes, [[12, 'POST'], [13, 'PATCH'], [14, 'POST']]);
+  assert.equal(posted[1].url, existing);
+  assert.ok(posted.every((r) => r.url && !r.failed && r.labels === undefined));
 });
