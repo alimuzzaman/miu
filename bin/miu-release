@@ -274,8 +274,11 @@ worker() {
   fi
   flip "$LIB/sandbox-ci" "versions/$name/sandbox-ci"
   [ ! -f "$LIB/versions/$name/ci-mirror" ] || flip "$LIB/ci-mirror" "versions/$name/ci-mirror"
-  # A release without the PR-stack helper leaves the installed one as it is.
-  [ ! -f "$LIB/versions/$name/pr-stack" ] || flip "$LIB/pr-stack" "versions/$name/pr-stack"
+  # The PR-stack helper ($LIB/pr-stack, which the sudo rule names): an older
+  # release's own copy, or else the one the stack provider installed and named
+  # in $LIB/pr-stack.provider (docs/providers.md). Neither: left as it is.
+  if [ -f "$LIB/versions/$name/pr-stack" ]; then flip "$LIB/pr-stack" "versions/$name/pr-stack"
+  elif [ -L "$LIB/pr-stack.provider" ]; then flip "$LIB/pr-stack" "$(readlink "$LIB/pr-stack.provider")"; fi
   # The read-only run reader (install.sh's /etc/sudoers.d/miu-run-read names $LIB/run-read).
   [ ! -f "$LIB/versions/$name/run-read" ] || flip "$LIB/run-read" "versions/$name/run-read"
   [ ! -f "$src/bin/miu-ci-net" ] || ci_net "$name" "$src"

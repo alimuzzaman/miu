@@ -55,3 +55,24 @@ test('only a local fast check can set a bounded timeout', async () => {
     label: 'CI', sandbox_ci: { workflow: '.github/workflows/ci.yml' }, timeout_seconds: 1800,
   }), /needs a local command/);
 });
+
+test('project.json picks the stack and licence providers by name; none by default', () => {
+  put('project.json', {});
+  assert.deepEqual(project().providers, { stack: null, license: null });
+  put('project.json', { providers: { stack: 'acme', license: 'acme-licence' } });
+  assert.deepEqual(project().providers, { stack: 'acme', license: 'acme-licence' });
+  put('project.json', {});
+});
+
+test('a role "app" profile is a Hub (kind hub) unless it says otherwise', async () => {
+  const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-profiles-'));
+  fs.writeFileSync(path.join(dir, 'hub.json'), JSON.stringify({ repo: 'WPDevelopers/xspeed-hub', role: 'app', stack: { kind: 'full' } }));
+  fs.writeFileSync(path.join(dir, 'free.json'), JSON.stringify({ repo: 'WPDevelopers/xspeed', role: 'main' }));
+  process.env.MIU_PROFILES = dir;
+  const { profileOf } = await import(`../lib/project.mjs?profiles=${Date.now()}`);
+  assert.equal(profileOf('WPDevelopers/xspeed-hub').kind, 'hub');
+  assert.deepEqual(profileOf('WPDevelopers/xspeed-hub').stack, { kind: 'full' });
+  assert.equal(profileOf('WPDevelopers/xspeed').kind, 'wp-plugin');
+});
+

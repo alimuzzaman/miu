@@ -189,8 +189,10 @@ their own MCP settings.
 
 ### Optional QA license activation
 
-Set `MIU_QA_LICENSE_OTP=1` on the Miu service to let a QA run request a
-licensed reset for either warm WordPress site. An ordinary reset keeps the
+Set `MIU_QA_LICENSE_OTP=1` on the Miu service, and name a licence provider in
+`project.json` (docs/providers.md), to let a QA run request a licensed reset
+for either warm WordPress site. The rest of this section is the xSpeed
+provider (xspeed-dev-setup `miu/provider/xspeed`). An ordinary reset keeps the
 site unlicensed. Use `qasite reset pr licensed` or
 `qa_site_reset {"site":"pr","license":"licensed"}` for the licensed combo.
 Report-only runs and runs without Pro skip this step. Activation requires
@@ -221,7 +223,7 @@ group- nor world-writable. The helper receives one JSON request on stdin:
 The helper must bind attempts to the named QA site. For xSpeed, the setup repo
 uses Sandbox secrets to deliver the approved product-specific key to the
 activation worker. WordPress stores that key in the QA site's database.
-Miu polls the authorized Gmail plugin for up to 30 seconds. It requires
+The provider polls the authorized Gmail plugin for up to 30 seconds. It requires
 the xSpeed Cache Pro verification subject, the WPDeveloper sender, the
 configured recipient, and one fresh code naming the exact site URL in the
 body. Miu passes the code to the helper on stdin and records status only.

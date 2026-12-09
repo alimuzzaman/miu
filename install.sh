@@ -340,8 +340,9 @@ EOF
     install -o root -g root -m 0644 /dev/null "$ETC/ci-secret-names"
   fi
   # After the rule, which decides whether each release calls its own copy.
-  # The current release's worker, ci-mirror, PR-stack helper (lib/prstackctl.mjs,
-  # off until Settings has stacks.on) and GitHub's SSH host key (for repositories
+  # The current release's worker, ci-mirror, PR-stack helper (a stack
+  # provider's own, $LIB/pr-stack.provider, for a release that has none:
+  # docs/providers.md) and GitHub's SSH host key (for repositories
   # CI reads with a deploy key, /etc/miu/ci-mirrors), in $LIB/versions/<commit>,
   # behind $LIB/sandbox-ci, $LIB/ci-mirror and $LIB/pr-stack.
   "$LIB/miu-release" worker

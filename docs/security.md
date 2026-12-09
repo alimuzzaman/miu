@@ -162,11 +162,15 @@ the App's settings.
 
 ## Pull request test stacks
 
-With `--sandbox-user` and `"stacks": {"on": true}` in `runs/.config.json`, each
-pull request in Miu's queue gets a Sandbox stack that follows its branch (Sandbox
-`host follow`), for people to try. Miu reaches it only through
-`/usr/local/lib/miu/pr-stack` (`bin/miu-pr-stack`), run as the Sandbox account by
-one sudo rule. That command has five verbs (`mem`, `add`, `status`, `ports`, `remove`) and
+Test stacks come from a stack provider (docs/providers.md). This section is the
+xSpeed provider, kept in xspeed-dev-setup (`miu/provider/xspeed`) and installed
+root-owned in `/usr/local/lib/miu/providers/xspeed`.
+
+With `--sandbox-user`, the provider, and `"stacks": {"on": true}` in
+`runs/.config.json`, each pull request in Miu's queue gets a Sandbox stack that
+follows its branch (Sandbox `host follow`), for people to try. Miu reaches it
+only through `/usr/local/lib/miu/pr-stack` (the provider's `pr-stack`), run as
+the Sandbox account by one sudo rule. That command has five verbs (`mem`, `add`, `status`, `ports`, `remove`) and
 builds every Sandbox argument itself. Miu passes a stack name, a kind and branch
 names, and the command checks each one.
 
@@ -186,7 +190,7 @@ names, and the command checks each one.
   that names a Hub pull request shares that stack. It uses only the secrets its
   template names, through Sandbox; never a production key, and never
   xspeedcache.com or app.xspeedcache.com.
-- To test the admin console, `bin/qa-hub-signin` signs `miu-qa@wpdeveloper.com`
+- To test the admin console, the provider's `qa-hub-signin.mjs` signs `miu-qa@wpdeveloper.com`
   in. That address is staff only on test stacks (xspeed-dev-setup's full
   template), and every mail a stack sends lands in its own Mailpit, on this
   server's loopback. The helper reads the link there, deletes the mail, and
@@ -201,7 +205,7 @@ names, and the command checks each one.
   `staff_factor_without_secret`, naming the stack.
 - On the same stacks, the agent gets a wp-admin session on the stack's public
   WordPress (`wp-<stack>`) as its `miu-qa` administrator, for claims the Hub
-  must reach a site for (lib/wpsession.mjs, `pr-stack wp-session`). Miu makes
+  must reach a site for (the provider's `wpsession.mjs`, `pr-stack wp-session`). Miu makes
   the token and sends it to the stack on stdin; WordPress keeps only its hash
   and answers with signatures, so no output or log holds a working cookie. The
   storage state is in `private/` (0600), the token in `private/redact.list`,

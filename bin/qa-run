@@ -24,7 +24,6 @@ import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
 import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, markSettledPartners, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { codexBinary } from '../lib/codex.mjs';
-import { grantQaLicense, clearQaLicense } from '../lib/qa-license-reset.mjs';
 import { engineOf, ENGINES } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
 import { AGENT_USER, AGENT_QASITE, shareRunDir, rmAny, agentBasePath } from '../lib/agentuser.mjs';
@@ -36,10 +35,7 @@ import { notify } from '../lib/slack.mjs';
 import * as gh from '../lib/github.mjs';
 import { askToResolve, askToClose } from '../lib/conflict.mjs';
 import { findPartners, roleOf, keyOf } from '../lib/pairs.mjs';
-import { refusal as prStackRefusal } from '../lib/prstacks.mjs';
-import { startStub } from '../lib/stub-renderer.mjs';
-import { prepareHubStacks, signInsFor, dropSessions, grantSessions } from '../lib/hubstack.mjs';
-import { sudoRunner } from '../lib/prstackctl.mjs';
+import { loadProvider, dropSessions, NO_LICENSE } from '../lib/providers.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
@@ -493,7 +489,11 @@ const APP_ENV = path.resolve(ROOT, profileOf(REPO_OF.hub)?.env ?? 'env/hub/env.s
 const prRefFor = (role) => (role === selfRole ? prRef : partners[role] ? `refs/pull/${partners[role].number}/head` : null);
 const needWp = profile.kind === 'wp-plugin' || !!(partners.free || partners.pro);
 const needHub = profile.kind === 'hub' || !!partners.hub;
-// The Hub's profile can put both Hubs on Sandbox stacks instead (lib/hubstack.mjs).
+// The product's test stacks and QA licence, when project.json names providers
+// for them (lib/providers.mjs). None: no stacks, no licence.
+const stackProvider = await loadProvider('stack', { log });
+const licenseProvider = (await loadProvider('license', { log })) ?? NO_LICENSE;
+// The Hub's profile can put both Hubs on test stacks instead (the stack provider).
 const hubStack = needHub && mode === 'full' && profileOf(REPO_OF.hub)?.stack?.kind === 'full';
 for (const role of [...(needWp ? ['free', 'pro'] : []), ...(needHub ? ['hub'] : [])].filter((r) => REPO_OF[r])) {
   const own = role === selfRole;
@@ -529,7 +529,7 @@ const freePort = (start) => new Promise((resolve) => {
 });
 // Hub runs, and pairs with a Hub PR, get two Hubs, like the two QA sites:
 // pr (after) and dev (before). Both send renders to a stub renderer whose
-// answers the agent scripts (lib/stub-renderer.mjs).
+// answers the agent scripts (the stack provider's rendererStub).
 const hubPorts = {};
 let stub = null;
 const runtimeReady = !builds.some((b) => !b.ok);
@@ -538,13 +538,13 @@ if (runtimeReady && needHub && mode === 'full' && !hubStack) {
   hubPorts.QA_HUB_PORT_DEV = String(await freePort(Number(hubPorts.QA_HUB_PORT_PR) + 1));
   hubPorts.QA_HUB_APP_PORT_PR = String(await freePort(15173));
   hubPorts.QA_HUB_APP_PORT_DEV = String(await freePort(Number(hubPorts.QA_HUB_APP_PORT_PR) + 1));
-  try {
-    stub = await startStub(runDir, await freePort(18900));
+  if (stackProvider) try {
+    stub = await stackProvider.rendererStub(runDir, await freePort(18900));
     hubPorts.QA_STUB_RENDERER_URL = stub.url;
     log(`stub renderer: ${stub.url}`);
   } catch (e) { infra.push({ what: `The stub renderer did not start: ${e.message}`, impact: 'renders cannot be tested', blocking: false }); }
 }
-process.on('exit', () => { stub?.close(); try { dropSessions(runDir); } catch { /* gone */ } });
+process.on('exit', () => { stub?.close(); try { dropSessions(runDir, stackProvider); } catch { /* gone */ } });
 // Where the plugin finds each Hub: the app URL, which serves the dashboard and
 // passes /api to the server the way the live app does.
 let stackHubs = null;
@@ -564,19 +564,11 @@ if (runtimeReady && hubStack) {
   // Both Hubs are stacks the dashboard keeps (pr-hub-<n> and pr-hub-base); wait for each to be at its commit.
   const t0 = Date.now();
   if (!process.env.MIU_SANDBOX_USER) infra.push({ what: 'The Hub profile asks for test stacks, but this Miu has no Sandbox account (install.sh --sandbox-user)', impact: 'no Hub to test on', blocking: true });
+  else if (!stackProvider) infra.push({ what: 'The Hub profile asks for test stacks, but no stack provider is loaded (project.json "providers", docs/providers.md)', impact: 'no Hub to test on', blocking: true });
   else {
-    const signinBin = path.join(ROOT, 'bin/qa-hub-signin');
-    const signin = (args) => new Promise((resolve) => {
-      const child = spawn(process.execPath, [signinBin, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-      let out = '';
-      child.stdout.on('data', (d) => { out += d; });
-      child.on('close', (code) => resolve({ code, out }));
-    });
-    const r = await prepareHubStacks({
-      run: sudoRunner(process.env.MIU_SANDBOX_USER), signin, selfRole, pr: Number(pr), sha, partners,
+    const r = await stackProvider.prepareRun({
+      sandboxUser: process.env.MIU_SANDBOX_USER, selfRole, pr: Number(pr), sha, partners, areas,
       runDir, runsDir: path.dirname(runDir), log,
-      // A plugin PR paired with a Hub PR: its own areas say nothing about the console, so both.
-      need: selfRole === 'hub' ? signInsFor(areas) : { admin: true, app: true },
       sleep: (ms) => new Promise((res) => setTimeout(res, ms)),
     });
     stackHubs = r.hubs;
@@ -599,7 +591,7 @@ if (mode === 'full' && runtimeReady) {
     if (needWp) {
       const t0 = Date.now();
       qaSites = await ensureSites(log);
-      await clearQaLicense(CACHE, async (side) => {
+      await licenseProvider.clear(CACHE, async (side) => {
         mount(side, Object.fromEntries(['free', 'pro'].filter((role) => ROLES[role]).map((role) => [ROLES[role].slug, null])));
         await reset(side);
       });
@@ -756,12 +748,12 @@ if (process.env.MIU_QA_LICENSE_OTP === '1' && !dryRun && !flag('--skip-agent') &
   try {
     const checkedPartners = pairList.map((p) => ({ ...partnerData[keyOf(p)], repo: p.repo, role: p.role }));
     const heads = [[selfRole, prData], ...checkedPartners.map((p) => [p.role, p])];
-    const allowed = !prStackRefusal(repo, prData, checkedPartners) && heads.every(([role, data]) =>
+    const allowed = licenseProvider.admits(repo, prData, checkedPartners) && heads.every(([role, data]) =>
       data?.headRefOid && data.headRefOid === slotInfo[`${role}-pr`]?.sha &&
       data.author?.login && data.author.login !== 'dependabot[bot]');
     const targets = Object.fromEntries(Object.entries(qaSites).filter(([, site]) =>
       site.runs?.[ROLES.pro.slug] && site.runs[ROLES.pro.slug] !== 'none'));
-    available = allowed && Object.keys(targets).length === 2 && grantQaLicense(CACHE, targets);
+    available = allowed && Object.keys(targets).length === 2 && licenseProvider.grant(CACHE, targets);
   } catch {
     log('Optional QA license setup unavailable');
   }
@@ -796,8 +788,8 @@ async function waitAndExit(reasons) {
     }
   } catch { /* labels were never changed */ }
   stub?.close();
-  await clearQaLicense(CACHE, reset).catch(() => log('QA license cleanup will be checked on the next run'));
-  { const left = dropSessions(runDir); if (left.length) log(`wp-admin sessions not ended on ${left.join(', ')} (tried again on exit; they expire within 4 hours)`); }
+  await licenseProvider.clear(CACHE, reset).catch(() => log('QA license cleanup will be checked on the next run'));
+  { const left = dropSessions(runDir, stackProvider); if (left.length) log(`wp-admin sessions not ended on ${left.join(', ')} (tried again on exit; they expire within 4 hours)`); }
   if (mode === 'full') await rexCleanup().catch(() => {});
   spawnSync(APP_ENV, ['down'], { env: envVars, stdio: 'ignore' });
   for (const d of ['src', 'builds', 'stage']) rmAny(path.join(runDir, d));
@@ -848,8 +840,8 @@ if (runtimeRegressions.length) {
   // as its own account the agent gets the API key in its environment instead.
   if (AGENT_USER && auth?.settings?.apiKeyHelper) auth = { ...auth, settings: undefined, env: { ...auth.env, ANTHROPIC_API_KEY: readSecret('claude', 'apiKey') } };
   if (AGENT_USER) { try { shareRunDir(runDir); log(`agent account: ${AGENT_USER}`); } catch (e) { log(e.message); infra.push({ what: e.message, blocking: true }); auth = null; } }
-  // The Hub sign-in files: the agent may read them, after shareRunDir's rw grant (lib/hubstack.mjs).
-  if (AGENT_USER && hubStack) { try { grantSessions(runDir, AGENT_USER); } catch (e) { log(e.message); infra.push({ what: e.message, impact: 'the agent cannot use the Hub sign-ins', blocking: false }); } }
+  // The Hub sign-in files: the agent may read them, after shareRunDir's rw grant (the stack provider).
+  if (AGENT_USER && hubStack && stackProvider) { try { stackProvider.grantSessions(runDir, AGENT_USER); } catch (e) { log(e.message); infra.push({ what: e.message, impact: 'the agent cannot use the Hub sign-ins', blocking: false }); } }
   if (infra.some((p) => p.blocking)) await waitAndExit(infra.filter((p) => p.blocking));
   // Every call re-reads the whole conversation, so one 400k-character output
   // slows every later turn. Long output belongs in an evidence file.
@@ -961,7 +953,7 @@ if (runtimeRegressions.length) {
 
 await fastDone;
 steer.close(runDir);
-await clearQaLicense(CACHE, reset).catch(() => log('QA license cleanup will be checked on the next run'));
+await licenseProvider.clear(CACHE, reset).catch(() => log('QA license cleanup will be checked on the next run'));
 
 // ---------------------------------------------------------------- 6. report
 // What validate() applies, from the list taken at the start, written after the
@@ -1151,7 +1143,7 @@ if (dryRun) {
 }
 
 stub?.close();
-{ const left = dropSessions(runDir); if (left.length) log(`wp-admin sessions not ended on ${left.join(', ')} (tried again on exit; they expire within 4 hours)`); }
+{ const left = dropSessions(runDir, stackProvider); if (left.length) log(`wp-admin sessions not ended on ${left.join(', ')} (tried again on exit; they expire within 4 hours)`); }
 if (!flag('--keep-env')) {
   if (mode === 'full') await rexCleanup();
   spawnSync(APP_ENV, ['down'], { env: envVars, stdio: 'ignore' });

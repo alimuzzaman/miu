@@ -221,3 +221,27 @@ test('the run reader goes in with the worker, behind $LIB/run-read', linux, () =
   assert.equal(fs.readlinkSync(path.join(s.lib, 'run-read')), `versions/${one}/run-read`);
   assert.match(spawnSync(path.join(s.lib, 'run-read'), ['ls', 'x'], { encoding: 'utf8' }).stdout, /^reader ls x/);
 });
+
+test('the PR-stack helper: a release that has none of its own uses the stack provider\'s, and a rollback the old release\'s', linux, () => {
+  const s = server();
+  fs.writeFileSync(path.join(s.src, 'bin/miu-pr-stack'), '#!/usr/bin/env bash\necho old-helper\n', { mode: 0o755 });
+  const one = s.commit('one');
+  assert.equal(s.run('deploy', one).status, 0);
+  assert.equal(fs.readlinkSync(path.join(s.lib, 'pr-stack')), `versions/${one}/pr-stack`);
+  // The provider's installer puts its worker in and names it.
+  fs.mkdirSync(path.join(s.lib, 'providers/acme'), { recursive: true });
+  script(path.join(s.lib, 'providers/acme/pr-stack'), 'echo provider-helper');
+  fs.symlinkSync('providers/acme/pr-stack', path.join(s.lib, 'pr-stack.provider'));
+  fs.rmSync(path.join(s.src, 'bin/miu-pr-stack'));
+  const two = s.commit('two');
+  let r = s.run('deploy', two);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readlinkSync(path.join(s.lib, 'pr-stack')), 'providers/acme/pr-stack');
+  assert.match(spawnSync(path.join(s.lib, 'pr-stack'), { encoding: 'utf8' }).stdout, /provider-helper/);
+  r = s.run('rollback');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readlinkSync(path.join(s.lib, 'pr-stack')), `versions/${one}/pr-stack`, 'the old release runs its own helper again');
+  r = s.run('deploy', two);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readlinkSync(path.join(s.lib, 'pr-stack')), 'providers/acme/pr-stack', 'and forward again, the provider\'s');
+});
