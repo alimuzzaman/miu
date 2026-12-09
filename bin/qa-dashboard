@@ -2193,6 +2193,7 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/mcp/gmail/test') {
         const login = conn.authFor('codex', 'plan');
         if (!login.env.CODEX_HOME) return json({ ok: false, error: 'Sign in to Codex in AI & agents first.' });
+        if (!licenseProvider.name) return json({ ok: false, error: 'No licence provider is configured (project.json "providers"), so Miu does not use Gmail.' });
         gmailCheck ??= licenseProvider.checkMailbox(codexBinary(), conn.applyAuth(process.env, login))
           .catch(() => ({ ok: false })).finally(() => { gmailCheck = undefined; });
         gmailCheck.then((result) => json(result.ok ? result : {

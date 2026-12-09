@@ -543,6 +543,7 @@ if (runtimeReady && needHub && mode === 'full' && !hubStack) {
     hubPorts.QA_STUB_RENDERER_URL = stub.url;
     log(`stub renderer: ${stub.url}`);
   } catch (e) { infra.push({ what: `The stub renderer did not start: ${e.message}`, impact: 'renders cannot be tested', blocking: false }); }
+  else infra.push({ what: 'No stack provider is loaded, so no stub renderer started for the Hubs (project.json "providers")', impact: 'renders cannot be tested', blocking: false });
 }
 process.on('exit', () => { stub?.close(); try { dropSessions(runDir, stackProvider); } catch { /* gone */ } });
 // Where the plugin finds each Hub: the app URL, which serves the dashboard and

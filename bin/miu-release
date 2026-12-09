@@ -274,11 +274,16 @@ worker() {
   fi
   flip "$LIB/sandbox-ci" "versions/$name/sandbox-ci"
   [ ! -f "$LIB/versions/$name/ci-mirror" ] || flip "$LIB/ci-mirror" "versions/$name/ci-mirror"
-  # The PR-stack helper ($LIB/pr-stack, which the sudo rule names): an older
-  # release's own copy, or else the one the stack provider installed and named
-  # in $LIB/pr-stack.provider (docs/providers.md). Neither: left as it is.
-  if [ -f "$LIB/versions/$name/pr-stack" ]; then flip "$LIB/pr-stack" "versions/$name/pr-stack"
-  elif [ -L "$LIB/pr-stack.provider" ]; then flip "$LIB/pr-stack" "$(readlink "$LIB/pr-stack.provider")"; fi
+  # The PR-stack helper ($LIB/pr-stack, which the sudo rule names). A release
+  # with providers (lib/providers.mjs) uses the one the stack provider
+  # installed and named in $LIB/pr-stack.provider (docs/providers.md), even if
+  # it carries a bin/miu-pr-stack; an older release uses its own copy.
+  local link
+  if [ -f "$src/lib/providers.mjs" ]; then
+    link=$(readlink "$LIB/pr-stack.provider" 2>/dev/null || true)
+    if [[ $link =~ ^providers/[a-z0-9][a-z0-9-]*/pr-stack$ ]]; then flip "$LIB/pr-stack" "$link"
+    else say "No stack provider worker named in $LIB/pr-stack.provider; $LIB/pr-stack left as it is"; fi
+  elif [ -f "$LIB/versions/$name/pr-stack" ]; then flip "$LIB/pr-stack" "versions/$name/pr-stack"; fi
   # The read-only run reader (install.sh's /etc/sudoers.d/miu-run-read names $LIB/run-read).
   [ ! -f "$LIB/versions/$name/run-read" ] || flip "$LIB/run-read" "versions/$name/run-read"
   [ ! -f "$src/bin/miu-ci-net" ] || ci_net "$name" "$src"

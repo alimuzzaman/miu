@@ -232,7 +232,8 @@ test('the PR-stack helper: a release that has none of its own uses the stack pro
   fs.mkdirSync(path.join(s.lib, 'providers/acme'), { recursive: true });
   script(path.join(s.lib, 'providers/acme/pr-stack'), 'echo provider-helper');
   fs.symlinkSync('providers/acme/pr-stack', path.join(s.lib, 'pr-stack.provider'));
-  fs.rmSync(path.join(s.src, 'bin/miu-pr-stack'));
+  // A release with providers uses the provider's, even if it still carries a helper of its own.
+  fs.writeFileSync(path.join(s.src, 'lib/providers.mjs'), 'export const providers = true;\n');
   const two = s.commit('two');
   let r = s.run('deploy', two);
   assert.equal(r.status, 0, r.stderr);

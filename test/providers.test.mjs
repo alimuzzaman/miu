@@ -128,3 +128,36 @@ test('without a stack provider no stack is wanted or listed', async () => {
   assert.equal(NO_STACKS.view('o/r#1'), null);
   await NO_STACKS.scan({ open: null });
 });
+
+test('the real trust check accepts a tree only its owner can change, and refuses one write bit or symlink', () => {
+  // As root's stand-in, the test's own account; the walk up stops at the temporary folder.
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-trust-'));
+  fs.chmodSync(top, 0o755);
+  const dir = path.join(top, 'acme');
+  fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+  fs.chmodSync(dir, 0o755); fs.chmodSync(path.join(dir, 'sub'), 0o755);
+  for (const f of ['index.mjs', 'sub/x.mjs']) { fs.writeFileSync(path.join(dir, f), ''); fs.chmodSync(path.join(dir, f), 0o644); }
+  const as = { root: process.getuid(), top };
+  assert.equal(trustedTree(dir, as), true);
+  assert.equal(trustedTree(dir), process.getuid() === 0 && trustedPath(top), 'as root by default');
+  fs.chmodSync(path.join(dir, 'sub/x.mjs'), 0o664);
+  assert.equal(trustedTree(dir, as), false, 'a group-writable file deep inside');
+  fs.chmodSync(path.join(dir, 'sub/x.mjs'), 0o644);
+  fs.chmodSync(top, 0o775);
+  assert.equal(trustedTree(dir, as), false, 'a group-writable folder above it');
+  fs.chmodSync(top, 0o755);
+  fs.symlinkSync('/etc/hostname', path.join(dir, 'sub/link'));
+  assert.equal(trustedTree(dir, as), false, 'a symlink inside');
+});
+
+test('with no stack provider, sessions a provider listed are named, not silently dropped', (t) => {
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-drop-'));
+  fs.mkdirSync(path.join(runDir, 'private'));
+  fs.writeFileSync(path.join(runDir, 'private', 'wp-sessions.json'), JSON.stringify(['pr-hub-7', 'bad name!']));
+  const said = [];
+  t.mock.method(console, 'error', (m) => said.push(m));
+  assert.deepEqual(dropSessions(runDir, null), []);
+  assert.match(said.join('\n'), /no stack provider is loaded, so the sessions it opened on pr-hub-7 were not ended/);
+  assert.doesNotMatch(said.join('\n'), /bad name/);
+  assert.equal(fs.existsSync(path.join(runDir, 'private')), false);
+});
