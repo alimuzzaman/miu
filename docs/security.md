@@ -199,10 +199,15 @@ names, and the command checks each one.
   logged or written. The stack's authenticator secret is kept in
   `runs/.stacks/<stack>.totp` (0600), bound to that stack's incarnation, and
   deleted when the stack is removed. An add keeps it, since the stack (and the
-  factor on its Hub) may survive one, and a file from another incarnation is
-  never used. Admin and app sign in each on their own; when the address already
-  has a factor and Miu holds no secret for it, the admin side fails as
-  `staff_factor_without_secret`, naming the stack.
+  factor on its Hub) may survive one. A file from another incarnation (a
+  migration can give the stack a new record while its Hub database stays) is
+  tried once per incarnation: if the Hub takes its code, it is kept for the new
+  incarnation; if the Hub has no factor, a new enrollment replaces it; if the
+  Hub refuses the code, it is kept and marked refused, and later sign-ins fail
+  as `staff_factor_without_secret` without trying it again, because each wrong
+  code counts toward the Hub's lockout. Admin and app sign in each on their
+  own; when the address already has a factor and Miu holds no secret for it,
+  the admin side fails as `staff_factor_without_secret`, naming the stack.
 - On the same stacks, the agent gets a wp-admin session on the stack's public
   WordPress (`wp-<stack>`) as its `miu-qa` administrator, for claims the Hub
   must reach a site for (the provider's `wpsession.mjs`, `pr-stack wp-session`). Miu makes
