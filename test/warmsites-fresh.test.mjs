@@ -7,7 +7,7 @@ import path from 'node:path';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-warm-'));
 process.env.QA_REX_SITES = path.join(tmp, 'Sites');
 process.env.QA_CACHE_DIR = path.join(tmp, 'cache');
-const { clearImportFixture, mount, webFresh, SITES } = await import('../lib/warmsites.mjs');
+const { clearImportFixture, loginLink, mount, webFresh, SITES } = await import('../lib/warmsites.mjs');
 
 // A fake PHP: answers each probe from a script of states.
 const fakePhp = (answers) => {
@@ -87,4 +87,20 @@ test('a clean reset never removes an import fixture in a redirected MU plugin fo
   } finally {
     fs.unlinkSync(folder);
   }
+});
+
+test('a login answer gives its link, from any of the shapes RexEnv has used', () => {
+  const link = 'https://qa-pr.rex:8543/wp-login.php?x=1';
+  for (const r of [{ result: { loginUrl: link } }, { loginUrl: link }, { url: link }]) assert.equal(loginLink(r), link);
+});
+
+test('a login answer with no link fails by name and never echoes its values', () => {
+  const secret = 'https://qa-pr.rex:8543/elsewhere?token=abc';
+  const answers = [{ result: { login: secret } }, { url: `${secret} x` }, { loginUrl: 'ftp://qa-pr.rex/token=abc' },
+    { url: 'javascript:alert(1)' }, { url: '' }, { url: 42 }, {}, null, 'text'];
+  for (const r of answers) {
+    const values = r && typeof r === 'object' ? Object.values(r).map(String).filter(Boolean) : [];
+    assert.throws(() => loginLink(r), (e) => /^login_url_not_a_link:/.test(e.message) && !e.message.includes('token=abc') && values.every((v) => !e.message.includes(v)));
+  }
+  assert.throws(() => loginLink(null), /keys: null\)$/);
 });
