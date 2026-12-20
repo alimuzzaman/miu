@@ -622,13 +622,33 @@ let prSrc = null;
 let devSrc = null;
 const fastLines = new Map((profile.fast_checks ?? []).map((c) => [c.label, `- ${c.label}: waiting`]));
 const writeFast = (done) => write('fast-checks.md', ['# Fast checks on the PR head', '', done ? '' : '_Still running; read this file again later._', '', ...fastLines.values()].join('\n'));
+// The check runs in its own process group so the timeout reaches npm, node
+// and whatever they started, not just bash: on 2026-12-15 a hung Hub
+// `test:db` survived the SIGTERM to bash, kept the output pipe open, so
+// 'close' never fired and the run held the lock for five days. It finishes
+// on 'exit' (output a stray grandchild still holds is not waited for), and
+// the group is killed afterwards so nothing it started outlives it.
 const runCmd = (cmd, dir) => new Promise((resolve) => {
-  const child = spawn('bash', ['-c', cmd], { cwd: dir, env: { ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: srcs['free-pr'] ?? srcs['free-dev'] ?? '' } });
-  let out = '';
+  const child = spawn('bash', ['-c', cmd], { cwd: dir, detached: true, env: { ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: srcs['free-pr'] ?? srcs['free-dev'] ?? '' } });
+  let out = '', done = false, timedOut = false;
   child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { out += d; });
-  const timer = setTimeout(() => child.kill('SIGTERM'), 20 * 60 * 1000);
-  child.on('close', (status) => { clearTimeout(timer); resolve({ status, out }); });
-  child.on('error', (e) => { clearTimeout(timer); resolve({ status: -1, out: String(e) }); });
+  const killGroup = (sig) => { try { process.kill(-child.pid, sig); } catch { /* already gone */ } };
+  const finish = (r) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    killGroup('SIGKILL');
+    resolve(r);
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    out += '\n[qa] check timed out after 20 minutes; stopped it\n';
+    killGroup('SIGTERM');
+    setTimeout(() => { killGroup('SIGKILL'); finish({ status: 124, out }); }, 10000).unref();
+  }, 20 * 60 * 1000);
+  // Give the pipes a moment to drain the last lines after the shell exits.
+  child.on('exit', (status, signal) => setTimeout(() => finish({ status: timedOut ? 124 : status ?? (signal ? 128 : -1), out }), 2000));
+  child.on('error', (e) => finish({ status: -1, out: String(e) }));
 });
 const secs = (t0) => `${Math.round((Date.now() - t0) / 1000)}s`;
 async function runFastChecks() {

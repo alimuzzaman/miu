@@ -895,6 +895,26 @@ function sweepCrashed() {
   }
 }
 setInterval(() => { try { sweepCrashed(); } catch (e) { console.error('crash sweep:', e.message); } }, 5 * 60 * 1000);
+
+// A run that is still going after 4 hours is stuck (the longest real ones take
+// about 80 minutes). It holds the run lock, so every queued PR waits behind it:
+// Hub #850 did so for five days in December 2026. Stop it like a crash, so it
+// is not queued again into the same hang, and give the PR its labels back.
+const STUCK_MS = 4 * 3600 * 1000;
+function sweepStuck() {
+  for (const name of liveRuns()) {
+    const dir = path.join(RUNS, name);
+    const m = runMeta(dir);
+    const started = Date.parse(m?.started ?? 0);
+    if (!m?.pid || !started || Date.now() - started < STUCK_MS) continue;
+    console.error(`run ${name}: still going after ${Math.round((Date.now() - started) / 60000)} minutes; stopping it`);
+    try { fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] stopped: still going after 4 hours, so it was treated as stuck\n`); } catch { /* disk full */ }
+    try { process.kill(-m.pid, 'SIGTERM'); } catch { try { process.kill(m.pid, 'SIGTERM'); } catch { /* gone */ } }
+    setTimeout(() => { try { process.kill(-m.pid, 'SIGKILL'); } catch { /* gone */ } }, 15000).unref();
+    cleanupRun(dir, 'still going after 4 hours; stopped as stuck, without asking for another test', { crashed: true });
+  }
+}
+setInterval(() => { try { sweepStuck(); } catch (e) { console.error('stuck sweep:', e.message); } }, 5 * 60 * 1000);
 setTimeout(() => { try { sweepCrashed(); } catch (e) { console.error('crash sweep:', e.message); } }, 30 * 1000);
 
 // The agent makes its own folders in a run (copied plugins with node_modules,
