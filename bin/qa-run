@@ -46,6 +46,7 @@ import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs
 import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
 import { buildRuntimeAssets, hasRuntimeBuild, verifyRuntimeAssets } from '../lib/runtime-assets.mjs';
 import { LANE, qasiteShim } from '../lib/lane.mjs';
+import { claim, EVERYTHING } from '../lib/claims.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -126,8 +127,8 @@ for (const ref of issueRefs) {
 // of it, the dev side runs dev everywhere, and each PR gets the report.
 const selfRole = roleOf(repo);
 const selfKey = `${repo}#${pr}`;
-let partners = {};
-try { partners = await findPartners(repo, prData); } catch (e) { infra.push({ what: `Could not look for related PRs in the other repos: ${e.message.split('\n')[0]}`, blocking: false }); }
+let partners = {}, pairRead = true;
+try { partners = await findPartners(repo, prData); } catch (e) { pairRead = false; infra.push({ what: `Could not look for related PRs in the other repos: ${e.message.split('\n')[0]}`, blocking: false }); }
 const pairList = Object.values(partners);
 const partnerData = {};
 if (pairList.length) {
@@ -144,6 +145,20 @@ if (pairList.length) {
   log(`pair: ${pairList.map((p) => `${p.label} #${p.number} (${p.how})`).join(', ')}`);
 }
 write('pair.json', pairList.map(({ role, repo: r, label, number, title, headRefName, headRefOid, url, how }) => ({ role, repo: r, label, number, title, headRefName, headRefOid, url, how })));
+// Nothing is changed yet: no label, worktree or site. Another test may hold what
+// this one needs (lib/claims.mjs); then the dashboard puts it back in the line.
+{
+  const usesHub = (selfRole === 'hub' || !!partners.hub) && profileOf(roles().hub?.repo)?.stack?.kind === 'full';
+  const held = claim(path.join(LANE ? path.resolve(CACHE, '../..') : CACHE, 'claims'), path.basename(runDir),
+    [`lane:${LANE}`, `pr:${selfKey}`, ...pairList.map((p) => `pr:${keyOf(p)}`), ...(usesHub ? ['hub'] : []), ...(pairRead ? [] : [EVERYTHING])]);
+  if (!held.release) {
+    const what = `${held.by} is using ${held.taken === 'hub' ? 'the Hub base stack' : held.taken === EVERYTHING ? 'the server, and the pair of one of the two is unknown' : held.taken.replace(/^pr:/, '').replace(/^lane:.*/, 'this lane')}`;
+    fs.writeFileSync(path.join(runDir, 'waiting.json'), JSON.stringify({ at: new Date().toISOString(), reasons: [what], beside: held.by }, null, 2));
+    log(`waiting: ${what}`);
+    process.exit(0);
+  }
+  process.on('exit', held.release);
+}
 // Older code and the dashboard still read the sibling-repo companion.
 const companion = profile.sibling ? Object.values(partners).find((p) => p.repo === profile.sibling.repo) ?? null : null;
 write('companion.json', companion ?? {});

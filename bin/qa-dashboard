@@ -40,7 +40,7 @@ import * as waive from '../lib/waivers.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost, MAX_PARALLEL, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost, requeueBeside, MAX_PARALLEL, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
 import { sweepFastChecks } from '../lib/fastchecks.mjs';
@@ -102,8 +102,10 @@ function diskState() {
 // Runs this dashboard started that have not written qa-run.json yet, by name.
 const starting = new Map();
 const UNNAMED = 'started from a terminal';
-function liveRuns() {
-  const named = fs.existsSync(RUNS) ? fs.readdirSync(RUNS, { withFileTypes: true }).filter((d) => d.isDirectory() && isLive(path.join(RUNS, d.name))).map((d) => d.name) : [];
+// waiting: also the runs that stopped to wait and still clean up, which keep their lane and their claims until they end.
+function liveRuns({ waiting = false } = {}) {
+  const on = waiting ? (dir) => runAlive(dir) : isLive;
+  const named = fs.existsSync(RUNS) ? fs.readdirSync(RUNS, { withFileTypes: true }).filter((d) => d.isDirectory() && on(path.join(RUNS, d.name))).map((d) => d.name) : [];
   for (const name of starting.keys()) {
     if (fs.existsSync(path.join(RUNS, name, 'qa-run.json'))) starting.delete(name);
     else if (!named.includes(name)) named.push(name);
@@ -930,7 +932,13 @@ function reclaimWaited() {
     if (runAlive(dir) && !fs.existsSync(path.join(dir, 'waiting.json'))) continue;
     startedFrom.delete(name);
     fs.rmSync(path.join(dir, STARTED_FROM), { force: true });
-    const names = stackWaited(readJson(path.join(dir, 'waiting.json'))?.reasons);
+    const waited = readJson(path.join(dir, 'waiting.json'));
+    if (waited?.beside) {
+      requeueBeside(queue, entry); saveQueue();
+      console.error(`queue: ${entry.repo}#${entry.pr} is back in the line: ${waited.reasons?.[0]}`);
+      continue;
+    }
+    const names = stackWaited(waited?.reasons);
     if (!names.length) continue;
     const { deferred } = requeueWaited(queue, entry, names, Date.now(), stackOf);
     saveQueue();
@@ -971,7 +979,7 @@ function memFreeGB() {
 }
 const hubOnStacks = () => profileOf(roles().hub?.repo)?.stack?.kind === 'full';
 async function besideLive(q, lives) {
-  if (parallelOf(getConfig()) < 2) return null;
+  if (!lives.length && parallelOf(getConfig()) < 2) return null;
   let keys = null;
   try { keys = [`${q.repo}#${q.pr}`, ...Object.values(await partnersOf(q.repo, q.pr)).map((x) => `${x.repo}#${x.number}`)]; } catch (e) { console.error('pair lookup:', e.message); }
   // A run whose pair nobody knows yet: what may run beside it is not known either.
@@ -984,8 +992,9 @@ async function besideLive(q, lives) {
 
 async function pump() {
   if (pumping) return;
-  const lives = liveRuns();
-  if (lives.length >= parallelOf(getConfig()) || lives.includes(UNNAMED)) return;
+  const lives = liveRuns({ waiting: true });
+  const full = () => lives.length >= parallelOf(getConfig());
+  if (full() || lives.includes(UNNAMED)) return;
   // The lanes in use; a run without one has the main worktrees and sites.
   const lane = freeLane(lives.map((name) => (runMeta(path.join(RUNS, name)) ?? starting.get(name))?.lane ?? ''));
   if (lane === null || (lives.length && memFreeGB() < SECOND_FREE_GB)) return;
@@ -1027,7 +1036,7 @@ async function pump() {
   let next = null;
   pumping = true;
   try {
-    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => liveRuns().join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), log: (m) => console.error(m) });
+    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), log: (m) => console.error(m) });
     if (took.dropped.length || took.next) saveQueue();
     next = took.next;
   } finally { pumping = false; }
@@ -1417,7 +1426,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, l
   const mode = getConfig().connections[engine];
   if (mode === 'off') return { error: `${ENGINES[engine].label} is turned off under AI connections` };
   // Only the queue starts a test beside another one (pump, which checked it against beside).
-  const busy = liveRuns().find((x) => !beside.includes(x));
+  const busy = liveRuns({ waiting: beside.length > 0 }).find((x) => !beside.includes(x));
   if (busy) return { error: `Run ${busy} is still going. ${beside.length ? 'It started meanwhile' : 'Queue this one instead'}.` };
   const name = `${repo.split('/')[1]}-${pr}-${model.replace('claude-', '')}-${new Date().toISOString().slice(5, 19).replace(/[-:T]/g, '')}`;
   const dir = path.join(RUNS, name);

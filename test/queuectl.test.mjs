@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS, parallelOf, freeLane, besideReason, requeueBeside } from '../lib/queuectl.mjs';
 
 const auto = { mode: 'auto', paused: false };
 const manual = { mode: 'manual', paused: false };
@@ -297,6 +297,8 @@ test('what cannot run beside a run: its own pull requests, or a second one on th
   assert.match(besideReason(['o/free#9', 'o/pro#2'], free, isHub), /r1 is testing/, 'a partner counts');
   assert.match(besideReason(['o/hub#9'], hub, isHub), /Hub base stack/);
   assert.match(besideReason(['o/pro#8', 'o/hub#9'], hub, isHub), /Hub base stack/, 'a plugin PR paired with a Hub PR too');
+  assert.match(besideReason(['o/pro#1'], free, isHub), /scratch sites/, 'the same number in another repo');
+  assert.match(besideReason(['o/pro#12'], free, isHub), /scratch sites/);
   assert.match(besideReason(null, free, isHub), /could not be read/);
   assert.equal(besideReason(null, [], isHub), null, 'alone, an unread pair does not matter');
 });
@@ -310,4 +312,12 @@ test('an entry that cannot run beside the others keeps its place, and the next o
   const none = await takeNext(line, st, { readPr: async () => null, asks, beside: async () => 'busy' });
   assert.equal(none.next, null);
   assert.deepEqual(line.map((q) => q.pr), [1, 3]);
+});
+
+test('a run that found its place taken goes back first in line, and to the back after three tries', () => {
+  const line = [{ repo: 'o/r', pr: 5 }];
+  let q = { repo: 'o/r', pr: 1, by: 'person' };
+  for (let i = 0; i < 3; i++) { q = requeueBeside(line, q); assert.equal(line[0].pr, 1); line.shift(); }
+  requeueBeside(line, q);
+  assert.deepEqual(line.map((x) => x.pr), [5, 1]);
 });
