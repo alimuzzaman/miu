@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
 
 const auto = { mode: 'auto', paused: false };
 const manual = { mode: 'manual', paused: false };
@@ -275,4 +275,39 @@ test('a failing pair check starts the entry, as an unreadable label does', async
   const line = [{ repo: 'o/free', pr: 896, by: 'person', at: 1000 }];
   const took = await takeNext(line, st, { readPr: async () => null, asks, covered: async () => { throw new Error('GitHub down'); } });
   assert.equal(took.next.pr, 896);
+});
+
+test('two at once: off unless set to two, and the second run gets the free lane', () => {
+  assert.equal(parallelOf({}), 1);
+  assert.equal(parallelOf({ testParallel: 9 }), 1);
+  assert.equal(parallelOf({ testParallel: 2 }), 2);
+  assert.equal(freeLane([]), '');
+  assert.equal(freeLane(['']), '2');
+  assert.equal(freeLane(['2']), '', 'the first run ended: the main lane is free again');
+  assert.equal(freeLane(['', '2']), null);
+});
+
+test('what cannot run beside a run: its own pull requests, or a second one on the Hub base stack', () => {
+  const isHub = (k) => k.startsWith('o/hub#');
+  const free = [{ name: 'r1', keys: ['o/free#1', 'o/pro#2'] }], hub = [{ name: 'r2', keys: ['o/free#3', 'o/hub#4'] }];
+  assert.equal(besideReason(['o/free#9'], [], isHub), null);
+  assert.equal(besideReason(['o/free#9'], free, isHub), null);
+  assert.equal(besideReason(['o/hub#9'], free, isHub), null, 'one Hub test beside a plugin test');
+  assert.match(besideReason(['O/Pro#2'], free, isHub), /r1 is testing O\/Pro#2/);
+  assert.match(besideReason(['o/free#9', 'o/pro#2'], free, isHub), /r1 is testing/, 'a partner counts');
+  assert.match(besideReason(['o/hub#9'], hub, isHub), /Hub base stack/);
+  assert.match(besideReason(['o/pro#8', 'o/hub#9'], hub, isHub), /Hub base stack/, 'a plugin PR paired with a Hub PR too');
+  assert.match(besideReason(null, free, isHub), /could not be read/);
+  assert.equal(besideReason(null, [], isHub), null, 'alone, an unread pair does not matter');
+});
+
+test('an entry that cannot run beside the others keeps its place, and the next one starts', async () => {
+  const line = [{ repo: 'o/hub', pr: 1, by: 'person' }, { repo: 'o/free', pr: 2, by: 'person' }, { repo: 'o/free', pr: 3, by: 'person' }];
+  const beside = async (q) => (q.repo === 'o/hub' ? 'busy' : null);
+  const took = await takeNext(line, st, { readPr: async () => null, asks, beside });
+  assert.equal(took.next.pr, 2);
+  assert.deepEqual(line.map((q) => q.pr), [1, 3]);
+  const none = await takeNext(line, st, { readPr: async () => null, asks, beside: async () => 'busy' });
+  assert.equal(none.next, null);
+  assert.deepEqual(line.map((q) => q.pr), [1, 3]);
 });

@@ -131,9 +131,16 @@ The Pull requests page has the queue's switches. **Auto** tests new pull request
 
 A run a person picked from the queue (**Start**, **Start now** or `miu-queue start`) posts nothing by itself, in either mode and whatever its verdict. When the work on the pull request is done, post its result with `miu-queue post <run-name>`, or `miu-queue post owner/repo#12` for its newest run. It posts to every pull request of a paired run, sets the labels, and writes `posted.json` in the run's folder. It refuses when a pull request's head moved since the run or a newer run tested it, unless you add `--force`. Posting a run twice only prints where it went the first time.
 
+One test runs at a time. `miu-queue parallel 2` lets a second one run beside it (`parallel 1` goes back; a test already going finishes). The second has its own worktrees and its own QA sites (`qa-pr-2.rex`, `qa-dev-2.rex`). The queue skips over, and keeps in place, an entry that cannot run beside the current test:
+
+- it shares a pull request with that test, its own or one of its pair;
+- both tests use the Hub stacks, because every Hub test compares with the same base stack.
+
+A second test also waits until the server has 5 GB of memory free. Both tests use the same AI plan, so its limit is reached sooner. Both also share PHP and Redis: a test that empties the whole Redis server, or changes PHP for every site, can disturb the other.
+
 CI starts only on request. Comment `/miu ci` on an open pull request, use **Run CI**, or use the terminal command below.
 
-The same controls work from a terminal on the server, as Miu's account and with no network port: `sudo -u miu /opt/miu/node/bin/node /srv/miu/bin/miu-queue status` (also `auto`, `manual`, `pause`, `resume`, `start owner/repo#12 ...`, `hold`, `release`, `unqueue`, `ci owner/repo#12 --again`, `stop <run>`, `post <run>`). The dashboard's API has them too, behind sign-in: `GET /api/queue`, `POST /api/queue/control` `{ "mode": "manual" }` (admins) or `{ "paused": true }`, `POST /api/queue/start` `{ "prs": [{ "repo": "owner/repo", "pr": 12 }] }`, `POST /api/queue/hold` `{ "repo", "pr", "held" }`, `POST /api/ci/run` `{ "repo", "pr" }`, `GET /api/ci?repo=&pr=`. Posting to GitHub starts off: reports show only on the dashboard until you turn on posting under Settings. Read a few reports first, then turn it on.
+The same controls work from a terminal on the server, as Miu's account and with no network port: `sudo -u miu /opt/miu/node/bin/node /srv/miu/bin/miu-queue status` (also `auto`, `manual`, `pause`, `resume`, `parallel 2`, `start owner/repo#12 ...`, `hold`, `release`, `unqueue`, `ci owner/repo#12 --again`, `stop <run>`, `post <run>`). The dashboard's API has them too, behind sign-in: `GET /api/queue`, `POST /api/queue/control` `{ "mode": "manual" }` (admins) or `{ "paused": true }`, `POST /api/queue/start` `{ "prs": [{ "repo": "owner/repo", "pr": 12 }] }`, `POST /api/queue/hold` `{ "repo", "pr", "held" }`, `POST /api/ci/run` `{ "repo", "pr" }`, `GET /api/ci?repo=&pr=`. Posting to GitHub starts off: reports show only on the dashboard until you turn on posting under Settings. Read a few reports first, then turn it on.
 
 ## Updating
 

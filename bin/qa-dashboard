@@ -40,7 +40,7 @@ import * as waive from '../lib/waivers.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost, MAX_PARALLEL, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
 import { sweepFastChecks } from '../lib/fastchecks.mjs';
@@ -99,14 +99,29 @@ function diskState() {
   } catch { return null; }
 }
 
-function liveRun() {
-  if (fs.existsSync(RUNS)) {
-    const named = fs.readdirSync(RUNS, { withFileTypes: true }).filter((d) => d.isDirectory() && isLive(path.join(RUNS, d.name))).map((d) => d.name)[0];
-    if (named) return named;
+// Runs this dashboard started that have not written qa-run.json yet, by name.
+const starting = new Map();
+const UNNAMED = 'started from a terminal';
+function liveRuns() {
+  const named = fs.existsSync(RUNS) ? fs.readdirSync(RUNS, { withFileTypes: true }).filter((d) => d.isDirectory() && isLive(path.join(RUNS, d.name))).map((d) => d.name) : [];
+  for (const name of starting.keys()) {
+    if (fs.existsSync(path.join(RUNS, name, 'qa-run.json'))) starting.delete(name);
+    else if (!named.includes(name)) named.push(name);
   }
+  if (named.length) return named;
   // A run started from a terminal, or before qa-run.json existed.
   const ps = spawnSync('pgrep', ['-f', 'bin/qa-run '], { encoding: 'utf8' });
-  return ps.status === 0 && ps.stdout.trim() ? 'started from a terminal' : null;
+  return ps.status === 0 && ps.stdout.trim() ? [UNNAMED] : [];
+}
+const liveRun = () => liveRuns()[0] ?? null;
+// The pull requests a run tests: its own, its pair as read by the run, and the
+// pair the queue knew when it started it.
+function runKeys(name) {
+  const dir = path.join(RUNS, name);
+  const own = readJson(path.join(dir, 'context/pr.json'))?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
+  const meta = runMeta(dir) ?? starting.get(name);
+  return [...new Set([own && `${own[1]}#${own[2]}`, meta?.repo && meta?.pr && `${meta.repo}#${meta.pr}`,
+    ...(readJson(path.join(dir, 'context/pair.json')) ?? []).map((x) => `${x.repo}#${x.number}`), ...(startedFrom.get(name)?.keys ?? [])].filter(Boolean))];
 }
 
 // Stage log: <run>/run.log, or the older <root>/runs-<name>.log.
@@ -560,23 +575,30 @@ const saveQueue = () => { try { fs.writeFileSync(QUEUE_FILE, JSON.stringify(queu
 // ---- the queue's two switches: auto or manual, and paused (lib/queuectl.mjs)
 const queueState = () => { const c = getConfig(); return { mode: modeOf(c), paused: !!c.paused }; };
 // Who changed them and when, for the dashboard's "paused by" line.
-async function setQueueState({ mode, paused }, by) {
+async function setQueueState({ mode, paused, parallel }, by) {
   if (mode !== undefined && !['auto', 'manual'].includes(mode)) throw new Error('The mode is auto or manual.');
   if (paused !== undefined && typeof paused !== 'boolean') throw new Error('paused is true or false.');
+  if (parallel !== undefined && !(Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL)) throw new Error('Tests at once: 1 or 2.');
   if (mode !== undefined && mode !== queueState().mode) await setConfig({ autoTest: mode === 'auto' });
   if (paused !== undefined && paused !== queueState().paused) {
     const next = { ...(readJson(CONFIG_FILE) ?? {}), paused, pausedBy: paused ? by : null, pausedAt: paused ? new Date().toISOString() : null };
     fs.mkdirSync(RUNS, { recursive: true });
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2));
   }
-  console.log(`queue: ${mode !== undefined ? `mode ${mode}` : ''}${mode !== undefined && paused !== undefined ? ', ' : ''}${paused !== undefined ? (paused ? 'paused' : 'resumed') : ''} by ${by}`);
+  if (parallel !== undefined && parallel !== parallelOf(getConfig())) {
+    fs.mkdirSync(RUNS, { recursive: true });
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ ...(readJson(CONFIG_FILE) ?? {}), testParallel: parallel }, null, 2));
+    console.log(`queue: up to ${parallel} test${parallel > 1 ? 's' : ''} at once, set by ${by}`);
+    pump();
+  }
+  if (mode !== undefined || paused !== undefined) console.log(`queue: ${mode !== undefined ? `mode ${mode}` : ''}${mode !== undefined && paused !== undefined ? ', ' : ''}${paused !== undefined ? (paused ? 'paused' : 'resumed') : ''} by ${by}`);
   if (paused === false || mode === 'auto') { pump(); ciScan(); }
   return queueStatus();
 }
 const queueStatus = () => {
   const st = queueState(), c = getConfig();
   return {
-    ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRun(), held: queueHeld,
+    ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRuns().join(', ') || null, parallel: parallelOf(c), held: queueHeld,
     queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, waits: holdReason(q, st), why: q.why, full: !!q.full })),
     ci: { running: ci.running(), queued: ci.queued(), parallel: ciParallel() },
   };
@@ -773,7 +795,7 @@ const skipReason = (p) => {
 function prView() {
   const { list, error, at } = fetchPrs();
   const runs = runsByPr();
-  const live = liveRun();
+  const live = new Set(liveRuns());
   const fixes = listFixes();
   const heads = new Map(list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
   return {
@@ -836,7 +858,7 @@ function prView() {
         repo: p.repo, number: p.number, title: p.title, author: p.author?.login, sha: p.headRefOid, branch: p.headRefName, url: p.url,
         updatedAt: p.updatedAt, createdAt: p.createdAt, labels: p.labels, isDraft: p.isDraft, skip: skipReason(p), state,
         backlog: getConfig().baseline?.[`${p.repo}#${p.number}`] === p.headRefOid,
-        run: atHead ?? latest, runs: all.length, live: live && atHead?.name === live,
+        run: atHead ?? latest, runs: all.length, live: !!atHead && live.has(atHead.name),
         fix: fixes.find((f) => f.repo === p.repo && f.pr === p.number) ?? null,
         why, pair: ((atHead ?? latest)?.pairOthers ?? []).map((o) => o.label),
         qa: qa && { last: qa.last, lastPerson: lastSignal ?? qa.lastPerson, newCommitsSince: qa.newCommitsSince, ongoingBy: p.labels.includes(L().ongoing) ? qa.ongoingBy : null },
@@ -872,10 +894,7 @@ function enqueue(repo, pr, why, { full = false, note = '', force = false, by = '
 async function enqueuePair(repo, pr, why, by = 'auto', label = null) {
   let keys = [];
   try { keys = Object.values(await partnersOf(repo, pr)).map((x) => `${x.repo}#${x.number}`); } catch (e) { console.error('pair lookup:', e.message); }
-  const live = liveRun();
-  const dir = live && path.join(RUNS, live);
-  const own = dir && readJson(path.join(dir, 'context/pr.json'))?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
-  const liveKeys = dir ? [own && `${own[1]}#${own[2]}`, ...(readJson(path.join(dir, 'context/pair.json')) ?? []).map((x) => `${x.repo}#${x.number}`)].filter(Boolean) : [];
+  const liveKeys = liveRuns().flatMap(runKeys);
   if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k) || liveKeys.includes(k))) return { ok: true, queued: false, pairedWith: keys };
   return enqueue(repo, pr, why, { by, label });
 }
@@ -944,8 +963,32 @@ async function coveredByPair(q) {
   return by ? `already tested at ${String(heads.get(`${q.repo}#${q.pr}`) ?? '').slice(0, 7)} with its pair in the paired run ${by}` : null;
 }
 
+// A second test starts only while this much memory is free: one takes up to about 4 GB with its sites.
+const SECOND_FREE_GB = 5;
+function memFreeGB() {
+  const kb = Number((read('/proc/meminfo') ?? '').match(/^MemAvailable:\s+(\d+)/m)?.[1]);
+  return kb ? kb / 1024 / 1024 : Infinity;
+}
+const hubOnStacks = () => profileOf(roles().hub?.repo)?.stack?.kind === 'full';
+async function besideLive(q, lives) {
+  if (parallelOf(getConfig()) < 2) return null;
+  let keys = null;
+  try { keys = [`${q.repo}#${q.pr}`, ...Object.values(await partnersOf(q.repo, q.pr)).map((x) => `${x.repo}#${x.number}`)]; } catch (e) { console.error('pair lookup:', e.message); }
+  // A run whose pair nobody knows yet: what may run beside it is not known either.
+  const unread = lives.find((name) => !startedFrom.get(name)?.keys && !fs.existsSync(path.join(RUNS, name, 'context/pair.json')));
+  if (unread) return `${unread} has not read its pair yet`;
+  const why = besideReason(keys, lives.map((name) => ({ name, keys: runKeys(name) })), (k) => hubOnStacks() && roleOf(k.split('#')[0]) === 'hub');
+  if (!why && keys) q.keys = keys;
+  return why;
+}
+
 async function pump() {
-  if (liveRun() || pumping) return;
+  if (pumping) return;
+  const lives = liveRuns();
+  if (lives.length >= parallelOf(getConfig()) || lives.includes(UNNAMED)) return;
+  // The lanes in use; a run without one has the main worktrees and sites.
+  const lane = freeLane(lives.map((name) => (runMeta(path.join(RUNS, name)) ?? starting.get(name))?.lane ?? ''));
+  if (lane === null || (lives.length && memFreeGB() < SECOND_FREE_GB)) return;
   reclaimWaited();
   if (nextIndex(queue, queueState()) < 0) return;
   const marked = queue.some((q) => q.stackWait);
@@ -984,7 +1027,7 @@ async function pump() {
   let next = null;
   pumping = true;
   try {
-    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => !!liveRun(), covered: coveredByPair, log: (m) => console.error(m) });
+    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => liveRuns().join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), log: (m) => console.error(m) });
     if (took.dropped.length || took.next) saveQueue();
     next = took.next;
   } finally { pumping = false; }
@@ -993,10 +1036,11 @@ async function pump() {
   // A person's direct start keeps its own model and dry run (launch) when it
   // waited and starts again; others take Settings at the time they start.
   const launch = next.launch ?? { model: cfg.model, dryRun: !cfg.post, slack: cfg.post && cfg.slack };
-  const r = startRun({ repo: next.repo, pr: next.pr, ...launch, full: next.full, force: next.force, note: next.note, manual: manualStart(next) });
+  const r = startRun({ repo: next.repo, pr: next.pr, ...launch, full: next.full, force: next.force, note: next.note, manual: manualStart(next), lane, beside: lives });
   if (r.error) console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`);
   else {
-    const { stackWait, ...entry } = next;
+    const { stackWait, keys, ...rest } = next;
+    const entry = { ...rest, ...(keys ? { keys } : {}) };
     rememberStart(r.name, entry);
   }
 }
@@ -1075,6 +1119,7 @@ async function inboxAction(r) {
     case 'auto': case 'manual': return setQueueState({ mode: r.action }, by);
     case 'pause': return setQueueState({ paused: true }, by);
     case 'resume': return setQueueState({ paused: false }, by);
+    case 'parallel': return setQueueState({ parallel: Number(r.parallel) }, by);
     case 'start': return startPicked((r.prs ?? []).map(key), { full: r.full === true, by });
     case 'hold': case 'release': {
       const { repo, pr } = key(r.pr);
@@ -1160,7 +1205,7 @@ async function autoScan() {
       if (p.isDraft || p.labels.includes(L().skip) || p.labels.includes('qa:skip')) continue;
       if (p.labels.some((l) => asks.includes(l))) {
         const recent = (runs.get(`${p.repo}#${p.number}`) ?? []).some((r) => Date.now() - (Date.parse(r.startedAt ?? 0) || r.mtime) < 30 * 60 * 1000);
-        const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`);
+        const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || liveRuns().some((x) => x.startsWith(`${p.repo.split('/')[1]}-${p.number}-`));
         // The label comes back when a run ends with no result. Two of those on
         // this commit is enough: a new commit, or a person, asks again.
         const empty = (runs.get(`${p.repo}#${p.number}`) ?? []).filter((r) => r.sha === p.headRefOid && ['no_result', 'inconclusive'].includes(r.verdict)).length;
@@ -1175,7 +1220,7 @@ async function autoScan() {
       if (cfg.baseline[`${p.repo}#${p.number}`] === p.headRefOid) continue;
       // A person is on it, or already tested this commit: do not test twice.
       const qa = signals.get(`${p.repo}#${p.number}`);
-      if (p.labels.includes(L().ongoing) && !liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`)) continue;
+      if (p.labels.includes(L().ongoing) && !liveRuns().some((x) => x.startsWith(`${p.repo.split('/')[1]}-${p.number}-`))) continue;
       if (qa?.lastPerson && !qa.newCommitsSincePerson) continue;
       if (qa?.labelReport && !qa.newCommitsSinceLabel) continue;
       // A run stopped by a person does not count as tested. One that died on
@@ -1232,20 +1277,9 @@ function verdicts() {
   return out;
 }
 // The PRs that want a test stack now (lib/queuectl.mjs stackKeys): the live
-// run, the members of its pair, and what a person queued. A run that has not
+// runs, the members of their pairs, and what a person queued. A run that has not
 // written context/pr.json yet counts by the repo and PR in its qa-run.json.
-function stackDemand() {
-  const live = liveRun();
-  const keys = [];
-  if (live) {
-    const own = readJson(path.join(RUNS, live, 'context/pr.json'))?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
-    const meta = readJson(path.join(RUNS, live, 'qa-run.json'));
-    if (own) keys.push(`${own[1]}#${own[2]}`);
-    if (meta?.repo && meta?.pr) keys.push(`${meta.repo}#${meta.pr}`);
-    for (const x of readJson(path.join(RUNS, live, 'context/pair.json')) ?? []) keys.push(`${x.repo}#${x.number}`);
-  }
-  return stackKeys(queue, keys);
-}
+const stackDemand = () => stackKeys(queue, liveRuns().flatMap(runKeys));
 let stackBusy = false;
 async function stackScan() {
   if (!stacksOn() || stackBusy) return;
@@ -1374,7 +1408,7 @@ function pruneRuns() {
 setTimeout(() => { try { pruneRuns(); } catch (e) { console.error('prune:', e.message); } }, 20 * 1000);
 setInterval(() => { try { pruneRuns(); } catch (e) { console.error('prune:', e.message); } }, 6 * 3600 * 1000);
 
-function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual }) {
+function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, lane = '', beside = [] }) {
   if (!repos().includes(repo)) return { error: 'Unknown repo' };
   if (!Number.isInteger(pr) || pr < 1) return { error: 'The PR number must be a whole number' };
   if (!isModel(model)) return { error: 'Unknown model' };
@@ -1382,8 +1416,9 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual })
   if (!engine) return { error: 'No AI engine is connected under AI connections' };
   const mode = getConfig().connections[engine];
   if (mode === 'off') return { error: `${ENGINES[engine].label} is turned off under AI connections` };
-  const busy = liveRun();
-  if (busy) return { error: `Run ${busy} is still going. One run at a time.` };
+  // Only the queue starts a test beside another one (pump, which checked it against beside).
+  const busy = liveRuns().find((x) => !beside.includes(x));
+  if (busy) return { error: `Run ${busy} is still going. ${beside.length ? 'It started meanwhile' : 'Queue this one instead'}.` };
   const name = `${repo.split('/')[1]}-${pr}-${model.replace('claude-', '')}-${new Date().toISOString().slice(5, 19).replace(/[-:T]/g, '')}`;
   const dir = path.join(RUNS, name);
   fs.mkdirSync(dir, { recursive: true });
@@ -1399,8 +1434,11 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual })
   if (slack) args.push('--slack');
   args.push('--labels', JSON.stringify(L()));
   if (getConfig().testConflicts) args.push('--test-conflicts');
-  const child = spawn(process.execPath, args, { cwd: ROOT, detached: true, stdio: ['ignore', out, out] });
-  child.on('error', (e) => console.error('could not start qa-run:', e.message));
+  const { QA_LANE, ...env } = process.env;
+  starting.set(name, { repo, pr, lane });
+  const child = spawn(process.execPath, args, { cwd: ROOT, detached: true, stdio: ['ignore', out, out], env: lane ? { ...env, QA_LANE: lane } : env });
+  child.on('error', (e) => { starting.delete(name); console.error('could not start qa-run:', e.message); });
+  child.on('exit', () => starting.delete(name));
   child.unref();
   return { name };
 }

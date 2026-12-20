@@ -79,7 +79,7 @@ fs.mkdirSync(ctx, { recursive: true });
 let model = opt('--model', process.env.QA_MODEL ?? 'claude-opus-5-5');
 // The label names from Settings, by role (lib/labels.mjs); a bad value keeps the defaults.
 try { setLabelNames(JSON.parse(opt('--labels', 'null'))); } catch { /* defaults */ }
-fs.writeFileSync(path.join(runDir, 'qa-run.json'), JSON.stringify({ pid: process.pid, model, repo, pr, started: new Date().toISOString(), ...(noLabels ? { githubApp: appSlug } : {}) }));
+fs.writeFileSync(path.join(runDir, 'qa-run.json'), JSON.stringify({ pid: process.pid, model, repo, pr, started: new Date().toISOString(), ...(LANE ? { lane: LANE } : {}), ...(noLabels ? { githubApp: appSlug } : {}) }));
 const profile = profileOf(repo);
 if (!profile) { console.error(`No test profile for ${repo}: add one to the profiles folder (see docs/profiles.md).`); process.exit(2); }
 // The project's own notes and live hosts, appended to the agent's instructions.
