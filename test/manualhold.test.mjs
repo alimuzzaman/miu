@@ -30,4 +30,7 @@ test('qa-run uses the dashboard launch flag and never posts a manual run by itse
   assert.match(run, /const manual = flag\('--manual-queue-start'\)/);
   assert.match(run, /const publishNow = !dryRun && !manual;/);
   assert.match(run, /The result stays on the dashboard until it is posted: miu-queue post/);
+  // The two early ends (a merge conflict, nothing left to merge) comment on GitHub too.
+  assert.match(run, /if \(manual\) log\([^\n]+\n    else if \(!dryRun && !noLabels\) await withAppToken\(\(\) => askToResolve/);
+  assert.match(run, /if \(manual\) log\([^\n]+\n    else if \(!dryRun && !noLabels\) await withAppToken\(\(\) => askToClose/);
 });

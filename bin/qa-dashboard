@@ -729,22 +729,29 @@ function postRows() {
 async function postPicked(target, { force, by }) {
   const run = pickPost(target, postRows(), { force });
   const dir = path.join(RUNS, run.name);
-  const view = (p, already) => ({ run: run.name, already, as: p.as, at: p.at, report: p.report ?? null, failed: !!(p.failed || p.members?.some((m) => m.failed)),
-    posted: (p.members ?? [{ key: `${run.members[0].repo}#${run.members[0].pr}`, ...p }]).map((m) => ({ key: m.key, verdict: m.verdict, url: m.url ?? null, stale: !!m.stale, failed: !!m.failed, labels: m.labels ?? [] })) });
+  // A pull request whose verdict should be on GitHub and has no comment there
+  // failed, also in a posted.json that does not say so (an automatic run's).
+  const view = (p, already) => {
+    const posted = (p.members ?? [{ key: `${run.members[0].repo}#${run.members[0].pr}`, ...p }]).map((m) => ({ key: m.key, verdict: m.verdict, url: m.url ?? null, stale: !!m.stale, failed: !!m.failed || (!m.url && !['inconclusive', 'no_result'].includes(m.verdict)), labels: m.labels ?? [] }));
+    return { run: run.name, already, as: p.as, at: p.at, report: p.report ?? null, failed: posted.some((m) => m.failed), posted };
+  };
+  const current = async () => {
+    if (force) return;
+    pickPost(run.name, postRows());
+    for (const m of run.members.filter((x) => !x.readOnly)) {
+      let head;
+      try { head = await headMoved(m.repo, m.pr, m.sha); } catch (e) { throw new Error(`Not posted: could not read the head of ${m.repo}#${m.pr}: ${e.message.split('\n')[0]}`); }
+      if (head.stale) throw new Error(`Not posted: ${m.repo}#${m.pr} moved to ${String(head.now).slice(0, 7)} since this run tested ${String(m.sha).slice(0, 7)}. --force posts it anyway, marked as an older commit`);
+    }
+  };
   if (posting.has(run.name)) throw new Error(`${run.name} is being posted right now`);
   posting.add(run.name);
   try {
     const before = readJson(path.join(dir, 'posted.json'));
     if (before && !force) { const v = view(before, true); if (!v.failed) return v; }
-    if (!force) {
-      for (const m of run.members.filter((x) => !x.readOnly)) {
-        let head;
-        try { head = await headMoved(m.repo, m.pr, m.sha); } catch (e) { throw new Error(`Not posted: could not read the head of ${m.repo}#${m.pr}: ${e.message.split('\n')[0]}`); }
-        if (head.stale) throw new Error(`Not posted: ${m.repo}#${m.pr} moved to ${String(head.now).slice(0, 7)} since this run tested ${String(m.sha).slice(0, 7)}. --force posts it anyway, marked as an older commit`);
-      }
-    }
+    await current();
     const note = (message) => fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] ${message}\n`);
-    const out = view(await postRun(dir, { log: note }), false);
+    const out = view(await postRun(dir, { log: note, ready: current }), false);
     note(`posted by ${by}`);
     return out;
   } finally { posting.delete(run.name); }

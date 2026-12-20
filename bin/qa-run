@@ -365,7 +365,8 @@ log('triage', JSON.stringify(triage));
   if (!flag('--force') && trial?.noChange) {
     log(`already in ${prData.baseRefName}: merging ${repo}#${pr} changes nothing; not testing`);
     fs.writeFileSync(path.join(runDir, 'conflict.json'), JSON.stringify({ kind: 'already_in_base', sha, base: prData.baseRefName, files: [], at: new Date().toISOString() }, null, 2));
-    if (!dryRun && !noLabels) await withAppToken(() => askToClose({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, log }), log);
+    if (manual) log('Manual run of changes the base already has. The result stays on the dashboard.');
+    else if (!dryRun && !noLabels) await withAppToken(() => askToClose({ repo, pr, sha, author: prData.author?.login, base: prData.baseRefName, log }), log);
     process.exit(0);
   }
 }

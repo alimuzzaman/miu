@@ -79,7 +79,7 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
 
     let r = await cli('post', 'acme/free#1');
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /^Posted: bugs \(as local gh login, .+\)\n  acme\/free#1  not_ok  https:\/\/github\.com\/acme\/free\/pull\/1#issuecomment-1\n$/);
+    assert.match(r.out, /^Posted: bugs \(\d.+Z\)\n  acme\/free#1  not_ok  https:\/\/github\.com\/acme\/free\/pull\/1#issuecomment-1\n$/);
     assert.equal(comments().length, 1);
     assert.match(comments()[0].body.body, /Result of bugs/);
     assert.doesNotMatch(comments()[0].body.body, /CI is still running/, 'nobody asked for CI');
@@ -102,6 +102,34 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
     assert.deepEqual([out.run, out.already, out.failed], ['pair', false, false]);
     assert.deepEqual(out.posted.map((p) => [p.key, p.verdict, !!p.url]), [['acme/free#2', 'ok', true], ['acme/pro#3', 'partial', true]]);
     assert.deepEqual(comments().slice(1).map((w) => w.path), ['/repos/acme/free/issues/2/comments', '/repos/acme/pro/issues/3/comments']);
+
+    // A push while the report is being prepared: checked again right before the first comment.
+    makeRun('raced', '2026-12-01T02:00:00Z', 4, A, 'ok');
+    heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B, 'acme/free#4': [A, B] });
+    const n = comments().length;
+    r = await cli('post', 'raced');
+    assert.equal(r.code, 1);
+    assert.match(r.out, /acme\/free#4 moved to bbbbbbb/);
+    assert.equal(comments().length, n);
+
+    // An automatic run that reached only one of its pair: not "already posted", and a retry finishes it.
+    const half = JSON.parse(fs.readFileSync(path.join(pair, 'posted.json'), 'utf8'));
+    delete half.members[1].url;
+    put(path.join(pair, 'posted.json'), half);
+    r = await cli('post', 'pair');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /^Posted: pair/);
+    assert.equal(comments().length, n, 'the same commit: its comments are edited, not posted again');
+    assert.equal(writes().filter((w) => w.method === 'PATCH').length, 2);
+    // GitHub refuses the second comment: said so, and the exit code too.
+    fs.writeFileSync(path.join(tmp, 'refuse'), '/repos/acme/pro/issues/3/comments');
+    fs.rmSync(path.join(pair, 'posted.json')); fs.writeFileSync(path.join(tmp, 'writes.jsonl'), '');
+    r = await cli('post', 'pair', '--json');
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(JSON.parse(r.out).result.posted.map((p) => p.failed), [false, true]);
+    fs.rmSync(path.join(tmp, 'refuse'));
+    r = await cli('post', 'pair');
+    assert.equal(r.code, 0, r.out);
 
     makeRun('newer', '2026-12-02T00:00:00Z', 1, B, 'ok');
     r = await cli('post', 'bugs', '--force');
