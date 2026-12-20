@@ -42,7 +42,7 @@ import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSi
 import { lockDirOf } from '../lib/sandboxci.mjs';
 import { createFastChecks, holdFastChecks, runFastCommand } from '../lib/fastchecks.mjs';
 import { readCiRecord, readCiRecords } from '../lib/ci.mjs';
-import { ciBlock, ciEntries, ciInProgress, exactCi, savePending, commentId } from '../lib/cicomment.mjs';
+import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
 import { buildRuntimeAssets, hasRuntimeBuild, verifyRuntimeAssets } from '../lib/runtime-assets.mjs';
 import { LANE, qasiteShim } from '../lib/lane.mjs';
@@ -1047,10 +1047,9 @@ const CI_DIR = path.join(path.dirname(runDir), '.ci');
 const pendingDir = path.join(path.dirname(runDir), '.ci-comments');
 const ciMembers = memberResults.map((m) => ({ label: m.label ?? m.repo.split('/')[1], repo: m.repo, pr: m.pr, sha: m.sha }));
 const lookup = (r, n, h) => readCiRecord(CI_DIR, r, n, h);
-const ciList = ciEntries(ciMembers, manual ? exactCi(lookup) : lookup, (r) => readCiRecords(CI_DIR, r));
-const holdWhy = manual ? failuresOf({ verdict, results, ci: ciList }) : [];
-const waitToPost = !dryRun && manual && !holdWhy.length && ciInProgress(ciList) && memberResults.some((m) => !m.readOnly && m.verdict !== 'no_result');
-const publishNow = !dryRun && !holdWhy.length && !waitToPost;
+// A manual run posts nothing by itself: `miu-queue post` does, when the work on
+// the pull request is done.
+const publishNow = !dryRun && !manual;
 await resolveImages(results, runDir, ledger, `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`, { upload: publishNow });
 // Screenshots: public URLs when Cloudinary is set (needed for the PR comment),
 // otherwise paths relative to the run dir (the dashboard and the artifact).
@@ -1098,17 +1097,12 @@ log(`verdict ${own.verdict}${pairList.length ? ` (pair ${verdict}: ${memberResul
 // The CI of every pull request of the run (lib/ci.mjs, run by the dashboard
 // beside this run), as each comment's CI section. Still going: the dashboard
 // edits the same comments when it is done (lib/cicomment.mjs).
-if (holdWhy.length) {
-  log(`Manual run with failures (${holdWhy.join(', ')}). The result stays on the dashboard.`);
-}
-if (waitToPost) {
-  try {
-    savePending(pendingDir, path.basename(runDir), { members: ciMembers, manual: true });
-    log('Manual run waiting for CI before posting. The report is on the dashboard.');
-  } catch (e) { log(`Could not queue posting after CI: ${e.message}. The result stays on the dashboard.`); }
+if (manual) {
+  const why = failuresOf({ verdict, results, ci: ciEntries(ciMembers, lookup) });
+  log(`Manual run${why.length ? ` with failures (${why.join(', ')})` : ''}. The result stays on the dashboard until it is posted: miu-queue post ${path.basename(runDir)}`);
 }
 async function publish(asApp) {
-  const ciNow = ciBlock(manual ? ciList : ciEntries(ciMembers, lookup, (r) => readCiRecords(CI_DIR, r)));
+  const ciNow = ciBlock(ciEntries(ciMembers, lookup, (r) => readCiRecords(CI_DIR, r)));
   // Every PR of the run, each step on its own (lib/publish.mjs postMember): a
   // failure in one must not stop the others, and the labels always move off
   // "Test Ongoing" (a stuck label reads as a person testing the PR). A PR with
@@ -1118,7 +1112,7 @@ async function publish(asApp) {
     if (m.readOnly) { log(`${m.key}: read-only partner, nothing posted`); continue; }
     // An image that did not reach Cloudinary is a note on GitHub, not a broken link.
     const gone = (f) => (!fs.existsSync(path.join(runDir, 'evidence', f)) ? 'it was not saved during the run' : cloudinaryUrl() ? 'the upload failed' : 'Cloudinary is not set up');
-    const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: manual ? null : labelsBefore[m.key] ?? [], ci: ciNow.text, appAuthor, log });
+    const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: labelsBefore[m.key] ?? [], ci: ciNow.text, appAuthor, log });
     if (r.failed) process.exitCode = 1;
     if (r.stale) log(`${m.key}: head moved to ${r.now.slice(0, 7)} during the run`);
     if (r.url) log(`posted ${r.url}`);

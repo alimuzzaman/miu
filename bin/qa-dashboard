@@ -29,7 +29,7 @@ import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
 import * as users from '../lib/users.mjs';
-import { cloudinaryUrl, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
+import { cloudinaryUrl, headMoved, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
 import * as gh from '../lib/github.mjs';
 import * as fixLib from '../lib/fix.mjs';
@@ -40,7 +40,7 @@ import * as waive from '../lib/waivers.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
 import { sweepFastChecks } from '../lib/fastchecks.mjs';
@@ -705,37 +705,49 @@ function ciCommentsTick() {
   ciCommentsBusy = true;
   // QA runs' fast-check text held for a token run's hold, written in once it ends.
   try { sweepFastChecks(lockDirOf(process.env), Date.now(), (msg) => console.log(msg)); } catch (e) { console.error('fast checks:', e.message); }
-  sweepCiComments({ dir: path.join(RUNS, '.ci-comments'), lookup: ciLookup, rest: gh.rest, finishManual, log: (msg) => console.log(`ci comment: ${msg}`) })
+  sweepCiComments({ dir: path.join(RUNS, '.ci-comments'), lookup: ciLookup, rest: gh.rest, log: (msg) => console.log(`ci comment: ${msg}`) })
     .catch((e) => console.error('ci comment:', e.message))
     .finally(() => { ciCommentsBusy = false; });
 }
 // A pull request's CI record: at the commit, else its newest.
 const ciLookup = (repo, pr, sha) => ci.get(repo, pr, sha) ?? ci.latest(repo, pr);
-async function finishManual(name, members, why) {
-  const dir = path.join(RUNS, name);
-  const meta = runMeta(dir);
-  if (!meta || fs.existsSync(path.join(dir, 'posted.json'))) return true;
-  if (runAlive(dir, meta) || posting.has(name)) return false;
-  const log = (message) => fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] ${message}\n`);
-  if (!why && !getConfig().post) why = 'posting is off';
-  if (!why && !prCache.list.length) return false;
-  if (!why && members.some((m) => !prCache.list.some((p) => p.repo === m.repo && p.number === m.pr && p.headRefOid === m.sha))) why = 'a pull request closed or its head moved';
-  if (!why && fs.readdirSync(RUNS, { withFileTypes: true }).some((d) => {
-    if (!d.isDirectory() || d.name === name || d.name.startsWith('.')) return false;
-    const otherDir = path.join(RUNS, d.name);
-    const other = runMeta(otherDir);
-    if (!other || other.started <= meta.started) return false;
-    const tested = readJson(path.join(otherDir, 'verdict.json'))?.members ?? [];
-    return members.some((m) => [other, ...tested].some((p) => p.repo === m.repo && p.pr === m.pr));
-  })) why = 'a newer QA run exists';
-  if (why) {
-    log(`Manual run kept on the dashboard: ${why}.`);
-    return true;
-  }
-  posting.add(name);
-  try { await postRun(dir, { log, exact: true }); log('Manual run posted after CI finished.'); }
-  finally { posting.delete(name); }
-  return true;
+// `miu-queue post`: a finished run's result, posted to every pull request it
+// tested. Manual runs post nothing by themselves, so this is how theirs get there.
+function postRows() {
+  return fs.readdirSync(RUNS, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).flatMap((d) => {
+    const dir = path.join(RUNS, d.name);
+    const meta = runMeta(dir);
+    if (!meta?.started) return [];
+    const live = runAlive(dir, meta);
+    const verdict = live ? null : readJson(path.join(dir, 'verdict.json'));
+    const pair = readJson(path.join(dir, 'context/pair.json')) ?? [];
+    const members = verdict?.members?.map((m) => ({ repo: m.repo, pr: m.pr, sha: m.sha, readOnly: !!m.read_only }))
+      ?? [{ repo: meta.repo, pr: Number(meta.pr), sha: readJson(path.join(dir, 'context/pr.json'))?.headRefOid }, ...pair.map((x) => ({ repo: x.repo, pr: x.number, sha: x.headRefOid }))];
+    return [{ name: d.name, started: meta.started, live, done: !!verdict, members }];
+  });
+}
+async function postPicked(target, { force, by }) {
+  const run = pickPost(target, postRows(), { force });
+  const dir = path.join(RUNS, run.name);
+  const view = (p, already) => ({ run: run.name, already, as: p.as, at: p.at, report: p.report ?? null, failed: !!(p.failed || p.members?.some((m) => m.failed)),
+    posted: (p.members ?? [{ key: `${run.members[0].repo}#${run.members[0].pr}`, ...p }]).map((m) => ({ key: m.key, verdict: m.verdict, url: m.url ?? null, stale: !!m.stale, failed: !!m.failed, labels: m.labels ?? [] })) });
+  if (posting.has(run.name)) throw new Error(`${run.name} is being posted right now`);
+  posting.add(run.name);
+  try {
+    const before = readJson(path.join(dir, 'posted.json'));
+    if (before && !force) { const v = view(before, true); if (!v.failed) return v; }
+    if (!force) {
+      for (const m of run.members.filter((x) => !x.readOnly)) {
+        let head;
+        try { head = await headMoved(m.repo, m.pr, m.sha); } catch (e) { throw new Error(`Not posted: could not read the head of ${m.repo}#${m.pr}: ${e.message.split('\n')[0]}`); }
+        if (head.stale) throw new Error(`Not posted: ${m.repo}#${m.pr} moved to ${String(head.now).slice(0, 7)} since this run tested ${String(m.sha).slice(0, 7)}. --force posts it anyway, marked as an older commit`);
+      }
+    }
+    const note = (message) => fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] ${message}\n`);
+    const out = view(await postRun(dir, { log: note }), false);
+    note(`posted by ${by}`);
+    return out;
+  } finally { posting.delete(run.name); }
 }
 setInterval(() => { try { ciScan(); } catch (e) { console.error('ci:', e.message); } }, 10 * 1000);
 // Why automatic testing leaves a PR alone, or null: a draft, qa:skip, or the
@@ -1066,6 +1078,7 @@ async function inboxAction(r) {
     }
     case 'unqueue': { const { repo, pr } = key(r.pr); unqueue(repo, pr); return queueStatus(); }
     case 'ci': { const { repo, pr } = key(r.pr); if (!repos().includes(repo)) throw new Error(`${repo} is not a repo Miu tests`); const rec = ciFor(repo, pr, { again: r.again === true }); if (!rec) throw new Error(`Miu does not know the head of ${repo}#${pr} yet`); return ci.view(rec); }
+    case 'post': return postPicked(r.target, { force: r.force === true, by });
     case 'stop': { if (!safeName(String(r.run ?? ''))) throw new Error('Name the run to stop'); const x = stopRun(String(r.run)); if (x.error) throw new Error(x.error); return x; }
     default: throw new Error(`Unknown action ${String(r.action).slice(0, 30)}`);
   }
@@ -1083,12 +1096,17 @@ async function readInbox() {
     if (!st.isFile() || (process.getuid && st.uid !== process.getuid())) { fs.rmSync(file, { force: true }); continue; }
     let req = null; try { req = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* not JSON */ }
     fs.rmSync(file, { force: true });
-    let reply;
-    try { reply = { ok: true, result: await inboxAction(req ?? {}) }; } catch (e) { reply = { ok: false, error: e.message }; }
-    const tmp = path.join(INBOX, `.${id}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify(reply, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, path.join(INBOX, `${id}.reply`));
+    // A post uploads screenshots and can take minutes: the other commands do not wait for it.
+    const answered = answer(id, req ?? {});
+    if (req?.action === 'post') answered.catch((e) => console.error('inbox:', e.message)); else await answered;
   }
+}
+async function answer(id, req) {
+  let reply;
+  try { reply = { ok: true, result: await inboxAction(req) }; } catch (e) { reply = { ok: false, error: e.message }; }
+  const tmp = path.join(INBOX, `.${id}.tmp`);
+  fs.writeFileSync(tmp, JSON.stringify(reply, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, path.join(INBOX, `${id}.reply`));
 }
 // Made at start, so the command finds it before the first poll.
 fs.mkdirSync(INBOX, { recursive: true, mode: 0o700 });
