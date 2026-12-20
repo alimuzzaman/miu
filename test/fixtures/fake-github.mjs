@@ -1,5 +1,6 @@
 // GitHub for a spawned dashboard (node --import): pull request heads come from
 // $FAKE_GITHUB/heads.json (a list: one per read, the last one stays), and every write is kept in $FAKE_GITHUB/writes.jsonl.
+// $FAKE_GITHUB/during.json ({ key, read, from, to }) moves a folder while that read of a head is under way.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -18,6 +19,8 @@ globalThis.fetch = async (url, opts = {}) => {
       const key = `${pr[1]}#${pr[2]}`;
       const list = [heads[key]].flat();
       const sha = list[Math.min(reads[key] ??= 0, list.length - 1)]; reads[key]++;
+      const during = path.join(dir, 'during.json');
+      if (fs.existsSync(during)) { const d = JSON.parse(fs.readFileSync(during, 'utf8')); if (d.key === key && d.read === reads[key]) fs.renameSync(d.from, d.to); }
       return sha ? Response.json({ number: Number(pr[2]), state: 'open', head: { sha, ref: 'x' }, labels: [] }) : Response.json({ message: 'Not Found' }, { status: 404 });
     }
     const list = u.pathname.match(/^\/repos\/(.+)\/issues\/(\d+)\/comments$/);

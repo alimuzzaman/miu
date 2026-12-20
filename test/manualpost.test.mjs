@@ -21,6 +21,9 @@ test('which run a post means, and when it is refused', () => {
   assert.throws(() => pickPost('old', [old, mid]), /a newer run tested o\/r#1: mid\. --force/);
   assert.throws(() => pickPost('o/r#2', [old, mid]), /newer run tested o\/r#1/, 'a pair is posted whole, so any newer run of it counts');
   assert.equal(pickPost('old', [old, mid], { force: true }).name, 'old');
+  const cased = run('cased', '2026-12-02T00:00:00Z', [{ ...m(1), repo: 'O/R' }]);
+  assert.equal(pickPost('o/r#1', [old, cased]).name, 'cased', 'GitHub reads a repo name in any case');
+  assert.throws(() => pickPost('old', [old, cased]), /newer run tested/);
 
   const stopped = run('stopped', '2026-12-03T00:00:00Z', [m(1)], { done: false });
   assert.equal(pickPost('o/r#1', [old, mid, stopped]).name, 'mid', 'a run stopped before its verdict tested nothing');
@@ -110,6 +113,17 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
     r = await cli('post', 'raced');
     assert.equal(r.code, 1);
     assert.match(r.out, /acme\/free#4 moved to bbbbbbb/);
+    assert.equal(comments().length, n);
+
+    // A newer run that starts while the last check reads the head counts too.
+    makeRun('overtaken', '2026-12-01T03:00:00Z', 5, A, 'ok');
+    heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B, 'acme/free#5': A });
+    const later = makeRun('later', '2026-12-01T04:00:00Z', 5, A, 'ok');
+    fs.renameSync(later, path.join(tmp, 'later'));
+    put(path.join(tmp, 'during.json'), { key: 'acme/free#5', read: 2, from: path.join(tmp, 'later'), to: later });
+    r = await cli('post', 'overtaken');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /a newer run tested acme\/free#5: later/);
     assert.equal(comments().length, n);
 
     // An automatic run that reached only one of its pair: not "already posted", and a retry finishes it.

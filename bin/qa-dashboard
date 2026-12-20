@@ -737,12 +737,13 @@ async function postPicked(target, { force, by }) {
   };
   const current = async () => {
     if (force) return;
-    pickPost(run.name, postRows());
     for (const m of run.members.filter((x) => !x.readOnly)) {
       let head;
       try { head = await headMoved(m.repo, m.pr, m.sha); } catch (e) { throw new Error(`Not posted: could not read the head of ${m.repo}#${m.pr}: ${e.message.split('\n')[0]}`); }
       if (head.stale) throw new Error(`Not posted: ${m.repo}#${m.pr} moved to ${String(head.now).slice(0, 7)} since this run tested ${String(m.sha).slice(0, 7)}. --force posts it anyway, marked as an older commit`);
     }
+    // Last, so a run that started while the heads were read counts too.
+    pickPost(run.name, postRows());
   };
   if (posting.has(run.name)) throw new Error(`${run.name} is being posted right now`);
   posting.add(run.name);
