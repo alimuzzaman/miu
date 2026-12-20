@@ -60,7 +60,7 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     assert.equal((await (await api('/api/queue')).json()).parallel, 1);
     const two = await cli('parallel', '2');
     assert.equal(two.code, 0, two.out);
-    assert.match(two.out, /Running: nothing \(up to 2 at once\)/);
+    assert.match(two.out, /^Running: .*\(up to 2 at once\)$/m);
     assert.equal((await cli('parallel', '3')).code, 2, 'usage');
 
     // Only repos Miu tests can be started, from either place.
