@@ -45,7 +45,8 @@ import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prC
 import { sweepCiComments } from '../lib/cicomment.mjs';
 import { sweepFastChecks } from '../lib/fastchecks.mjs';
 import { runSandboxCi, adoptSandboxCi, sweepMirrorCopies, drainCi, lockDirOf } from '../lib/sandboxci.mjs';
-import { ensureRepo } from '../lib/worktrees.mjs';
+import { ensureRepo, CACHE } from '../lib/worktrees.mjs';
+import { heldBy, EVERYTHING } from '../lib/claims.mjs';
 
 // A deployment may still carry the old Gmail OAuth secret. Keep it out of QA subprocesses.
 delete process.env.MIU_GMAIL_CLIENT_SECRET;
@@ -930,6 +931,8 @@ function reclaimWaited() {
   for (const [name, entry] of startedFrom) {
     const dir = path.join(RUNS, name);
     if (runAlive(dir) && !fs.existsSync(path.join(dir, 'waiting.json'))) continue;
+    // Started just before a restart: its process has not said so yet.
+    if (!fs.existsSync(path.join(dir, 'qa-run.json')) && Date.now() - (fs.statSync(path.join(dir, STARTED_FROM), { throwIfNoEntry: false })?.mtimeMs ?? 0) < 60 * 1000) continue;
     startedFrom.delete(name);
     fs.rmSync(path.join(dir, STARTED_FROM), { force: true });
     const waited = readJson(path.join(dir, 'waiting.json'));
@@ -978,12 +981,13 @@ function memFreeGB() {
   return kb ? kb / 1024 / 1024 : Infinity;
 }
 const hubOnStacks = () => profileOf(roles().hub?.repo)?.stack?.kind === 'full';
+const CLAIMS = path.join(CACHE, 'claims');
 async function besideLive(q, lives) {
   if (!lives.length && parallelOf(getConfig()) < 2) return null;
   let keys = null;
   try { keys = [`${q.repo}#${q.pr}`, ...Object.values(await partnersOf(q.repo, q.pr)).map((x) => `${x.repo}#${x.number}`)]; } catch (e) { console.error('pair lookup:', e.message); }
   // A run whose pair nobody knows yet: what may run beside it is not known either.
-  const unread = lives.find((name) => !startedFrom.get(name)?.keys && !fs.existsSync(path.join(RUNS, name, 'context/pair.json')));
+  const unread = lives.find((name) => heldBy(CLAIMS, name)?.includes(EVERYTHING) || (!startedFrom.get(name)?.keys && !fs.existsSync(path.join(RUNS, name, 'context/pair.json'))));
   if (unread) return `${unread} has not read its pair yet`;
   const why = besideReason(keys, lives.map((name) => ({ name, keys: runKeys(name) })), (k) => hubOnStacks() && roleOf(k.split('#')[0]) === 'hub');
   if (!why && keys) q.keys = keys;
@@ -1645,11 +1649,13 @@ function cleanupRun(dir, why) {
   // sites the agent made for this pull request (named qa<pr>...), and the Hub.
   const pr = m.pr ?? readJson(path.join(dir, 'context/pr.json'))?.number;
   if (pr) {
+    // Not those a test going on now may have made: its number can be the same in another repo, or begin with this one.
+    const others = liveRuns({ waiting: true }).filter((n) => n !== path.basename(dir)).map((n) => String(runMeta(path.join(RUNS, n))?.pr ?? '')).filter((n) => n.startsWith(String(pr)));
     withRex(async (rex) => {
       const listed = await rex.call('list_sites');
       const sites = Array.isArray(listed) ? listed : (listed.sites ?? []);
       for (const site of sites) {
-        if (new RegExp(`^qa${pr}[a-z0-9-]*\\.scratch\\.`).test(site.domain)) {
+        if (new RegExp(`^qa${pr}[a-z0-9-]*\\.scratch\\.`).test(site.domain) && !others.some((n) => site.domain.startsWith(`qa${n}`))) {
           await rex.call('scratch_delete_site', { site_id: site.id }).then(() => fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] rexenv: deleted ${site.domain}\n`)).catch(() => {});
         }
       }

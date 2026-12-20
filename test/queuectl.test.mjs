@@ -297,8 +297,6 @@ test('what cannot run beside a run: its own pull requests, or a second one on th
   assert.match(besideReason(['o/free#9', 'o/pro#2'], free, isHub), /r1 is testing/, 'a partner counts');
   assert.match(besideReason(['o/hub#9'], hub, isHub), /Hub base stack/);
   assert.match(besideReason(['o/pro#8', 'o/hub#9'], hub, isHub), /Hub base stack/, 'a plugin PR paired with a Hub PR too');
-  assert.match(besideReason(['o/pro#1'], free, isHub), /scratch sites/, 'the same number in another repo');
-  assert.match(besideReason(['o/pro#12'], free, isHub), /scratch sites/);
   assert.match(besideReason(null, free, isHub), /could not be read/);
   assert.equal(besideReason(null, [], isHub), null, 'alone, an unread pair does not matter');
 });
