@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-wt-test-'));
 process.env.QA_CACHE_DIR = path.join(tmp, 'cache');
+process.env.MIU_AGENT_LIB = path.join(tmp, 'lib'); // no launcher: installs run here (test/checkbox.test.mjs has the other way)
 const { ensureDeps, checkEnv, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, CACHE } = await import('../lib/worktrees.mjs');
 
 const script = (f, body) => fs.writeFileSync(f, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });

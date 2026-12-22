@@ -43,7 +43,7 @@ import { findPartners, roleOf, keyOf } from '../lib/pairs.mjs';
 import { loadProvider, dropSessions, NO_LICENSE } from '../lib/providers.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
-import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
+import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, checkBox, CACHE } from '../lib/worktrees.mjs';
 import { lockDirOf } from '../lib/sandboxci.mjs';
 import { createFastChecks, holdFastChecks, runFastCommand, endFastCommands, commandsLeft } from '../lib/fastchecks.mjs';
 import { saveFile, saveOwn } from '../lib/savefile.mjs';
@@ -174,7 +174,7 @@ const letGo = () => { if (!commandsLeft()) held.release(); };
   process.on('exit', (code) => { if (!code) letGo(); });
 }
 // A command in a process group of its own, kept with the claim while it goes on.
-const runCheck = (check, dir, env) => runFastCommand(check, dir, env, held.started);
+const runCheck = (check, dir, env, box) => runFastCommand(check, dir, env, held.started, box);
 // Older code and the dashboard still read the sibling-repo companion.
 const companion = profile.sibling ? Object.values(partners).find((p) => p.repo === profile.sibling.repo) ?? null : null;
 write('companion.json', companion ?? {});
@@ -494,12 +494,12 @@ async function useSlot(label, r, ref, slotName, expected, pinnedSha = null) {
     const dir = runtimeBuild
       ? checkoutRuntimeSlot(r, slotName, sha, checkSiblings(srcs, slotName, REPO_OF, r))
       : checkoutSlot(r, slotName, sha);
-    const did = ensureDeps(dir, { env: depsEnv, fallbackEnv: depsFallback });
+    const did = ensureDeps(dir, { env: depsEnv, fallbackEnv: depsFallback, who: whose(slotName) });
     const mf = mainFile(profileOf(r));
     const main = mf && fs.readdirSync(dir).find((f) => f === mf);
     const version = main ? (fs.readFileSync(path.join(dir, main), 'utf8').match(/Version:\s*(\S+)/) ?? [])[1] ?? null : null;
     if (runtimeBuild && !version) throw new Error('the plugin header has no Version');
-    const assets = runtimeBuild ? await buildRuntimeAssets(dir, r === REPO_OF.free ? dir : freeDirFor(dir, srcs), { run: runCheck }) : null;
+    const assets = runtimeBuild ? await buildRuntimeAssets(dir, r === REPO_OF.free ? dir : freeDirFor(dir, srcs), { run: runCheck, box: checkBox(dir) }) : null;
     if (assets) did.push('npm run build');
     write(`builds/${label}.json`, { label, ok: true, repo: r, ref, sha, version, dir, deps: did, ...(assets ? { assets } : {}) });
     slotInfo[label] = { repo: r, sha, dir, assets, version };
@@ -525,6 +525,9 @@ async function useSlot(label, r, ref, slotName, expected, pinnedSha = null) {
   }
 }
 
+// Whose code a side's checkouts hold (ensureDeps): the pull requests this run
+// tests together, or base branches.
+const whose = (side) => (side === 'dev' ? 'base' : [selfKey, ...pairList.map(keyOf)].sort().join('+'));
 const srcs = {};
 const prRef = `refs/pull/${pr}/head`;
 // What each side runs. The PR side: this PR, and the pair's other PRs in their
@@ -736,14 +739,16 @@ const checkSlot = (label) => {
   if (!info) return null;
   const side = label.endsWith('-dev') ? 'dev' : 'pr';
   const dir = checkoutCheckSlot(info.repo, side, info.sha, checkSiblings(srcs, side, REPO_OF, info.repo));
-  ensureDeps(dir, { env: depsEnv, fallbackEnv: depsFallback });
+  ensureDeps(dir, { env: depsEnv, fallbackEnv: depsFallback, who: whose(side), keep: false });
   return dir;
 };
 // A Sandbox CI check's held text is kept in Miu's data folder, and the
 // dashboard writes it in once its time comes (lib/fastchecks.mjs), also after this run ended.
 const fast = createFastChecks({ checks: profile.fast_checks ?? [], write, log, hold: (text, at) => { try { holdFastChecks(lockDirOf(process.env), path.join(ctx, 'fast-checks.md'), text, at); } catch (e) { log(`fast checks: could not keep the held text: ${e.message}`); } } });
 const runCmd = async (check, dir) => {
-  const tmp = checkEnv({ ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: freeDirFor(dir, srcs) });
+  const box = checkBox(dir), free = freeDirFor(dir, srcs);
+  if (box) return runCheck(check, dir, null, { ...box, names: profile.check_env, env: { XSPEED_DIR: free }, reads: [free] });
+  const tmp = checkEnv({ ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: free });
   try { return await runCheck(check, dir, tmp.env); }
   finally { tmp.done(); }
 };
@@ -763,7 +768,9 @@ async function runFastChecks() {
   });
   const fastLines = fast.lines;
   // A fresh build that changes the committed bundle means the PR ships stale assets.
-  if (prSrc && profile.kind === 'wp-plugin') {
+  let built = !!prSrc && profile.kind === 'wp-plugin';
+  if (built) try { checkBox(prSrc)?.take(['assets']); } catch (e) { built = false; log(`check built bundle: not compared, ${e.message}`); }
+  if (built) {
     // Porcelain lines are "XY path"; keep the leading space, the path starts at column 3.
     const changed = spawnSync('git', ['-C', prSrc, 'status', '--porcelain', '--', 'assets'], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).map((l) => l.slice(3));
     if (changed.length) {

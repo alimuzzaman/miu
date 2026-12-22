@@ -39,6 +39,7 @@ The quickest way to get one: on the dashboard's **GitHub** page, press **Make a 
 | `combos` | Which set-ups to test. `A` is the plugin alone. The product notes say what any other combo means. |
 | `read_first` | Files the agent reads before it starts: contributor guides, architecture notes, rules. |
 | `fast_checks` | The repository's own tests. Miu runs them beside the agent on the pull request's code, once a changed file matches `when`. A failure is run again on the base branch, so a failure that is already there is not blamed on the pull request. |
+| `check_env` | Optional. Names of environment variables of Miu's service that the `fast_checks` get too, on a server where they run in an account of their own ([install.md](install.md#how-a-pull-requests-own-code-is-kept-apart)). A name that reads like a secret (`..._TOKEN`, `..._KEY`) is refused, and a value that holds a secret Miu knows is left out. |
 | `triage` | Regular expressions on changed paths. `docs_only` gives a short run with no sites when every file matches it. The other keys name areas for the agent. |
 | `built_ui` | For a repository that commits its built files. If a pull request changes `source` without changing `built`, the agent reports it. |
 | `licence` | Optional. How to license the add-on on a test site, in words for the agent: the options to set, for example. |
