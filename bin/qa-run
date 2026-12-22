@@ -823,7 +823,7 @@ if (process.env.MIU_QA_LICENSE_OTP === '1' && !dryRun && !flag('--skip-agent') &
 write('infra-before-agent.json', infra);
 const binDir = path.join(runDir, 'bin');
 fs.mkdirSync(binDir, { recursive: true });
-for (const [name, target] of [['qa-evidence', 'bin/qa-evidence'], ['hubenv', path.relative(ROOT, APP_ENV)], ['qasite', 'bin/qasite']]) {
+for (const [name, target] of [['qa-evidence', 'bin/qa-evidence'], ['qa-results', 'bin/qa-results'], ['hubenv', path.relative(ROOT, APP_ENV)], ['qasite', 'bin/qasite']]) {
   // qasite changes the QA sites, which belong to Miu's account: the agent
   // account reaches it only through its one sudo rule (lib/agentuser.mjs).
   const exe = AGENT_USER && name === 'qasite' ? AGENT_QASITE : path.join(ROOT, target);

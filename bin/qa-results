@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// qa-results check
+//
+// For the QA agent, before it ends: what the report would refuse in
+// $QA_RUN_DIR/results.json or count as open, by the report's own rules
+// (lib/report.mjs). Exit 1 when there is something, else 0. It writes nothing.
+import fs from 'node:fs';
+import path from 'node:path';
+import { validate, openCells, computeVerdict, loadLedger } from '../lib/report.mjs';
+
+if (process.argv.slice(2).join() !== 'check' || !process.env.QA_RUN_DIR) { console.error('usage: qa-results check (in a run, with QA_RUN_DIR set)'); process.exit(2); }
+const runDir = process.env.QA_RUN_DIR;
+const short = (s) => String(s).replace(/\s+/g, ' ').slice(0, 300);
+
+function check() {
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(path.join(runDir, 'results.json'), 'utf8')); } catch (e) { return { lines: [`results.json cannot be read: ${e.message}`] }; }
+  // Miu fills these in itself. It also compares "same_failure" with the dev commit
+  // it tested, which it writes down only after the agent.
+  raw = { repo: '-', pr: 0, head_sha: '-', ...raw };
+  const later = (raw.issues ?? []).filter((i) => i.baseline?.status === 'same_failure');
+  for (const i of later) delete i.baseline;
+  const { results, problems } = validate(raw, loadLedger(runDir), runDir);
+  const said = (o) => raw.criteria.find((c) => c.id === o.id)?.results?.[o.column]?.status;
+  return {
+    lines: [...problems,
+      // One the rules opened is explained above.
+      ...openCells(results).filter((o) => said(o) === o.status).map((o) => `criterion ${o.id}/${o.column} is open: ${o.status}${o.note ? ` (${o.note})` : ''}`),
+      ...(computeVerdict(results) === 'no_result' ? ['nothing is proven either way, so the run would have no result'] : [])],
+    notes: later.map((i) => `issue "${i.title}": Miu compares it with dev after the run`),
+  };
+}
+let found;
+try { found = check(); } catch (e) { found = { lines: [`the report cannot read this shape: ${e.message}`] }; }
+for (const l of found.lines) console.log(`- ${short(l)}`);
+for (const l of found.notes ?? []) console.log(`Not checked here: ${short(l)}`);
+console.log(found.lines.length ? `${found.lines.length} to look at.` : 'Nothing is refused, and no claim is open.');
+process.exitCode = found.lines.length ? 1 : 0;
