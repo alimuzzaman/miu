@@ -209,6 +209,17 @@ that authorization to check the Inbox label. The dashboard reports the result
 without returning label data or starting a QA run. Automated QA agents keep
 their own MCP settings.
 
+### Which result is published
+
+Each finished run counts its result twice: by today's rules, and by the new ones
+(`lib/nextresult.mjs`: OK, OK with open problems, NOT OK, with the numbers).
+Today's is published. The new one goes beside it in the run's log and in its
+`nextresult.json`, one per pull request. Set `MIU_PUBLISH_RESULT=new` on the Miu
+service to publish the new one; remove it to go back. A run reads it when it
+starts. With `new`, an OK with open problems gets a yellow heading and its
+headline in the comment and the report, and the labels, commit status and Slack
+words of an OK.
+
 ### Optional QA license activation
 
 Set `MIU_QA_LICENSE_OTP=1` on the Miu service, and name a licence provider in

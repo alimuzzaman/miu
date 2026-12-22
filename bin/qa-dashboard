@@ -188,6 +188,8 @@ function status(dir, name) {
       : /\] (build|checkout) /.test(log) ? 'Preparing the code'
       : /\] gather /.test(log) ? 'Reading the pull request' : 'Starting',
     startedAt: meta?.started ?? null,
+    // The new result, while the old one is the one published (lib/nextresult.mjs).
+    beside: verdict && !going ? ((n) => (n?.published === 'old' ? n.results?.[0]?.headline ?? null : null))(readJson(path.join(dir, 'nextresult.json'))) : null,
     model: verdict?.model ?? history.at(-1)?.model ?? meta?.model ?? log.match(/agent start \(model ([\w.-]+)\)/)?.[1] ?? null,
     // A run can change model only within its engine, and only where the engine allows it.
     // A person can still tell the agent something until it has run for the last time.

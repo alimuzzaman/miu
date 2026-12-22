@@ -384,6 +384,42 @@ test('qa-run: an error keeps the claim, a clean end gives it back, and a run.loc
   } finally { await s.end(); }
 });
 
+test('qa-run: the new result goes beside the old one, which stays the one published; the setting publishes the new one', { timeout: 180000 }, async () => {
+  const s = server();
+  const run = async (name, env = {}, before = () => {}) => {
+    const dir = path.join(s.runs, name);
+    put(path.join(dir, 'evidence/a.log'), 'x\n');
+    put(path.join(dir, 'evidence/index.jsonl'), ['ev-001', 'ev-002'].map((id) => JSON.stringify({ id, kind: 'cmd', label: id, file: 'a.log', exit: 0 })).join('\n'));
+    const evidence = ['ev-001', 'ev-002'];
+    put(path.join(dir, 'results.json'), { environments: [{ id: 'A', label: 'A' }], criteria: [{ id: 1, claim: 'c', visible: false, baseline: { status: 'same_before', evidence }, results: { A: { status: 'pass', evidence } } }],
+      issues: [{ severity: 'major', title: 'The cart is empty', evidence }], published: 'new', MIU_PUBLISH_RESULT: 'new' });
+    before(dir);
+    const r = await new Promise((resolve) => {
+      const c = spawn(process.execPath, [path.join(ROOT, 'bin/qa-run'), '--repo', 'acme/free', '--pr', '1', '--dry-run', '--skip-agent', '--run-dir', dir], { env: { ...s.env, ...env }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = ''; for (const o of [c.stdout, c.stderr]) o.on('data', (d) => { out += d; });
+      c.on('close', (code) => resolve({ code, out }));
+    });
+    assert.equal(r.code, 0, r.out);
+    return { ...r, comment: read(path.join(dir, 'comment.md')).replaceAll(name, 'RUN'), verdict: readJson(path.join(dir, 'verdict.json')).verdict, next: readJson(path.join(dir, 'nextresult.json')) };
+  };
+  try {
+    const old = await run('old');
+    assert.equal(old.verdict, 'ok');
+    assert.match(old.comment, /^## ✅ FOUND OK\n/);
+    assert.doesNotMatch(old.comment, /open problems/i);
+    assert.match(old.out, /\] verdict ok, .*\n.*\] result of acme\/free#1: old OK, new OK with open problems; OK with open problems: 1 new major problem\.\n/);
+    assert.equal(old.next.published, 'old');
+    assert.deepEqual(old.next.results.map((x) => [x.key, x.old, x.new]), [['acme/free#1', 'ok', 'open_problems']]);
+    // The new one cannot be saved: the run ends as it would have.
+    const broken = await run('broken', {}, (dir) => fs.mkdirSync(path.join(dir, 'nextresult.json')));
+    assert.match(broken.out, /nextresult\.json not saved/);
+    assert.deepEqual([broken.verdict, broken.comment], [old.verdict, old.comment]);
+    const now = await run('now', { MIU_PUBLISH_RESULT: 'new' });
+    assert.match(now.comment, /^## 🟡 FOUND OK WITH OPEN PROBLEMS\n\nOK with open problems: 1 new major problem\.\n/);
+    assert.deepEqual([now.verdict, now.next.published], ['ok', 'new']);
+  } finally { await s.end(); }
+});
+
 test('a run that cannot test ends its fast check before it gives its claim back', { timeout: 120000 }, async () => {
   const s = server();
   let check = null;
