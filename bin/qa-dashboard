@@ -28,7 +28,7 @@ import * as cloud from '../lib/cloudinary.mjs';
 import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
-import { checked, clearLimits, limitOn, mayAsk, preflightOn, pushed, requeueNotReady, runsOn, stackWhy, waitMark } from '../lib/preflight.mjs';
+import { checked, clearLimits, limitOn, lastError, mayAsk, preflightOn, pushed, requeueNotReady, runsOn, stackWhy, waitMark } from '../lib/preflight.mjs';
 import * as users from '../lib/users.mjs';
 import { cloudinaryUrl, headMoved, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
@@ -1013,7 +1013,7 @@ function loadStarted() {
   for (const [name, entry] of startedFrom) {
     const dir = path.join(RUNS, name), { boot } = runMeta(dir) ?? {};
     if (!boot || boot === BOOT || ['verdict.json', 'waiting.json', 'conflict.json', 'cleanup.json'].some((f) => fs.existsSync(path.join(dir, f)))) continue;
-    backInLine(entry, 'was ended by a reboot');
+    backInLine(entry, 'was ended by a reboot', dir);
     if (saveQueue()) forgetStart(name);
   }
 }
@@ -1024,12 +1024,21 @@ function forgetStart(name) {
   if (queue.some((q) => q.id === id)) fs.rmSync(file, { force: true });
   else try { fs.renameSync(file, path.join(RUNS, name, STARTED_DONE)); } catch { /* the run's folder is gone */ }
 }
-// First in line again, twice at most, unless its pull request is in the line already.
-function backInLine(entry, why) {
+const headNow = (key) => prCache.list.find((p) => `${p.repo}#${p.number}` === key)?.headRefOid;
+// As this dashboard knows them, which is what a push is seen against.
+const headsOf = (rows) => Object.fromEntries(rows.map(([k, sha]) => [k, headNow(k) ?? sha]).filter(([, sha]) => sha));
+// The heads a run tests: its pull request and the pair, as it read them.
+const runHeads = (entry, dir) => headsOf([[`${entry.repo}#${entry.pr}`, readJson(path.join(dir, 'context/pr.json'))?.headRefOid],
+  ...(readJson(path.join(dir, 'context/pair.json')) ?? []).map((p) => [`${p.repo}#${p.number}`, p.headRefOid])]);
+// First in line again, unless its pull request is in the line already. After three
+// starts it needs a person or a new push (notReady.died), and its count starts again then.
+function backInLine(entry, why, dir) {
   const startTries = (entry.startTries ?? 0) + 1, again = startTries < 3;
   if (queue.some((q) => q.repo === entry.repo && q.pr === entry.pr)) return;
-  if (again) { queue.unshift({ ...entry, startTries }); saveQueue(); }
-  console.error(`queue: the run of ${entry.repo}#${entry.pr} ${why}; ${again ? 'it is back in the line' : 'given up after 3 tries'}`);
+  const { startTries: _, ...rest } = entry, last = ciScrub(lastError(read(path.join(dir, 'qa-run.out'))));
+  queue.unshift(again ? { ...entry, startTries } : { ...rest, notReady: { why: `stopped 3 times before it began; needs a person${last ? `. Last: ${last}` : ''}`, heads: runHeads(entry, dir), person: true, died: true, next: null } });
+  saveQueue();
+  console.error(`queue: the run of ${entry.repo}#${entry.pr} ${why}; ${again ? 'it is back in the line' : 'it needs a person after 3 tries'}`);
 }
 loadStarted();
 const stackOf = (name) => stacks.list().find((s) => s.name === name && s.state !== 'removed') ?? null;
@@ -1050,10 +1059,12 @@ function reclaimWaited() {
 function reclaim(entry, waited, began, dir) {
   const key = `${entry.repo}#${entry.pr}`;
   // The dashboard died before the run's process began.
-  if (!began) return backInLine(entry, 'never began');
+  if (!began) return backInLine(entry, 'never began', dir);
   // Or the run died before it had its place and could begin (qa-run says so in
   // qa-run.json). Whatever else it wrote, and whoever cleaned up after it.
-  if (!waited && runMeta(dir)?.claimed === false) return backInLine(entry, 'ended before it had its place');
+  // A run of an older version does not say it: companion.json came right after its claim.
+  const claimed = runMeta(dir)?.claimed ?? ['waiting.json', 'context/companion.json', 'cleanup.json'].some((f) => fs.existsSync(path.join(dir, f)));
+  if (!waited && !claimed) return backInLine(entry, 'ended before it had its place', dir);
   if (waited?.beside) {
     requeueBeside(queue, entry); saveQueue();
     console.error(`queue: ${key} is back in the line: ${waited.reasons?.[0]}`);
@@ -1062,8 +1073,7 @@ function reclaim(entry, waited, began, dir) {
   const names = stackWaited(waited?.reasons);
   // Not ready after all (lib/preflight.mjs): back in line, and the others go on.
   if (waited?.limit || (preflightOn(getConfig()) && (waited?.notReady || names.length))) {
-    const own = readJson(path.join(dir, 'context/pr.json'))?.headRefOid, pair = readJson(path.join(dir, 'context/pair.json')) ?? [];
-    const q = requeueNotReady(queue, entry, waited.limit ? null : { why: waited.reasons.find((r) => stackWaited([r]).length) ?? waited.reasons[0], heads: headsOf([[key, own], ...pair.map((p) => [`${p.repo}#${p.number}`, p.headRefOid])]) });
+    const q = requeueNotReady(queue, entry, waited.limit ? null : { why: waited.reasons.find((r) => stackWaited([r]).length) ?? waited.reasons[0], heads: runHeads(entry, dir) });
     saveQueue();
     console.error(`queue: ${key} is back in the line: ${q.notReady ? tellNotReady(q.notReady) : waited.reasons[0]}`);
     return;
@@ -1123,9 +1133,6 @@ async function besideLive(q, all) {
 // Why this entry's run could not finish now, or null (lib/preflight.mjs). It
 // is marked, and its test stack asked for: a run is what asked for it before.
 const tellNotReady = (m) => `${m.why}. ${m.person ? 'It needs a person now' : m.asked ? `Try ${m.tries}, again at ${untilText(m.next)}` : 'Its stack is asked for once others are built'}`;
-const headNow = (key) => prCache.list.find((p) => `${p.repo}#${p.number}` === key)?.headRefOid;
-// As this dashboard knows them, which is what a push is seen against.
-const headsOf = (rows) => Object.fromEntries(rows.map(([k, sha]) => [k, headNow(k) ?? sha]).filter(([, sha]) => sha));
 const docsOnly = new Map(); // key and head -> no stack is needed (qa-run's light mode)
 async function notReady(q) {
   const key = `${q.repo}#${q.pr}`, role = roleOf(q.repo);
@@ -1173,7 +1180,9 @@ async function pump() {
   if (!reclaimWaited()) return;
   const checks = preflightOn(getConfig());
   // A push starts the count again. With the checks off nothing waits for them, and one that waits for a person asks for no stack.
-  const again = queue.filter((q) => q.notReady && (!checks || pushed(q.notReady, headNow) || ['manual', 'held'].includes(holdReason(q, queueState()))));
+  // One whose starts all died waits for a person or a push, whatever the setting.
+  const again = queue.filter((q) => q.notReady && (pushed(q.notReady, headNow) || (!q.notReady.died && (!checks || ['manual', 'held'].includes(holdReason(q, queueState()))))));
+  for (const q of queue) { const key = `${q.repo}#${q.pr}`; if (q.notReady?.died && !q.notReady.heads[key] && headNow(key)) { q.notReady.heads[key] = headNow(key); saveQueue(); } }
   for (const q of again) delete q.notReady;
   // The checks see to each entry on its own; without them, one waiting for its stack holds the line.
   if (checks) for (const q of queue) delete q.stackWait;
@@ -2597,7 +2606,7 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/queue/hold') {
         const q = queue.find((x) => x.repo === data.repo && x.pr === Number(data.pr));
         if (!q) return json({ error: 'It is not in the queue any more: it started or was removed.' });
-        q.held = data.held !== false; saveQueue(); if (!q.held) pump();
+        q.held = data.held !== false; if (!q.held) delete q.notReady; saveQueue(); if (!q.held) pump();
         console.log(`queue: ${q.repo}#${q.pr} ${q.held ? 'held' : 'released'} by ${who}`);
         return json(queueStatus());
       }

@@ -672,6 +672,58 @@ test('a run that dies before it has its place goes back in line once, wherever i
   } finally { await s.end(); }
 });
 
+test('a run of an older version, which does not say whether it has its place, goes back once only when it died before its claim', { timeout: 120000 }, async () => {
+  const s = server({ config: { paused: true } });
+  try {
+    for (const [n, file] of [[1, null], [2, 'context/companion.json'], [3, 'cleanup.json']]) {
+      const dir = path.join(s.runs, `free-${n}-older`);
+      put(path.join(dir, 'queue-entry.json'), person('acme/free', n, { id: `id-${n}` }));
+      put(path.join(dir, 'qa-run.json'), { pid: 999999999, repo: 'acme/free', pr: n, started: new Date().toISOString() });
+      if (file) put(path.join(dir, file), {});
+    }
+    await s.start();
+    await until(() => `all looked at: ${s.log}`, () => s.names().every((n) => !fs.existsSync(path.join(s.runs, n, 'queue-entry.json'))), 40);
+    assert.deepEqual(line(s).map((q) => [q.pr, q.startTries]), [[1, 1]]);
+    await s.kill();
+    await s.start();
+    await new Promise((r) => setTimeout(r, 17000)); // one round of the queue
+    assert.deepEqual(line(s).map((q) => [q.pr, q.startTries]), [[1, 1]]);
+  } finally { await s.end(); }
+});
+
+test('a request whose three starts died waits for a person or a push, says why, and the others go on', { timeout: 300000 }, async () => {
+  const s = server({ config: { preflight: false } });
+  try {
+    const heads = readJson(path.join(s.tmp, 'heads.json')), open = (sha) => put(path.join(s.tmp, 'open.json'), { 'acme/free': [{ number: 1, sha }] });
+    const stuck = () => line(s).find((q) => q.pr === 1)?.notReady?.died, starts = () => s.names().filter((n) => n.startsWith('free-1-')).length;
+    open('a'.repeat(40));
+    put(path.join(s.tmp, 'agent-ends'), '');
+    // GitHub does not know it, so each start ends as it reads it.
+    put(path.join(s.tmp, 'heads.json'), { ...heads, 'acme/free#1': undefined });
+    put(path.join(s.runs, '.queue.json'), [person('acme/free', 1), person('acme/free', 2)]);
+    await s.start();
+    await until(() => `it needs a person: ${s.log}`, stuck, 90);
+    assert.equal(starts(), 3);
+    await until(() => `the one behind it: ${s.log}`, () => s.agents().length);
+    assert.match((await s.cli('status')).out, /1\. acme\/free#1  not ready, needs a person.*\n\s+stopped 3 times before it began; needs a person\. Last: .*Not Found/);
+    assert.deepEqual([line(s)[0].notReady.heads, line(s)[0].startTries], [{ 'acme/free#1': 'a'.repeat(40) }, undefined]);
+    // A person releases it: three starts more.
+    await until('the other is over', () => !fs.readdirSync(s.claims).length);
+    await s.cli('start', 'acme/free#1');
+    await until(() => `again: ${s.log}`, () => starts() === 6 && stuck(), 90);
+    // Restarted without a push it waits on; with one it starts.
+    await s.kill();
+    await s.start();
+    await new Promise((r) => setTimeout(r, 17000)); // one round of the queue
+    assert.deepEqual([starts(), stuck()], [6, true]);
+    await s.kill();
+    put(path.join(s.tmp, 'heads.json'), heads); open(heads['acme/free#1']);
+    await s.start();
+    await until(() => `after the push: ${s.log}`, () => s.agents().length === 2, 60);
+    assert.deepEqual([starts(), line(s)], [7, []]);
+  } finally { await s.end(); }
+});
+
 test('a stack that cannot be asked for holds up its own pull request, not the others or dev', { timeout: 120000 }, async () => {
   const s = server({ hubs: [3, 4], config: onStacks });
   try {

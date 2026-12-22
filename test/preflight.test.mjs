@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-pre-'));
-const { PAUSES, checked, clearLimits, limitEnds, limitIn, limitOn, mayAsk, preflightOn, pushed, recordLimit, requeueNotReady, runsOn, stackWhy, usageLimit, waitMark } = await import('../lib/preflight.mjs');
+const { PAUSES, checked, clearLimits, lastError, limitEnds, limitIn, limitOn, mayAsk, preflightOn, pushed, recordLimit, requeueNotReady, runsOn, stackWhy, usageLimit, waitMark } = await import('../lib/preflight.mjs');
 const { holdReason, nextIndex, pick, stackKeys, takeNext } = await import('../lib/queuectl.mjs');
 const MIN = 60 * 1000, HOUR = 60 * MIN;
 const found = { why: 'w', heads: { 'o/hub#1': 'a', 'o/free#2': 'b' } };
@@ -55,6 +55,13 @@ test('a run that found out itself goes back first, and its tries go on', () => {
   assert.deepEqual(line.map((q) => q.pr), [1, 5]);
   assert.equal(requeueNotReady(line, entry, null).notReady, undefined);
   assert.deepEqual(line.map((q) => q.pr), [5, 1], 'at the usage limit: to the back');
+});
+
+test('the last error of a run is one line: its error, else its last words', () => {
+  assert.equal(lastError("[qa 10:00:00] gather o/r#1\nfile:///x.mjs:3\n    throw new Error('x');\n    ^\n\nError: GitHub 404: Not Found\n    at f (x.mjs:3:9) {\n  status: 404\n}\n\nNode.js v22.1.0\n"), 'Error: GitHub 404: Not Found');
+  assert.equal(lastError('[qa 10:00:00] gather o/r#1\nNo test profile for o/r.\n'), 'No test profile for o/r.');
+  assert.equal(lastError(`Error: ${'x'.repeat(500)}`).length, 200);
+  assert.deepEqual([lastError(null), lastError('')], ['', '']);
 });
 
 test('a check that throws or hangs says ready, and is logged', async () => {
