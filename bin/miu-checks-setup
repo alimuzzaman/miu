@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# As root: the account a pull request's tests, builds and install scripts run
+# as (bin/miu-check-exec). Safe to run again; each step ends in the same state.
+#
+#   miu-checks-setup [<miu-check-exec>]    the one beside this script by default
+#
+#   1. bubblewrap, from Ubuntu
+#   2. the account miu-checks: no login, no group but its own, home
+#      /var/lib/miu-checks (0700), which holds its boxes
+#   3. /usr/local/lib/miu-checks/bwrap, a copy only that account may run, and
+#      the AppArmor profile that lets this copy make user namespaces
+#   4. the launcher, /usr/local/lib/miu/check-exec, root's
+#   5. /etc/sudoers.d/miu-checks: Miu's account may run that launcher as
+#      miu-checks, and nothing else, with none of its own environment
+#   6. the launcher's self-test, as Miu's account
+#
+# It changes no file of Miu's and restarts nothing.
+set -euo pipefail
+MIU_USER=${MIU_USER:-miu}
+USER_=miu-checks
+LIB=/usr/local/lib/miu
+OWN=/usr/local/lib/miu-checks
+SRC=${1:-$(dirname "$(readlink -f "$0")")/miu-check-exec}
+
+die() { printf 'miu-checks-setup: %s\n' "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run it as root"
+[[ "$MIU_USER" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]] && id "$MIU_USER" >/dev/null 2>&1 || die "no account $MIU_USER"
+bash -n "$SRC" || die "$SRC is not the launcher"
+
+[ -x /usr/bin/bwrap ] || { apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bubblewrap >/dev/null; }
+
+id "$USER_" >/dev/null 2>&1 || useradd --system --user-group --create-home --home-dir "/var/lib/$USER_" --shell /usr/sbin/nologin "$USER_"
+[ "$(id -Gn "$USER_")" = "$USER_" ] || die "$USER_ is in more groups than its own: $(id -Gn "$USER_")"
+[ "$(getent passwd "$USER_" | cut -d: -f6)" = "/var/lib/$USER_" ] || die "$USER_ has another home than /var/lib/$USER_"
+install -d -o "$USER_" -g "$USER_" -m 0700 "/var/lib/$USER_"
+
+install -d -o root -g "$USER_" -m 0750 "$OWN"
+install -o root -g "$USER_" -m 0750 /usr/bin/bwrap "$OWN/.bwrap.new"
+mv -f "$OWN/.bwrap.new" "$OWN/bwrap"
+if [ -d /etc/apparmor.d ] && command -v apparmor_parser >/dev/null; then
+  cat > /etc/apparmor.d/miu-checks-bwrap <<EOF
+abi <abi/4.0>,
+include <tunables/global>
+profile miu-checks-bwrap $OWN/bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+  apparmor_parser -r /etc/apparmor.d/miu-checks-bwrap
+fi
+
+install -d -o root -g root -m 0755 "$LIB"
+install -o root -g root -m 0755 "$SRC" "$LIB/.check-exec.new"
+mv -f "$LIB/.check-exec.new" "$LIB/check-exec"
+
+# sudo reads no file with a dot in its name, so a half-written rule never counts.
+cat > /etc/sudoers.d/miu-checks.tmp <<EOF
+# $MIU_USER runs a pull request's own code as $USER_ (bin/miu-check-exec), with none of its environment.
+$MIU_USER ALL=($USER_) NOPASSWD: $LIB/check-exec
+EOF
+chmod 0440 /etc/sudoers.d/miu-checks.tmp
+visudo -cqf /etc/sudoers.d/miu-checks.tmp || die "the sudoers rule did not validate"
+mv /etc/sudoers.d/miu-checks.tmp /etc/sudoers.d/miu-checks
+
+runuser -u "$MIU_USER" -- sudo -n -u "$USER_" "$LIB/check-exec" self-test >/dev/null || die "the launcher's self-test failed"
+echo "$USER_ is ready"

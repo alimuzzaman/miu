@@ -25,6 +25,10 @@ Rules the code keeps:
 - Network errors, 5xx answers and the secondary rate limit are retried with a
   back-off; anything else fails at once.
 - The QA agent gets no GitHub, Cloudinary, agent-notes or Slack token.
+- On a server, a pull request's tests, builds and install scripts run as
+  `miu-checks`, in a sandbox without Miu's data, home or secrets
+  ([install.md](install.md#how-a-pull-requests-own-code-is-kept-apart)). Its
+  plugin on the QA sites still runs as `miu`.
 - **A CI run gets one GitHub token, and the pull request's code can read it.**
   [lib/sandboxci.mjs](../lib/sandboxci.mjs) has the App mint it per run
   (`ciRepoToken` in [lib/ghapp.mjs](../lib/ghapp.mjs)): `contents: read` only,

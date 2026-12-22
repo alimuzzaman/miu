@@ -161,6 +161,11 @@ git -C "$RELEASES/repo.git" fetch -q --no-tags origin "+$MIU_REF:refs/miu-releas
 MIU_SHA=$(git -C "$RELEASES/repo.git" rev-parse --verify "refs/miu-release/install^{commit}")
 git -C "$RELEASES/repo.git" show "$MIU_SHA:bin/miu-release" > "$LIB/.miu-release.new" 2>/dev/null || die "$MIU_REF has no bin/miu-release: this installer needs a Miu with side-by-side releases"
 install -o root -g root -m 0755 "$LIB/.miu-release.new" "$LIB/miu-release" && rm -f "$LIB/.miu-release.new"
+# The account a pull request's own code runs as; the deploy refuses without it.
+tmp=$(mktemp -d)
+for f in miu-checks-setup miu-check-exec; do git -C "$RELEASES/repo.git" show "$MIU_SHA:bin/$f" > "$tmp/$f" 2>/dev/null || rm -f "$tmp/$f"; done
+[ ! -f "$tmp/miu-checks-setup" ] || MIU_USER="$MIU_USER" bash "$tmp/miu-checks-setup" "$tmp/miu-check-exec"
+rm -rf "$tmp"
 # It also writes miu.service.d/20-miu-release.conf: MIU_RUNS and QA_CACHE_DIR
 # name the data by its real folders in $DATA, the same in every release.
 MIU_USER="$MIU_USER" MIU_REPO_URL="$MIU_REPO" "$LIB/miu-release" deploy "$MIU_SHA" --no-restart

@@ -108,6 +108,30 @@ test('a release whose capture browser needs certutil does not go live without it
   assert.equal(path.basename(fs.readlinkSync(s.app)), two);
 });
 
+test('a release that runs checks as miu-checks does not go live before that works', linux, () => {
+  const s = server();
+  const one = s.commit('one');
+  assert.equal(s.run('deploy', one).status, 0);
+  script(path.join(s.src, 'bin/miu-check-exec'), '[ "$1" = self-test ] && [ ! -e "$(dirname "$0")/broken" ] || { echo "no sandbox" >&2; exit 1; }');
+  script(path.join(s.bin, 'sudo'), '[ "$1 $2 $3" = "-n -u miu-checks" ] && shift 3 && exec "$@"');
+  const two = s.commit('two');
+  const refused = (why) => {
+    const r = s.run('deploy', two);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, why);
+    assert.match(r.stderr, new RegExp(`nothing was switched\\..*releases/${two}/bin/miu-checks-setup`));
+    assert.equal(path.basename(fs.readlinkSync(s.app)), one);
+  };
+  refused(/check-exec is missing or not this release's/);
+  const exec = path.join(s.lib, 'check-exec');
+  fs.copyFileSync(path.join(s.src, 'bin/miu-check-exec'), exec);
+  fs.writeFileSync(path.join(s.lib, 'broken'), '');
+  refused(/no sandbox/);
+  fs.rmSync(path.join(s.lib, 'broken'));
+  assert.equal(s.run('deploy', two).status, 0);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), two);
+});
+
 test('three releases stay, and so does one a process still runs from', linux, async () => {
   const s = server();
   const shas = [];

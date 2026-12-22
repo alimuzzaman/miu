@@ -1,0 +1,115 @@
+#!/bin/bash
+# Runs what a pull request brings (its tests, its build, the scripts its
+# installs run) as miu-checks, in a sandbox. The only thing sudo lets Miu's
+# account run as miu-checks (bin/miu-checks-setup):
+#
+#   check-exec run <box> <dir> [--seconds N] [--stdin | --first-line] [--announce]
+#              [--ro PATH]... [--ro-box BOX PATH]... [--link TARGET PATH]...
+#              [--env NAME=VALUE]... -- <shell command>
+#   check-exec state <box>            what Miu last wrote there with mark
+#   check-exec mark <box> <text>
+#   check-exec reset <box> [<seed>]   empty it; its dependencies and downloads start as the seed's
+#   check-exec self-test
+#
+# A box is a folder of this account's: tree/ (the checkout, seen as <dir>),
+# cache/ (npm and Composer downloads, seen as /cache) and tmp/ (seen as /tmp,
+# emptied before and after each command). The command sees those, the system's
+# programs, and what --ro and --ro-box name, read-only. It sees no other box,
+# no home, no run, and no process but its own. It has the network.
+#
+# Everything it started ends with it: when it exits, after N seconds, or when
+# the caller closes this script's stdin, which also happens when the caller
+# dies. With --stdin the command reads stdin instead; with --first-line it
+# reads stdin's first line (a token, so no process list shows it). --announce
+# prints a first line, so the caller can tell that sudo let it in.
+set -u
+umask 022
+BASE=${MIU_CHECKS_HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/boxes   # sudo drops both variables
+BWRAP=${MIU_CHECKS_BWRAP:-/usr/local/lib/miu-checks/bwrap}
+
+die() { echo "miu-check-exec: $*" >&2; exit 125; }
+# rm -rf, also of folders a command took its own rights to.
+wipe() { rm -rf -- "$1" 2>/dev/null || { chmod -R u+rwX -- "$1"; rm -rf -- "$1"; }; }
+box() {
+  [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,150}$ ]] || die "not a box name: ${1:-}"
+  B=$BASE/$1
+}
+# One command at a time in a box. One that is just ending gets a moment.
+hold() { mkdir -p "$BASE" && exec 9>"$B.lock" && flock -w 30 9 || die "$B is in use"; }
+
+run() {
+  local dir=${2:-} seconds=3700 stdin='' announce='' args=() env=() pid status watcher='' line own d
+  box "${1:-}"; own=$B
+  [[ $dir == /*/* ]] || die "not a folder: $dir"
+  shift 2
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --seconds) seconds=${2:-}; shift 2 ;;
+      --stdin | --first-line) stdin=$1; shift ;;
+      --announce) announce=1; shift ;;
+      --ro) args+=(--ro-bind "$2" "$2"); shift 2 ;;
+      --ro-box) box "$2"; [ -d "$B/tree" ] || die "no box $B"; args+=(--ro-bind "$B/tree" "$3"); shift 3 ;;
+      --link) args+=(--symlink "$2" "$3"); shift 3 ;;
+      --env) env+=(--setenv "${2%%=*}" "${2#*=}"); shift 2 ;;
+      --) shift; break ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  B=$own
+  [[ $seconds =~ ^[0-9]+$ && $# == 1 ]] || die "run <box> <dir> [options] -- <command>"
+  hold
+  [ -d "$B/tree" ] || die "no box $B"
+  wipe "$B/tmp"; mkdir -p "$B/tmp/home" "$B/cache" || die "cannot write in $B"
+  trap 'wipe "$B/tmp"' EXIT
+  local system=(--ro-bind /usr /usr --ro-bind /etc /etc)
+  for d in /bin /sbin /lib /lib32 /lib64; do
+    if [ -L "$d" ]; then system+=(--symlink "$(readlink "$d")" "$d"); elif [ -d "$d" ]; then system+=(--ro-bind "$d" "$d"); fi
+  done
+  [ ! -d /etc/miu ] || system+=(--tmpfs /etc/miu)
+  case $stdin in
+    --stdin) exec 7<&0 ;;
+    --first-line) IFS= read -r line; exec 7< <(printf '%s\n' "$line") ;;
+    *) exec 7</dev/null ;;
+  esac
+  [ -z "$announce" ] || echo 'miu-check-exec: started'
+  timeout -s KILL "$seconds" "$BWRAP" --json-status-fd 8 --unshare-all --share-net --die-with-parent --new-session --cap-drop ALL \
+    "${system[@]}" --ro-bind-try /run/systemd/resolve /run/systemd/resolve --proc /proc --dev /dev \
+    --bind "$B/tmp" /tmp --dir /var --symlink /tmp /var/tmp --bind "$B/cache" /cache \
+    ${args[@]+"${args[@]}"} --bind "$B/tree" "$dir" --chdir "$dir" --remount-ro / \
+    --clearenv --setenv HOME /tmp/home --setenv USER "$(id -un)" --setenv LOGNAME "$(id -un)" \
+    --setenv TMPDIR /tmp --setenv TMP /tmp --setenv TEMP /tmp \
+    --setenv npm_config_cache /cache/npm --setenv COMPOSER_CACHE_DIR /cache/composer \
+    ${env[@]+"${env[@]}"} -- /bin/bash -c "$1" <&7 7<&- 9>&- 8>"$B/started" &
+  pid=$!
+  if [ "$stdin" != --stdin ]; then
+    { while read -r -n 4096 _; do :; done; kill -KILL "$pid"; } <&0 >/dev/null 2>&1 7<&- 9>&- &
+    watcher=$!
+  fi
+  wait "$pid" 2>/dev/null; status=$?
+  [ -z "$watcher" ] || kill "$watcher" 2>/dev/null
+  # bwrap notes an exit code only for a command it did start.
+  [ "$status" = 137 ] || grep -q exit-code "$B/started" || die "the sandbox did not start"
+  exit "$status"
+}
+
+case ${1:-} in
+  run) shift; [ $# -ge 2 ] || die "run <box> <dir> [options] -- <command>"; run "$@" ;;
+  state) box "${2:-}"; cat "$B/state" 2>/dev/null; exit 0 ;;
+  mark) box "${2:-}"; hold; printf %s "${3:-}" > "$B/state.new" && mv -f "$B/state.new" "$B/state" || die "cannot write in $B" ;;
+  reset)
+    box "${3:-$2}"; seed=$B
+    box "${2:-}"; hold
+    wipe "$B"; mkdir -p "$B/tree" || die "cannot write in $B"
+    if [ -n "${3:-}" ]; then
+      for d in cache tree/vendor tree/node_modules; do
+        [ ! -d "$seed/$d" ] || [ -L "$seed/$d" ] || cp -a "$seed/$d" "$B/$d" || die "cannot copy $seed/$d"
+      done
+    fi
+    mkdir -p "$B/cache" ;;
+  self-test)
+    "$0" reset self-test || exit
+    "$0" run self-test /srv/miu-check --seconds 15 --stdin -- '[ ! -e /home ] && [ -z "$(ls -A /etc/miu 2>/dev/null)" ] && touch here /tmp/x && ! touch /usr/x /x 2>/dev/null' </dev/null \
+      || die "the sandbox does not work here (AppArmor or user namespaces?)"
+    box self-test; wipe "$B"; rm -f "$B.lock"; echo ok ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

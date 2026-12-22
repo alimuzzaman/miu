@@ -187,6 +187,17 @@ self_and_parents() {
 }
 runs_from() { users_of "$1" | grep -vxF -f <(self_and_parents; echo "${2:-0}") || true; }
 
+# A pull request's own code runs as an account of its own, through a launcher
+# root installed: this release's, and it works for Miu's account.
+checks_ready() {
+  local src=$RELEASES/$1/bin/miu-check-exec as=(runuser -u "$MIU_USER" --) why
+  [ -f "$src" ] || return 0
+  [ -z "${MIU_RELEASE_TEST:-}" ] || as=()
+  if ! cmp -s "$src" "$LIB/check-exec"; then why="$LIB/check-exec is missing or not this release's"
+  elif why=$("${as[@]}" sudo -n -u miu-checks "$LIB/check-exec" self-test 2>&1); then return 0; fi
+  die "pull requests' code cannot run as miu-checks yet (${why##*$'\n'}); nothing was switched. As root, once somebody has read it: $RELEASES/$1/bin/miu-checks-setup"
+}
+
 # The data folders out of a /srv/miu that is still a folder, the first time.
 # Every check comes before the service stops; once it has, any failure
 # starts it again on the old folder.
@@ -412,6 +423,7 @@ case "$cmd" in
     fi
     # The capture browser needs it to trust the QA sites (lib/qacert.mjs).
     [ ! -f "$RELEASES/$sha/lib/qacert.mjs" ] || [ -x "$CERTUTIL" ] || die "$CERTUTIL is missing, and without it this release cannot take screenshots of the QA sites; nothing was switched. Install it first: apt-get install libnss3-tools"
+    checks_ready "$sha"
     convert
     install -d -m 0755 "$DATA"
     for e in "${SHARED[@]}"; do [ -d "$DATA/$e" ] || ! id "$MIU_USER" >/dev/null 2>&1 || install -d -o "$MIU_USER" -g "$MIU_USER" -m 0750 "$DATA/$e"; done

@@ -28,6 +28,7 @@ Read [install.sh](../install.sh) before you run it. It changes the server as roo
 |---|---|
 | Account `miu` | Runs the dashboard and rexenv, and holds every secret. It has no sudo and is not in the `docker` group. |
 | Account `miu-agent` | Runs the AI agent. It cannot read anything that belongs to `miu`. |
+| Account `miu-checks` | Runs the pull request's own code: its tests, its builds and the scripts its installs run. No login, home `/var/lib/miu-checks`. |
 | rexenv, headless | The `rexenv` apt package, plus `rexenv-headless.service` running as `miu`. Its edge listens on `127.0.0.1:8180` and `127.0.0.1:8543`, so ports 80 and 443 stay free. |
 | Node, `claude`, `codex`, Chromium | `/opt/miu`, owned by root. Neither account can change them. |
 | Miu | `/srv/miu-releases/<commit>`, one folder per deployed commit, owned by root. `/srv/miu` is a symlink to the current one. It runs as the `miu.service` unit on `127.0.0.1:4747`. |
@@ -35,7 +36,7 @@ Read [install.sh](../install.sh) before you run it. It changes the server as roo
 | Profiles | `/etc/miu/profiles` |
 | Settings and sign-ins | `/home/miu/.config/miu`. Tokens are stored in `keys.enc.json`, encrypted with AES-256-GCM. |
 | Secrets key | `/etc/credstore.encrypted/miu-secrets-key`, sealed with the machine's own key. systemd decrypts it for `miu.service` only. |
-| Agent helpers | The scripts in `/usr/local/lib/miu`, the sudoers rule in `/etc/sudoers.d/miu`, and the AppArmor profile in `/etc/apparmor.d/miu-codex-bwrap`. |
+| Agent helpers | The scripts in `/usr/local/lib/miu`, the sudoers rule in `/etc/sudoers.d/miu`, and the AppArmor profile in `/etc/apparmor.d/miu-codex-bwrap`. For `miu-checks`: `/usr/local/lib/miu-checks`, `/etc/sudoers.d/miu-checks` and `/etc/apparmor.d/miu-checks-bwrap`. |
 | Packages | git, PHP 8.3 CLI with common extensions, composer, gh, acl, xvfb. With `--domain`, Caddy too. |
 
 ### How the agent is kept apart
@@ -43,6 +44,25 @@ Read [install.sh](../install.sh) before you run it. It changes the server as roo
 `miu` starts the agent's CLI through `sudo -u miu-agent /usr/local/lib/miu/agent-exec`. That is the only command `miu` may run as `miu-agent`. The agent can run two commands as `miu`, and nothing else: rexenv's MCP server and the QA-site reset. The MCP server goes through Miu's guard, which refuses any site except the run's own. Each run folder gets an ACL so the agent can write its results there.
 
 Codex runs commands inside bwrap. Ubuntu 24.04 lets a program create the user namespace that bwrap needs only if the program has an AppArmor profile. The installer adds a profile for the bwrap that ships with Codex, and for nothing else.
+
+### How a pull request's own code is kept apart
+
+A repository's tests, builds and install scripts are code from the pull request. `miu` starts them through `sudo -u miu-checks /usr/local/lib/miu/check-exec` ([bin/miu-check-exec](../bin/miu-check-exec)), the only command it may run as that account. The launcher puts each one in a bwrap sandbox that shows it the system's programs, its own copy of the checkout, and the copies of the checkouts beside it, read-only. `/home`, `/etc/miu`, Miu's data and other pull requests are not there. It has the network, so it can reach what listens on this server as any account can.
+
+- **Nothing of Miu's is theirs to write.** Miu copies a checkout's committed files into a box under `/var/lib/miu-checks/boxes`, one for each checkout folder. After an install or a runtime build it copies `vendor/`, `node_modules/` or `assets/` back, without setuid bits, special files, or links that lead out of the checkout.
+- **A box belongs to one pull request or to the base branch.** It is emptied when another pull request takes its place. Its dependencies and its npm and Composer downloads then start as a copy of the base branch's, and no copy goes from a pull request to anything else.
+- **The environment is a short list**: paths, the user's name, the language. A profile can add names with `check_env`. The GitHub token for private Composer packages goes to a download-only step that runs no code of the pull request.
+- **It ends with the run.** Miu keeps a pipe to the launcher open. When it closes, at the time limit, on Stop or because the run died, every process in the sandbox is killed.
+
+`install.sh` runs [bin/miu-checks-setup](../bin/miu-checks-setup) for this. On a server installed before, read that script and run it yourself as root, once for each release that changes the launcher. It is safe to run again:
+
+```sh
+sudo /srv/miu-releases/<commit>/bin/miu-checks-setup
+```
+
+`miu-release deploy` builds the release first and refuses to switch to it until the account and that release's launcher work.
+
+The plugin on the QA sites is the pull request's code too, and it still runs as `miu`, in rexenv.
 
 ## CI workflows through Sandbox
 
@@ -195,8 +215,9 @@ journalctl -u miu -n 50
 ```sh
 sudo systemctl disable --now miu rexenv-headless
 sudo rm -rf /srv/miu /srv/miu-releases /srv/miu-data /opt/miu /etc/miu /usr/local/lib/miu /etc/sudoers.d/miu /etc/sudoers.d/miu-sandbox-ci /etc/sudoers.d/miu-run-read /etc/apparmor.d/miu-codex-bwrap \
+  /usr/local/lib/miu-checks /etc/sudoers.d/miu-checks /etc/apparmor.d/miu-checks-bwrap \
   /etc/systemd/system/miu.service /etc/credstore.encrypted/miu-secrets-key /etc/caddy/conf.d/miu
-sudo userdel -r miu-agent; sudo userdel -r miu
+sudo userdel -r miu-checks; sudo userdel -r miu-agent; sudo userdel -r miu
 sudo apt-get remove rexenv
 ```
 
