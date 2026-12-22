@@ -9,7 +9,7 @@ import path from 'node:path';
 import https from 'node:https';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { loadLedger } from '../lib/report.mjs';
+import { loadLedger, BASELINE } from '../lib/report.mjs';
 import { recordMcpEvidence } from '../lib/rules.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -94,4 +94,9 @@ test('shot and clip open a site with the QA certificate and refuse any other bad
     assert.match(badClip.out, /ERR_CERT_AUTHORITY_INVALID/);
     for (const r of [badShot, wrongName]) { assert.notEqual(r.code, 0); assert.doesNotMatch(r.last, /^ev-\d+$/, 'no picture, no id'); }
   } finally { servers.forEach((s) => s.close()); }
+});
+
+test('the finish pass is told what a baseline is and every value the report takes', () => {
+  const text = fs.readFileSync(path.join(ROOT, 'prompts/finish.md'), 'utf8');
+  for (const s of BASELINE) assert.match(text, new RegExp(`\`${s}\``), s);
 });
