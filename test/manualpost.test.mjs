@@ -115,6 +115,18 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
     assert.match(r.out, /acme\/free#4 moved to bbbbbbb/);
     assert.equal(comments().length, n);
 
+    // A push after that check too: read once more for each pull request, as its comment goes out. Unread is not current.
+    for (const [last, why] of [[B, /acme\/free#4 moved to bbbbbbb/], [null, /could not read the head of acme\/free#4/]]) {
+      makeRun(`raced-${last}`, '2026-12-01T02:30:00Z', 4, A, 'ok');
+      heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B, 'acme/free#4': [...Array(4 + (last ? 0 : 3)).fill(A), last] });
+      const before = writes().length;
+      r = await cli('post', `raced-${last}`);
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, why);
+      assert.equal(writes().length, before, 'no comment, status or label');
+      assert.ok(!fs.existsSync(path.join(runs, `raced-${last}`, 'posted.json')));
+    }
+
     // A newer run that starts while the last check reads the head counts too.
     makeRun('overtaken', '2026-12-01T03:00:00Z', 5, A, 'ok');
     heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B, 'acme/free#5': A });
@@ -134,16 +146,41 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /^Posted: pair/);
     assert.equal(comments().length, n, 'the same commit: its comments are edited, not posted again');
-    assert.equal(writes().filter((w) => w.method === 'PATCH').length, 2);
+    assert.deepEqual(writes().filter((w) => w.method === 'PATCH').map((w) => w.path), ['/repos/acme/pro/issues/comments/' + (1 + writes().findIndex((w) => w.path === '/repos/acme/pro/issues/3/comments'))], 'only the one that was missing');
     // GitHub refuses the second comment: said so, and the exit code too.
     fs.writeFileSync(path.join(tmp, 'refuse'), '/repos/acme/pro/issues/3/comments');
     fs.rmSync(path.join(pair, 'posted.json')); fs.writeFileSync(path.join(tmp, 'writes.jsonl'), '');
     r = await cli('post', 'pair', '--json');
     assert.equal(r.code, 1, r.out);
     assert.deepEqual(JSON.parse(r.out).result.posted.map((p) => p.failed), [false, true]);
+    // The posted one moves on meanwhile and has a newer run: the retry leaves it alone, --force too, and finishes the other.
+    const half2 = fs.readFileSync(path.join(pair, 'posted.json'), 'utf8');
+    makeRun('free-again', '2026-12-01T05:00:00Z', 2, C, 'not_ok');
+    heads({ 'acme/free#1': A, 'acme/free#2': C, 'acme/pro#3': B });
     fs.rmSync(path.join(tmp, 'refuse'));
+    for (const more of [[], ['--force']]) {
+      put(path.join(pair, 'posted.json'), half2); fs.writeFileSync(path.join(tmp, 'writes.jsonl'), '');
+      r = await cli('post', 'pair', ...more);
+      assert.equal(r.code, 0, r.out);
+      assert.ok(writes().length && writes().every((w) => w.path.startsWith('/repos/acme/pro/')), 'nothing goes to the finished one');
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pair, 'posted.json'), 'utf8')).members.map((m) => [m.key, !!m.url, !!m.failed]), [['acme/free#2', true, false], ['acme/pro#3', true, false]]);
+    }
+    // The unfinished one moved on: refused, and still unfinished.
+    put(path.join(pair, 'posted.json'), half2); fs.writeFileSync(path.join(tmp, 'writes.jsonl'), '');
+    heads({ 'acme/free#1': A, 'acme/free#2': C, 'acme/pro#3': C });
     r = await cli('post', 'pair');
-    assert.equal(r.code, 0, r.out);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /Not posted: acme\/pro#3 moved to ccccccc/);
+    assert.equal(writes().length, 0);
+    // The dashboard dies between the two: what is on GitHub is on record.
+    fs.rmSync(path.join(runs, 'free-again'), { recursive: true }); fs.rmSync(path.join(pair, 'posted.json'));
+    heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B });
+    fs.writeFileSync(path.join(tmp, 'hang'), '/repos/acme/pro/issues/3/comments');
+    cli('post', 'pair');
+    for (let i = 0; i < 100 && !writes().some((w) => /free\/issues\/2\/labels/.test(w.path)); i++) await new Promise((r2) => setTimeout(r2, 100));
+    await new Promise((r2) => setTimeout(r2, 500));
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pair, 'posted.json'), 'utf8')).members.map((m) => [m.key, !!m.url, !!m.failed]), [['acme/free#2', true, false], ['acme/pro#3', false, true]]);
+    fs.rmSync(path.join(tmp, 'hang'));
 
     makeRun('newer', '2026-12-02T00:00:00Z', 1, B, 'ok');
     r = await cli('post', 'bugs', '--force');

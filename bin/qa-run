@@ -46,7 +46,7 @@ import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs
 import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
 import { buildRuntimeAssets, hasRuntimeBuild, verifyRuntimeAssets } from '../lib/runtime-assets.mjs';
 import { LANE, qasiteShim } from '../lib/lane.mjs';
-import { claim, EVERYTHING } from '../lib/claims.mjs';
+import { claim, untilText, EVERYTHING } from '../lib/claims.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -147,17 +147,20 @@ if (pairList.length) {
 write('pair.json', pairList.map(({ role, repo: r, label, number, title, headRefName, headRefOid, url, how }) => ({ role, repo: r, label, number, title, headRefName, headRefOid, url, how })));
 // Nothing is changed yet: no label, worktree or site. Another test may hold what
 // this one needs (lib/claims.mjs); then the dashboard puts it back in the line.
+let held;
 {
   const usesHub = (selfRole === 'hub' || !!partners.hub) && profileOf(roles().hub?.repo)?.stack?.kind === 'full';
-  const held = claim(path.join(LANE ? path.resolve(CACHE, '../..') : CACHE, 'claims'), path.basename(runDir),
-    [`lane:${LANE}`, `pr:${selfKey}`, ...pairList.map((p) => `pr:${keyOf(p)}`), ...(usesHub ? ['hub'] : []), ...(pairRead ? [] : [EVERYTHING])]);
+  held = claim(path.join(LANE ? path.resolve(CACHE, '../..') : CACHE, 'claims'), path.basename(runDir),
+    [`lane:${LANE}`, `pr:${selfKey}`, ...pairList.map((p) => `pr:${keyOf(p)}`), ...(usesHub ? ['hub'] : []), ...(pairRead ? [] : [EVERYTHING])],
+    { cleanup: fs.existsSync(path.join(path.dirname(runDir), '.inbox')) }); // a dashboard's runs folder
   if (!held.release) {
-    const what = `${held.by} is using ${held.taken === 'hub' ? 'the Hub base stack' : held.taken === EVERYTHING ? 'the server, and the pair of one of the two is unknown' : held.taken.replace(/^pr:/, '').replace(/^lane:.*/, 'this lane')}`;
+    const what = `${held.by} ${held.why ? 'ended, but still holds' : 'is using'} ${held.taken === 'hub' ? 'the Hub base stack' : held.taken === EVERYTHING ? 'the server, and the pair of one of the two is unknown' : held.taken.replace(/^pr:/, '').replace(/^lane:.*/, 'this lane')}${held.why ? `: ${held.why}, until ${untilText(held.until)} at the latest` : ''}`;
     fs.writeFileSync(path.join(runDir, 'waiting.json'), JSON.stringify({ at: new Date().toISOString(), reasons: [what], beside: held.by }, null, 2));
     log(`waiting: ${what}`);
     process.exit(0);
   }
-  process.on('exit', held.release);
+  // Not after an error: the agent may still be working (lib/claims.mjs).
+  process.on('exit', (code) => { if (!code) held.release(); });
 }
 // Older code and the dashboard still read the sibling-repo companion.
 const companion = profile.sibling ? Object.values(partners).find((p) => p.repo === profile.sibling.repo) ?? null : null;
@@ -432,19 +435,11 @@ const gitFallback = await gh.gitAuthEnv(repo, { fallback: true }).catch(() => nu
 const depsFallback = await gh.composerAuthEnv(repo, { fallback: true }).catch(() => null);
 
 // Worktrees are shared by every run in a lane, so only one run per lane may
-// use them at a time (lib/lane.mjs: another lane has its own).
+// use them at a time: this one, by its claim above. run.lock holds its pid for
+// the licence provider, which checks it (docs/providers.md).
 const lockFile = path.join(CACHE, 'run.lock');
 fs.mkdirSync(CACHE, { recursive: true });
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-// Created only if absent (wx), so two runs started at once cannot both get it;
-// a lock whose run is gone is taken over once.
-const takeLock = () => { try { fs.writeFileSync(lockFile, String(process.pid), { flag: 'wx' }); return true; } catch (e) { if (e.code !== 'EEXIST') throw e; return false; } };
-if (!takeLock()) {
-  const holder = Number(fs.readFileSync(lockFile, 'utf8')) || 0;
-  if (holder && holder !== process.pid && alive(holder)) { console.error(`Another QA run (pid ${holder}) is using the worktrees.`); process.exit(3); }
-  fs.rmSync(lockFile, { force: true });
-  if (!takeLock()) { console.error('Another QA run took the worktrees just now.'); process.exit(3); }
-}
+fs.writeFileSync(lockFile, String(process.pid));
 process.on('exit', () => { try { if (Number(fs.readFileSync(lockFile, 'utf8')) === process.pid) fs.rmSync(lockFile); } catch { /* gone */ } });
 if (LANE) log(`lane ${LANE}: worktrees in ${CACHE}, QA sites ${SITES.pr} and ${SITES.dev}`);
 
@@ -574,7 +569,7 @@ const hubUrl = (which) => {
 const envVars = { ...process.env, QA_RUN_DIR: runDir, QA_CACHE_DIR: CACHE, ...hubPorts, QA_EVIDENCE_DIR: path.join(runDir, 'evidence'), QA_REDACT_FILE: path.join(runDir, 'private', 'redact.list') };
 let rexBefore = null;
 const scratchSites = new Map();
-const onScratchCreated = (site) => scratchSites.set(site.id, site);
+const onScratchCreated = (site) => { scratchSites.set(site.id, site); held.made(site); };
 let qaSites = null;
 const rexSites = (r) => (Array.isArray(r) ? r : (r?.sites ?? [])).map((x) => ({ id: x.id, domain: x.domain }));
 if (runtimeReady && hubStack) {
@@ -1166,4 +1161,6 @@ if (!flag('--keep-env') && !flag('--keep-src')) {
   // scratch/, tmp/ and work/ are the agent's own (builds, node_modules, browsers).
   for (const d of ['src', 'builds', 'stage', 'scratch', 'tmp', 'work']) rmAny(path.join(runDir, d));
 }
+// Finished, also when a step of the post failed and the exit code says so.
+held.release();
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, comment + '\n');

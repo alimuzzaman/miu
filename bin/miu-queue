@@ -77,7 +77,7 @@ if (r && r.mode) {
   if (r.started) console.log(`Started: ${r.started.join(', ')}${r.paused ? ' (the queue is paused: they start when it resumes)' : ''}`);
 } else if (r && r.posted) {
   console.log(`${r.already ? 'Already posted' : 'Posted'}: ${r.run} (${r.at})`);
-  for (const p of r.posted) console.log(`  ${p.key}  ${p.verdict}  ${p.url ?? (p.failed ? 'NOT POSTED' : 'no result of its own, nothing posted')}${p.stale ? '  (tested an older commit)' : ''}${p.url && p.failed ? '  (a step failed)' : ''}`);
+  for (const p of r.posted) console.log(`  ${p.key}  ${p.verdict}  ${p.url ?? (p.failed ? `NOT POSTED${p.why ? `: ${p.why.replace(/^Not posted: /, '')}` : ''}` : 'no result of its own, nothing posted')}${p.stale ? '  (tested an older commit)' : ''}${p.url && p.failed ? '  (a step failed)' : ''}`);
   if (r.failed) { console.error(`Not everything went through: see run.log of ${r.run}. Run the same command again to retry.`); process.exit(1); }
 } else if (r && r.jobs) {
   console.log(`CI for ${r.repo}#${r.pr} at ${r.sha.slice(0, 7)}: ${r.state}${r.reason ? `, ${r.reason}` : ''}`);

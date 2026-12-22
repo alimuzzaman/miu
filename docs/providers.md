@@ -77,7 +77,7 @@ processes, as its own account.
 ## The license provider
 
 `license` is an object with these functions. `cache` is Miu's cache folder,
-which holds the QA sites' `run.lock`.
+which holds the QA sites' `run.lock`: the process id of the run that has them.
 
 | Function | Called by | Does |
 |---|---|---|
