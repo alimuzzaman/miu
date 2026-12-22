@@ -19,7 +19,8 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
-import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, openCells, pairBlockers } from '../lib/report.mjs';
+import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, pairBlockers } from '../lib/report.mjs';
+import { resolveOpen } from '../lib/resolve.mjs';
 import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
 import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, markSettledPartners, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
 import { runAgent } from '../lib/agent.mjs';
@@ -937,14 +938,8 @@ if (runtimeRegressions.length) {
     }
   };
   await steerPasses();
-  // Resolve pass: no claim is left open. Each cell still blocked, not run or
-  // unverified goes back to the agent, which must settle it with evidence
-  // (another route, a reset site, a scratch site) as holding or failing.
-  for (let pass = 1; auth && pass <= 2; pass++) {
-    let res; try { res = JSON.parse(fs.readFileSync(path.join(runDir, 'results.json'), 'utf8')); } catch { break; }
-    const open = openCells({ criteria: res.criteria ?? [] });
-    if (!open.length) break;
-    log(`resolve pass ${pass}: ${open.length} claim cell(s) not proven yet`);
+  // Resolve passes: no claim is left open (lib/resolve.mjs).
+  if (auth) await resolveOpen(runDir, async (open) => {
     const list = open.map((o) => `- ${o.id} "${o.claim}" in ${o.column}: ${o.status}${o.note ? ` (${o.note})` : ''}`).join('\n');
     const r = await runAgent({
       prompt: instr('resolve').replace(/<!-- engine:(\w+) -->\n?([\s\S]*?)\n?<!-- \/engine -->\n?/g, (_, tag, body) => (tag === engine ? body + '\n' : ''))
@@ -953,9 +948,9 @@ if (runtimeRegressions.length) {
       maxTurns: Math.max(40, Math.round(turnBudget / 3)), timeoutMin: 30,
       permissionMode: process.env.CI ? 'bypassPermissions' : 'acceptEdits',
     });
-    log(`resolve pass ${pass} exit (${r.result?.subtype ?? 'no result'})`);
     dropAgentOutputs();
-  }
+    return r.result?.subtype ?? 'no result';
+  }, log);
   // From here the agent does not run again: the dashboard takes no more
   // instructions, and one that came in during the last pass gets its own.
   steer.close(runDir);

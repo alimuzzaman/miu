@@ -11,6 +11,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadLedger, BASELINE } from '../lib/report.mjs';
 import { recordMcpEvidence } from '../lib/rules.mjs';
+import { resolveOpen } from '../lib/resolve.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const linux = { skip: process.platform === 'linux' ? false : 'needs bash and Chromium as on the QA server' };
@@ -99,4 +100,20 @@ test('shot and clip open a site with the QA certificate and refuse any other bad
 test('the finish pass is told what a baseline is and every value the report takes', () => {
   const text = fs.readFileSync(path.join(ROOT, 'prompts/finish.md'), 'utf8');
   for (const s of BASELINE) assert.match(text, new RegExp(`\`${s}\``), s);
+});
+
+test('a second resolve pass runs only when the first captured new evidence', async () => {
+  for (const [gains, passes] of [[true, 2], [false, 1]]) {
+    const dir = tmpRun(), log = [];
+    fs.writeFileSync(path.join(dir, 'results.json'), JSON.stringify({ criteria: [{ id: 1, claim: 'x', results: { A: { status: 'blocked' } } }] }));
+    let n = 0;
+    await resolveOpen(dir, async (open) => {
+      n++;
+      assert.equal(open.length, 1);
+      if (gains) fs.appendFileSync(path.join(dir, 'evidence/index.jsonl'), JSON.stringify({ id: `ev-00${n}`, file: 'x' }) + '\n');
+      return 'success';
+    }, (m) => log.push(m));
+    assert.equal(n, passes, log.join('\n'));
+    assert.equal(log.some((l) => /pass 2 skipped/.test(l)), !gains);
+  }
 });
