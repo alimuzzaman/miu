@@ -162,6 +162,55 @@ test('what comes back from an install holds no special file and no link out of t
   assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('.miu')), []);
 });
 
+test('no .git comes back, so Miu\'s git runs nothing a submodule of the pull request names', box, async () => {
+  const ran = at('ran-by-git'), git = (dir, ...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  // A repository whose config has git run a program on `git status`, also from one folder up.
+  const repo = (d) => `git init -q ${d}; echo x > ${d}/f; git -C ${d} add f; git -C ${d} -c user.name=t -c user.email=t@t commit -qm x; git -C ${d} config core.fsmonitor 'echo ran > ${ran}; :'`;
+  const plant = (d) => `mkdir -p ${d}/dep/deep; ${repo(d)}; ${repo(`${d}/dep`)}; echo 'gitdir: ../.git' > ${d}/dep/deep/.git; echo y > ${d}/dep/.gitignore`;
+  const p = pkg(plant('node_modules'));
+  p['package.json'] = JSON.stringify({ ...JSON.parse(p['package.json']), scripts: { postinstall: plant('node_modules'), build: `${plant('assets')}; echo built | tee assets/admin.js > assets/admin.css` } });
+  for (const linked of [['node_modules/dep', 'assets/dep'], ['node_modules', 'assets']]) {
+    const dir = slot(`sub-${linked.length}-${linked[0].length}-pr`, p);
+    for (const f of linked) { git(dir, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},${f}`); fs.mkdirSync(path.join(dir, f), { recursive: true }); }
+    git(dir, 'commit', '-qm', 'x');
+    assert.deepEqual(ensureDeps(dir, { who: 'acme/sub#1' }), ['npm ci']);
+    await buildRuntimeAssets(dir, dir, { box: checkBox(dir) });
+    git(dir, 'status', '--porcelain', '--', 'assets');
+    assert.ok(!fs.existsSync(ran), `status, ${linked}`);
+    for (const top of ['node_modules', 'assets']) assert.deepEqual(fs.readdirSync(path.join(dir, top, 'dep')).sort(), ['.gitignore', 'deep', 'f'], 'the rest is there');
+    assert.equal(spawnSync('find', [dir, '-mindepth', '2', '-name', '.git'], { encoding: 'utf8' }).stdout, '');
+    git(dir, 'add', '-A'); git(dir, 'stash', 'push', '--quiet');
+    assert.ok(!fs.existsSync(ran), `add and stash, ${linked}`);
+    // The box keeps its own; and with it here git does run that program.
+    const kept = path.join(at('checks/boxes'), path.basename(dir), 'tree', linked[0]);
+    assert.ok(fs.existsSync(path.join(kept, '.git/config')));
+    fs.rmSync(path.join(dir, linked[0]), { recursive: true, force: true }); fs.cpSync(kept, path.join(dir, linked[0]), { recursive: true });
+    git(dir, 'status', '--porcelain');
+    assert.ok(fs.existsSync(ran), 'the case is real');
+    fs.rmSync(ran);
+  }
+});
+
+test('a submodule in the pull request\'s commit is an empty folder in the box, or none', box, async () => {
+  const dir = slot('link-pr', { 'a.txt': 'a' }), link = (f) => spawnSync('git', ['-C', dir, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},${f}`]);
+  for (const f of ['vendor/foo', 'assets/foo', 'lib/foo']) link(f);
+  fs.mkdirSync(path.join(dir, 'assets/foo'), { recursive: true });
+  put(path.join(dir, 'lib/foo/of-miu.txt'), 'x');
+  ensureDeps(dir, { who: 'acme/link#1' });
+  assert.equal((await inBox(dir, 'find . -path ./.git -prune -o -print | LC_ALL=C sort')).out, '.\n./a.txt\n./assets\n./assets/foo\n./lib\n./lib/foo\n');
+  // Again, with what its own code left where the folder goes.
+  fs.mkdirSync(path.join(dir, 'vendor/foo'), { recursive: true });
+  await inBox(dir, 'mkdir -p vendor/foo; echo x > vendor/foo/x');
+  checkBox(dir).send();
+  assert.equal((await inBox(dir, 'ls vendor/foo assets')).out, 'assets:\nfoo\n\nvendor/foo:\nx\n');
+});
+
+test('a check can make no user namespace', box, async () => {
+  const dir = slot('ns-pr', { f: '' });
+  ensureDeps(dir, { who: 'acme/ns#1' });
+  assert.match((await inBox(dir, 'unshare -U echo made; unshare -Ur echo made; echo end')).out, /^(?!.*\bmade\b)[^]*end\n$/);
+});
+
 test('Composer gets the token to download, the code of the pull request does not', { skip: box.skip || (spawnSync('composer', ['--version']).status === 0 ? false : 'no composer') }, async () => {
   const token = 'ghs_0123456789abcdefghijklmnopqrstuvwxyz';
   const env = { ...process.env, COMPOSER_AUTH: JSON.stringify({ 'github-oauth': { 'github.com': token } }) };
