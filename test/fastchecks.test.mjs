@@ -53,3 +53,15 @@ test('a baseline timeout leaves the PR failure without a comparison', async () =
   assert.match(fast.lines.get('PHP tests'), /Assertion failed/);
   assert.equal(logs.at(-1), 'check PHP tests: timed out on dev after 1800s');
 });
+
+test('a command counts until its process group is empty, and what is left is killed at its deadline', async () => {
+  let ended = false, pid = null;
+  const result = await runFastCommand({ cmd: 'sleep 60 > /dev/null 2>&1 & echo done', timeout_seconds: 2 }, process.cwd(), process.env, (p) => { pid = p; return () => { ended = true; }; });
+  assert.deepEqual(result, { status: 0, out: 'done\n' });
+  const alive = () => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+  assert.ok(alive(), 'it left something behind');
+  assert.equal(ended, false);
+  for (const until = Date.now() + 10000; !ended && Date.now() < until;) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(ended, true);
+  assert.equal(alive(), false);
+});

@@ -40,7 +40,8 @@ import { withRex } from '../lib/rexmcp.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
 import { lockDirOf } from '../lib/sandboxci.mjs';
-import { createFastChecks, holdFastChecks, runFastCommand } from '../lib/fastchecks.mjs';
+import { createFastChecks, holdFastChecks, runFastCommand, endFastCommands, commandsLeft } from '../lib/fastchecks.mjs';
+import { saveFile } from '../lib/savefile.mjs';
 import { readCiRecord, readCiRecords } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
@@ -149,6 +150,8 @@ write('pair.json', pairList.map(({ role, repo: r, label, number, title, headRefN
 // Nothing is changed yet: no label, worktree or site. Another test may hold what
 // this one needs (lib/claims.mjs); then the dashboard puts it back in the line.
 let held;
+// Not while a check still works: then the claim stays, as after a crash.
+const letGo = () => { if (!commandsLeft()) held.release(); };
 {
   const usesHub = (selfRole === 'hub' || !!partners.hub) && profileOf(roles().hub?.repo)?.stack?.kind === 'full';
   held = claim(path.join(LANE ? path.resolve(CACHE, '../..') : CACHE, 'claims'), path.basename(runDir),
@@ -161,7 +164,7 @@ let held;
     process.exit(0);
   }
   // Not after an error: the agent may still be working (lib/claims.mjs).
-  process.on('exit', (code) => { if (!code) held.release(); });
+  process.on('exit', (code) => { if (!code) letGo(); });
 }
 // A command in a process group of its own, kept with the claim while it goes on.
 const runCheck = (check, dir, env) => runFastCommand(check, dir, env, held.started);
@@ -413,15 +416,18 @@ const labelsBefore = {};
 if (!dryRun && !manual && !noLabels) await withAppToken(async (asApp) => {
   log(`github: writing as ${asApp ? 'the Miu App' : 'the local gh login'}`);
   for (const m of writable) {
+    try { labelsBefore[m.key] = await getLabels(m.repo, m.pr); } catch (e) { log(`labels of ${m.key} not read:`, e.message.split('\n')[0]); }
+  }
+  // Before the first change: whatever ends this run, they can be put back.
+  // The first entry keeps the old shape the dashboard's stop button reads.
+  saveFile(path.join(runDir, 'labels-before.json'), JSON.stringify({ repo, pr, labels: labelsBefore[selfKey] ?? [], members: writable.filter((m) => labelsBefore[m.key]).map((m) => ({ repo: m.repo, pr: m.pr, labels: labelsBefore[m.key] })) }));
+  for (const m of writable) {
     try { await setStatus({ repo: m.repo, sha: m.sha, verdict: 'pending', url: runUrl }); } catch (e) { log(`status not set on ${m.key}:`, e.message.split('\n')[0]); }
-    try {
-      labelsBefore[m.key] = await getLabels(m.repo, m.pr);
+    if (labelsBefore[m.key]) try {
       const now = await setLabels(m.repo, m.pr, startLabels());
       log(`labels ${m.key}: ${now.join(', ') || 'none'}`);
     } catch (e) { log(`labels not changed on ${m.key}:`, e.message.split('\n')[0]); }
   }
-  // The first entry keeps the old shape the dashboard's stop button reads.
-  fs.writeFileSync(path.join(runDir, 'labels-before.json'), JSON.stringify({ repo, pr, labels: labelsBefore[selfKey] ?? [], members: writable.map((m) => ({ repo: m.repo, pr: m.pr, labels: labelsBefore[m.key] ?? [] })) }));
 }, log);
 
 // ---------------------------------------------------------------- 3. prepare
@@ -796,6 +802,7 @@ async function waitAndExit(reasons) {
   const what = reasons.map((r) => r.what);
   fs.writeFileSync(path.join(runDir, 'waiting.json'), JSON.stringify({ at: new Date().toISOString(), reasons: what }, null, 2));
   log(`waiting: not testing until this is fixed: ${what.join(' | ')}`);
+  await endFastCommands(); // the fast checks began before this was known
   if (!noLabels) try {
     const before = JSON.parse(fs.readFileSync(path.join(runDir, 'labels-before.json'), 'utf8'));
     for (const b of before.members?.length ? before.members : [before]) {
@@ -1165,5 +1172,6 @@ if (!flag('--keep-env') && !flag('--keep-src')) {
   for (const d of ['src', 'builds', 'stage', 'scratch', 'tmp', 'work']) rmAny(path.join(runDir, d));
 }
 // Finished, also when a step of the post failed and the exit code says so.
-held.release();
+await endFastCommands();
+letGo();
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, comment + '\n');

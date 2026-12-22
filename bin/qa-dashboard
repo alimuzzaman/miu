@@ -49,6 +49,7 @@ import { ensureRepo, CACHE } from '../lib/worktrees.mjs';
 import { heldBy, allClaims, claimOf, standing, leftovers, named, drop, untilText, HOLD_MS, EVERYTHING } from '../lib/claims.mjs';
 import { BOOT, isStill } from '../lib/procs.mjs';
 import { laneCache } from '../lib/lane.mjs';
+import { saveFile } from '../lib/savefile.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
 
 // A deployment may still carry the old Gmail OAuth secret. Keep it out of QA subprocesses.
@@ -578,9 +579,35 @@ const pairMoved = (run, heads) => (run?.pairOthers ?? []).filter((o) => heads.ha
 
 // The queue survives a restart of this server.
 const QUEUE_FILE = path.join(RUNS, '.queue.json');
-const queue = readJson(QUEUE_FILE) ?? [];
+// One that cannot be read is kept beside it, and nothing starts from the line
+// while it is there (badQueue): a person looks first.
+let queueStuck = false;
+function loadQueue() {
+  let text = null;
+  try { text = fs.readFileSync(QUEUE_FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; }
+  try { const q = JSON.parse(text); if (Array.isArray(q)) return q; } catch { /* below */ }
+  const aside = `${QUEUE_FILE}.bad-${Date.now()}`;
+  try { fs.renameSync(QUEUE_FILE, aside); } catch { queueStuck = true; }
+  console.error(`queue: ${QUEUE_FILE} could not be read${queueStuck ? '' : `; kept as ${aside}`}`);
+  return [];
+}
+const queue = loadQueue();
+const badQueue = () => (queueStuck ? path.basename(QUEUE_FILE) : fs.existsSync(RUNS) && fs.readdirSync(RUNS).find((f) => f.startsWith('.queue.json.bad-')));
 // id: the request's own, for as long as it is asked for: in the line, in its run's folder (STARTED_FROM) and back.
-const saveQueue = () => { for (const q of queue) q.id ??= crypto.randomUUID(); try { fs.writeFileSync(QUEUE_FILE, JSON.stringify(queue, null, 2)); } catch { /* runs dir missing */ } };
+// -> whether it is saved.
+let unsaved = false;
+function saveQueue() {
+  for (const q of queue) q.id ??= crypto.randomUUID();
+  try {
+    if (queueStuck) throw new Error('the one there could not be read or moved');
+    saveFile(QUEUE_FILE, JSON.stringify(queue, null, 2));
+    unsaved = false;
+  } catch (e) {
+    if (!unsaved) console.error(`queue: could not save the line: ${e.message}; nothing starts from it until that works`);
+    unsaved = true;
+  }
+  return !unsaved;
+}
 
 // ---- the queue's two switches: auto or manual, and paused (lib/queuectl.mjs)
 const queueState = () => { const c = getConfig(); return { mode: modeOf(c), paused: !!c.paused }; };
@@ -933,35 +960,41 @@ let pumping = false;
 // requeueWaited). Each entry is also kept in its run folder, so a restart
 // between the start and the wait still finds it (loadStarted).
 const STARTED_FROM = 'queue-entry.json';
+const STARTED_DONE = 'queue-done.json'; // the same, once the run is over: that request never starts again
 const startedFrom = new Map();
 function rememberStart(name, asked) {
   const entry = { id: crypto.randomUUID(), ...asked };
+  try { saveFile(path.join(RUNS, name, STARTED_FROM), JSON.stringify(entry)); } catch (e) { console.error(`queue: could not keep ${name}'s entry: ${e.message}`); return false; }
   startedFrom.set(name, entry);
-  try { fs.writeFileSync(path.join(RUNS, name, STARTED_FROM), JSON.stringify(entry)); } catch (e) { console.error(`queue: could not keep ${name}'s entry: ${e.message}`); }
+  return true;
 }
 function loadStarted() {
   let names = [];
+  const ids = new Set();
   try { names = fs.readdirSync(RUNS); } catch { return; }
   for (const name of names) {
+    ids.add(readJson(path.join(RUNS, name, STARTED_DONE))?.id);
     const entry = readJson(path.join(RUNS, name, STARTED_FROM));
     if (entry?.repo && Number.isInteger(entry.pr)) startedFrom.set(name, entry);
   }
   // Written to the one place before it left the other, so a dashboard that died
   // in between left it in both: the run's folder decides, and it goes back from there.
-  const ids = new Set([...startedFrom.values()].map((e) => e.id).filter(Boolean));
-  for (const q of queue.filter((x) => ids.has(x.id))) queue.splice(queue.indexOf(q), 1);
+  for (const e of startedFrom.values()) ids.add(e.id);
+  for (const q of queue.filter((x) => x.id && ids.has(x.id))) queue.splice(queue.indexOf(q), 1);
   saveQueue();
   // A reboot ended these before they had a result.
   for (const [name, entry] of startedFrom) {
     const dir = path.join(RUNS, name), { boot } = runMeta(dir) ?? {};
     if (!boot || boot === BOOT || ['verdict.json', 'waiting.json', 'conflict.json', 'cleanup.json'].some((f) => fs.existsSync(path.join(dir, f)))) continue;
     backInLine(entry, 'was ended by a reboot');
-    forgetStart(name);
+    if (saveQueue()) forgetStart(name);
   }
 }
 function forgetStart(name) {
+  const file = path.join(RUNS, name, STARTED_FROM), { id } = startedFrom.get(name);
   startedFrom.delete(name);
-  fs.rmSync(path.join(RUNS, name, STARTED_FROM), { force: true });
+  if (queue.some((q) => q.id === id)) fs.rmSync(file, { force: true });
+  else try { fs.renameSync(file, path.join(RUNS, name, STARTED_DONE)); } catch { /* the run's folder is gone */ }
 }
 // First in line again, twice at most, unless its pull request is in the line already.
 function backInLine(entry, why) {
@@ -981,8 +1014,10 @@ function reclaimWaited() {
     if (!began && Date.now() - (fs.statSync(path.join(dir, STARTED_FROM), { throwIfNoEntry: false })?.mtimeMs ?? 0) < 60 * 1000) continue;
     reclaim(entry, readJson(path.join(dir, 'waiting.json')), began);
     // Only now: a dashboard that dies in between does it again.
+    if (!saveQueue()) return false;
     forgetStart(name);
   }
+  return true;
 }
 function reclaim(entry, waited, began) {
   const key = `${entry.repo}#${entry.pr}`;
@@ -1049,13 +1084,20 @@ async function besideLive(q, all) {
 async function pump() {
   if (pumping) return;
   settleClaims();
+  const bad = badQueue();
+  if (bad) {
+    const why = `the saved queue could not be read. Look at ${path.join(RUNS, bad)}, then move it away to let the queue go on`;
+    if (queueHeld !== why) console.error(`queue held: ${why}`);
+    queueHeld = why;
+    return;
+  }
   const lives = liveRuns({ waiting: true });
   const full = () => lives.length >= parallelOf(getConfig());
   if (full() || lives.includes(UNNAMED)) return;
   // The lanes in use; a run without one has the main worktrees and sites.
   const lane = freeLane(lives.map((name) => (runMeta(path.join(RUNS, name)) ?? starting.get(name))?.lane ?? heldBy(CLAIMS, name)?.find((n) => n.startsWith('lane:'))?.slice(5) ?? ''));
   if (lane === null || (lives.length && memFreeGB() < SECOND_FREE_GB)) return;
-  reclaimWaited();
+  if (!reclaimWaited()) return;
   if (nextIndex(queue, queueState()) < 0) return;
   const marked = queue.some((q) => q.stackWait);
   const holding = stackHold(queue, stackOf);
@@ -1105,9 +1147,9 @@ async function pump() {
   const launch = next.launch ?? { model: cfg.model, dryRun: !cfg.post, slack: cfg.post && cfg.slack };
   const r = startRun({ repo: next.repo, pr: next.pr, ...launch, full: next.full, force: next.force, note: next.note, manual: manualStart(next), lane, beside: lives, keep: (name) => {
     const { stackWait, keys, ...rest } = next;
-    rememberStart(name, { ...rest, ...(keys ? { keys } : {}) });
-    saveQueue();
+    return rememberStart(name, { ...rest, ...(keys ? { keys } : {}) }) && saveQueue();
   } });
+  if (r.unsaved) { queue.unshift(next); return; }
   if (r.error) { saveQueue(); console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`); }
 }
 
@@ -1488,10 +1530,15 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, l
   if (busy) return { error: `Run ${busy} is still going. ${beside.length ? 'It started meanwhile' : 'Queue this one instead'}.` };
   const name = `${repo.split('/')[1]}-${pr}-${model.replace('claude-', '')}-${new Date().toISOString().slice(5, 19).replace(/[-:T]/g, '')}`;
   const dir = path.join(RUNS, name);
-  fs.mkdirSync(dir, { recursive: true });
-  // keep(name): puts the request in the run's folder (rememberStart) before its
-  // process starts, so it is always here or in the line.
-  keep(name);
+  // keep(name): puts the request in the run's folder (rememberStart) and takes it
+  // out of the line. Without both on disk it could start twice, so nothing starts.
+  let kept = false;
+  try { fs.mkdirSync(dir, { recursive: true }); kept = keep(name); } catch (e) { console.error(`could not make ${dir}: ${e.message}`); }
+  if (!kept) {
+    startedFrom.delete(name);
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { error: 'The request could not be saved, so nothing started. See the log', unsaved: true };
+  }
   const out = fs.openSync(path.join(dir, 'qa-run.out'), 'a');
   const args = [path.join(ROOT, 'bin/qa-run'), '--repo', repo, '--pr', String(pr), '--model', model === 'auto' ? `auto:${engine}` : model, '--auth', mode, '--run-dir', dir];
   const effort = getConfig().effort;
@@ -2511,12 +2558,7 @@ const server = http.createServer((req, res) => {
       if (fs2 && safeName(fs2[1])) return json(stopFix(fs2[1]));
       const pm = url.pathname.match(/^\/api\/runs\/([^/]+)\/post$/);
       if (pm && safeName(pm[1])) {
-        const name = pm[1];
-        if (posting.has(name)) return json({ error: 'Already posting this run' });
-        posting.add(name);
-        postRun(path.join(RUNS, name), { log: (m) => console.error(`post ${name}: ${m}`) })
-          .then(json, (e) => json({ error: e.message.split('\n')[0] }))
-          .finally(() => posting.delete(name));
+        postPicked(pm[1], { force: false, by: session?.login ?? localName }).then(json, (e) => json({ error: e.message.split('\n')[0] }));
         return;
       }
       const sr = url.pathname.match(/^\/api\/runs\/([^/]+)\/steer$/);

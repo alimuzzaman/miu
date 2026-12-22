@@ -133,7 +133,7 @@ A run a person picked from the queue (**Start**, **Start now** or `miu-queue sta
 
 A run that crashed keeps its lane, its pull requests and the Hub until its agent has ended and the dashboard has cleaned up after it, 15 minutes at most. After that only its lane stays taken, and only while a process that is surely the run's still works. The dashboard's log says what it waits for. Clean-up ends no process it cannot tell is the run's, and deletes only the scratch sites the run recorded; its log lists the rest.
 
-A test that a reboot ended goes back in the line, twice at most.
+A test that a reboot ended goes back in the line, twice at most. If the saved queue (`runs/.queue.json`) cannot be read, Miu keeps it as `runs/.queue.json.bad-…` and starts nothing from the line until a person has looked at that file and moved it away.
 
 Known gaps:
 
@@ -142,6 +142,7 @@ Known gaps:
 - Posting: a push in the seconds between the last look at a pull request's head and the comment is not seen.
 - A pair: a crash between a comment and saving `posted.json` leaves that comment unrecorded, so posting again updates it.
 - Two runs that renew the ChatGPT sign-in in the same moment can still leave the older one.
+- Ending a process: between the last look at who it is and the signal, the system could in theory give its number to another one. Node has no stable handle on a process.
 
 One test runs at a time. `miu-queue parallel 2` lets a second one run beside it (`parallel 1` goes back; a test already going finishes). The second has its own worktrees and its own QA sites (`qa-pr-2.rex`, `qa-dev-2.rex`). The queue skips over, and keeps in place, an entry that cannot run beside the current test:
 

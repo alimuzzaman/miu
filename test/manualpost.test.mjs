@@ -67,6 +67,7 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
 
   const env = { ...process.env, HOME: tmp, MIU_PROFILES: profiles, MIU_AUTH: '', MIU_HOST: '127.0.0.1', MIU_SANDBOX_USER: '', MIU_SANDBOX_WORKER: '', GITHUB_TOKEN: 'test', CLOUDINARY_URL: '', AGENT_NOTES_MCP_URL: '', FAKE_GITHUB: tmp };
   const dash = spawn(process.execPath, ['--import', path.join(ROOT, 'test/fixtures/fake-github.mjs'), path.join(ROOT, 'bin/qa-dashboard'), '--port', String(40000 + Math.floor(Math.random() * 20000)), '--runs', runs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const button = (run) => fetch(`http://127.0.0.1:${dash.spawnargs[dash.spawnargs.indexOf('--port') + 1]}/api/runs/${run}/post`, { method: 'POST', headers: { 'x-qa-dashboard': '1' } }).then((r) => r.json());
   const cli = (...args) => new Promise((resolve) => {
     const c = spawn(process.execPath, [path.join(ROOT, 'bin/miu-queue'), ...args, '--runs', runs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; c.stdout.on('data', (d) => { out += d; }); c.stderr.on('data', (d) => { out += d; });
@@ -127,6 +128,13 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
       assert.ok(!fs.existsSync(path.join(runs, `raced-${last}`, 'posted.json')));
     }
 
+    // The dashboard's button goes the same way.
+    makeRun('button', '2026-12-01T02:45:00Z', 4, A, 'ok');
+    heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B, 'acme/free#4': B });
+    const written = writes().length;
+    assert.match(String((await button('button')).error), /^Not posted: acme\/free#4 moved to bbbbbbb/);
+    assert.equal(writes().length, written);
+
     // A newer run that starts while the last check reads the head counts too.
     makeRun('overtaken', '2026-12-01T03:00:00Z', 5, A, 'ok');
     heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B, 'acme/free#5': A });
@@ -165,6 +173,10 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
       assert.ok(writes().length && writes().every((w) => w.path.startsWith('/repos/acme/pro/')), 'nothing goes to the finished one');
       assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pair, 'posted.json'), 'utf8')).members.map((m) => [m.key, !!m.url, !!m.failed]), [['acme/free#2', true, false], ['acme/pro#3', true, false]]);
     }
+    put(path.join(pair, 'posted.json'), half2); fs.writeFileSync(path.join(tmp, 'writes.jsonl'), '');
+    const pressed = await button('pair');
+    assert.deepEqual([pressed.run, pressed.failed], ['pair', false]);
+    assert.ok(writes().length && writes().every((w) => w.path.startsWith('/repos/acme/pro/')), 'the button too');
     // The unfinished one moved on: refused, and still unfinished.
     put(path.join(pair, 'posted.json'), half2); fs.writeFileSync(path.join(tmp, 'writes.jsonl'), '');
     heads({ 'acme/free#1': A, 'acme/free#2': C, 'acme/pro#3': C });

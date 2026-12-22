@@ -2230,6 +2230,8 @@ document.addEventListener('click', async (e) => {
     const b = t.closest('[data-act]'); b.disabled = true; b.textContent = 'Posting';
     const r = await post('/api/runs/' + encodeURIComponent(route()) + '/post');
     if (r?.error) await tell('Not posted', r.error);
+    else if (r?.already) await tell('Already posted', 'This report is on the pull request already.');
+    else if (r?.failed) await tell('Not everything went through', r.posted.filter((m) => m.failed).map((m) => m.key + (m.why ? ': ' + m.why : '')).join(' | ') + '. Post again sends only what is missing.');
     ui.key = ''; return tick();
   }
   if (act === 'copy') { const b = t.closest('[data-act]'); try { await navigator.clipboard.writeText(ui.data.comment.replace(/\]\(\/evidence\/[^/]+\//g, '](evidence/')); b.textContent = 'Copied'; } catch { b.textContent = 'Copy failed'; } setTimeout(() => (b.textContent = 'Copy PR comment'), 1500); return; }

@@ -383,3 +383,92 @@ test('qa-run: an error keeps the claim, a clean end gives it back, and a run.loc
     assert.match(fs.readdirSync(s.claims).join(), /^error\.\d+\.json$/, 'the dashboard gives it back once it has cleaned up');
   } finally { await s.end(); }
 });
+
+test('a run that cannot test ends its fast check before it gives its claim back', { timeout: 120000 }, async () => {
+  const s = server();
+  let check = null;
+  try {
+    put(path.join(s.tmp, 'files.json'), ['free.php']);
+    put(path.join(s.tmp, 'profiles/free.json'), { repo: 'acme/free', role: 'main', label: 'Free', base_branch: 'main',
+      fast_checks: [{ label: 'slow', when: '.', cmd: `trap '' TERM; echo $$ > ${s.tmp}/check; while :; do sleep 0.2; done` }] });
+    // rexenv does not answer, which qa-run learns before the check starts and acts on after.
+    const c = spawn(process.execPath, [path.join(ROOT, 'bin/qa-run'), '--repo', 'acme/free', '--pr', '1', '--dry-run', '--model', 'gpt-6-luna', '--run-dir', path.join(s.runs, 'x')], { env: s.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = ''; for (const o of [c.stdout, c.stderr]) o.on('data', (d) => { out += d; });
+    const code = await new Promise((r) => c.on('exit', r));
+    check = Number(read(path.join(s.tmp, 'check')));
+    assert.equal(code, 0, out);
+    assert.match(out, /check slow: running[\s\S]*waiting: not testing until this is fixed: .*rexenv is not ready/);
+    assert.ok(check > 1, out);
+    assert.ok(!alive(check), 'the check has ended');
+    assert.deepEqual(fs.readdirSync(s.claims), []);
+  } finally { if (check > 1) { try { process.kill(-check, 'SIGKILL'); } catch { /* gone */ } } await s.end(); }
+});
+
+test('a run ended right after its first label change: the labels go back', { timeout: 120000 }, async () => {
+  const s = server();
+  try {
+    put(path.join(s.runs, '.queue.json'), [{ repo: 'acme/free', pr: 1, why: 'x', by: 'person', at: 1, launch: { model: 'gpt-6-luna', dryRun: false } }]);
+    put(path.join(s.tmp, 'die.json'), { label: true });
+    await s.start();
+    await until(() => `it was ended: ${s.log}`, () => !fs.existsSync(path.join(s.tmp, 'die.json')));
+    const labels = () => readJson(path.join(s.tmp, 'labels.json'))?.['acme/free#1'];
+    assert.deepEqual(labels(), ['mine', 'Test Ongoing']);
+    await until(() => `put back: ${s.log}`, () => labels()?.join() === 'mine', 45);
+  } finally { await s.end(); }
+});
+
+test('nothing starts while the line cannot be saved; then it starts once', { timeout: 120000 }, async () => {
+  const s = server();
+  try {
+    await s.start();
+    // A folder in its place, so that no write of it works.
+    const file = path.join(s.runs, '.queue.json');
+    fs.rmSync(file, { force: true });
+    put(path.join(file, 'x'), '');
+    await s.cli('start', 'acme/free#1');
+    await until(() => `said so: ${s.log}`, () => /could not save the line/.test(s.log) || s.names().length, 20);
+    await new Promise((r) => setTimeout(r, 17000)); // one round of the queue
+    assert.deepEqual(s.names(), [], s.log);
+    fs.rmSync(file, { recursive: true });
+    await until(() => `an agent: ${s.log}`, () => s.agents().length, 40);
+    assert.equal(s.names().length, 1);
+    assert.deepEqual(readJson(file), []);
+  } finally { await s.end(); }
+});
+
+test('a saved line that cannot be read is kept, and nothing starts until a person moved it away', { timeout: 120000 }, async () => {
+  const s = server();
+  const bad = () => fs.readdirSync(s.runs).filter((f) => f.startsWith('.queue.json.bad-'));
+  try {
+    put(path.join(s.runs, '.queue.json'), '[{"repo": "acme/fr');
+    await s.start();
+    assert.equal(bad().length, 1, s.log);
+    await s.cli('start', 'acme/free#1');
+    // Also after a restart, with a line that can be read again.
+    await s.kill();
+    await s.start();
+    await new Promise((r) => setTimeout(r, 17000)); // one round of the queue
+    assert.deepEqual(s.names(), [], s.log);
+    assert.match(s.log, /queue held: the saved queue could not be read\. Look at .*\.queue\.json\.bad-\d+/);
+    assert.equal(read(path.join(s.runs, bad()[0])), '[{"repo": "acme/fr');
+    fs.renameSync(path.join(s.runs, bad()[0]), path.join(s.tmp, 'seen'));
+    await until(() => `an agent: ${s.log}`, () => s.agents().length, 40);
+  } finally { await s.end(); }
+});
+
+test('a request whose run is over does not start again from an old saved line', { timeout: 120000 }, async () => {
+  const s = server();
+  try {
+    put(path.join(s.tmp, 'agent-ends'), '');
+    await s.start();
+    await s.cli('start', 'acme/free#1');
+    const entry = await until(() => `started: ${s.log}`, () => readJson(path.join(s.runs, s.names()[0] ?? 'none', 'queue-entry.json')));
+    await until(() => `over: ${s.log}`, () => !fs.existsSync(path.join(s.runs, s.names()[0], 'queue-entry.json')));
+    await s.kill();
+    put(path.join(s.runs, '.queue.json'), [entry]);
+    await s.start();
+    await new Promise((r) => setTimeout(r, 20000)); // one round of the queue
+    assert.equal(s.names().length, 1, s.log);
+    assert.deepEqual(readJson(path.join(s.runs, '.queue.json')), []);
+  } finally { await s.end(); }
+});
