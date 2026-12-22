@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { validate, computeVerdict, loadLedger, forMember, blocks } from '../lib/report.mjs';
 import { loadRunWaivers, memberMatcher } from '../lib/waivers.mjs';
-import { nextResult, openChecks, RESULTS } from '../lib/nextresult.mjs';
+import { nextResult, openChecks, alsoOnDev, proven, RESULTS } from '../lib/nextresult.mjs';
 
 const [root, ...flags] = process.argv.slice(2);
 const listFile = flags.includes('--must-stay') ? flags[flags.indexOf('--must-stay') + 1] ?? '' : null;
@@ -33,12 +33,14 @@ for (const run of fs.readdirSync(root).sort()) {
     // The pull request the run was for is the first of a pair.
     const members = old.members ?? waivers.members ?? [];
     const own = members.length > 1 ? forMember(results, members[0].key, memberMatcher(members)) : results;
+    const counted = proven(own);
     const short = (x) => (String(x).length > 90 ? `${String(x).slice(0, 89)}…` : String(x));
     const open = [
-      ...own.issues.filter((i) => blocks(i) || (i.severity === 'major' && !i.unconfirmed && !i.waived && !i.already_on_dev)).map((i) => short(i.title)),
-      ...own.criteria.filter((c) => !c.waived_with && !c.already_on_dev_with && Object.values(c.results).some((v) => v.status === 'fail')).map((c) => `claim fails: ${short(c.claim)}`),
+      ...counted.issues.filter((i) => blocks(i) || (i.severity === 'major' && !i.unconfirmed && !i.waived && !i.already_on_dev)).map((i) => short(i.title)),
+      ...counted.criteria.filter((c) => !c.waived_with && !c.already_on_dev_with && Object.values(c.results).some((v) => v.status === 'fail')).map((c) => `claim fails: ${short(c.claim)}`),
     ];
-    rows.push({ run, open, old: old.verdict, today: computeVerdict(own), ...nextResult(own, { checks: openChecks(text(path.join(dir, 'context/fast-checks.md'))) }) });
+    const suites = json(path.join(dir, 'suites.json')) ?? {};
+    rows.push({ run, open, old: old.verdict, today: computeVerdict(own), ...nextResult(own, { checks: openChecks(text(path.join(dir, 'context/fast-checks.md')), suites), onDev: alsoOnDev(suites) }) });
   } catch (e) { skipped.push(`${run} (${e.message})`); }
 }
 

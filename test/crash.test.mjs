@@ -417,6 +417,20 @@ test('qa-run: the new result goes beside the old one, which stays the one publis
     const now = await run('now', { MIU_PUBLISH_RESULT: 'new' });
     assert.match(now.comment, /^## 🟡 FOUND OK WITH OPEN PROBLEMS\n\nOK with open problems: 1 new major problem\.\n/);
     assert.deepEqual([now.verdict, now.next.published], ['ok', 'new']);
+    // The repo's suite fails on both sides, in another folder and at another time, with one more failure on the pull request.
+    put(path.join(s.tmp, 'files.json'), ['free.php']);
+    put(path.join(s.tmp, 'suite.sh'), `n=1; [ -e docs/x.md ] && n=2
+printf 'Time: 00:01, Memory: 6.00 MB\\n\\nThere were %s failures:\\n\\n1) A::old\\nbroken at %s with a-secret-of-this-run\\n\\n%s/a.php:3\\n\\n' $n "$(date +%T.%N)" "$PWD"
+[ $n = 2 ] && printf '2) A::fresh\\nbroken\\n\\n'
+printf 'FAILURES!\\nTests: 9, Assertions: 9, Failures: %s.\\n' $n; exit 1\n`);
+    put(path.join(s.tmp, 'profiles/free.json'), { repo: 'acme/free', role: 'main', label: 'Free', base_branch: 'main', fast_checks: [{ label: 'PHP tests', when: '.', cmd: `bash ${s.tmp}/suite.sh` }] });
+    const both = await run('both', {}, (dir) => put(path.join(dir, 'private/redact.list'), 'a-secret-of-this-run\n'));
+    const { pr, dev } = readJson(path.join(s.runs, 'both/suites.json'))['PHP tests'];
+    assert.deepEqual([pr, dev].map((x) => [x.finished, x.failed.map((t) => t.name)]), [[true, ['A::old', 'A::fresh']], [true, ['A::old']]], both.out);
+    assert.ok(/^[0-9a-f]{40}$/.test(pr.commit) && /^[0-9a-f]{40}$/.test(dev.commit) && pr.commit !== dev.commit);
+    assert.equal(pr.failed[0].error, 'broken at <time> with [redacted]\na.php');
+    assert.equal(both.next.results[0].headline, 'OK with open problems: 1 new major problem, PHP tests: 1 new failure (A::fresh). 1 test also fails on dev.');
+    assert.match(both.comment, /^## ✅ FOUND OK\n/);
   } finally { await s.end(); }
 });
 

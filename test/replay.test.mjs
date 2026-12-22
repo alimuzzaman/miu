@@ -65,7 +65,7 @@ test('the table: OK, OK with open problems, NOT OK', () => {
 
 test('a waived finding, one already on dev and an unconfirmed one are not open problems', () => {
   const r = { criteria: [{ id: 1, results: { A: { status: 'fail' } }, waived_with: 'm0000' }, { id: 2, results: { A: { status: 'fail' } }, already_on_dev_with: 'm0001' }],
-    issues: [{ severity: 'major', waived: {} }, { severity: 'major', already_on_dev: true }, { severity: 'blocker', unconfirmed: true }] };
+    issues: [{ severity: 'major', waive_id: 'm0000', waived: { same: true } }, { severity: 'major', already_on_dev: true }, { severity: 'blocker', unconfirmed: true }] };
   const n = nextResult(r);
   assert.equal(n.result, 'ok');
   assert.equal(n.headline, 'OK. 1 unconfirmed blocker to check by hand.');
@@ -78,7 +78,7 @@ test('the runs whose NOT OK was right stay NOT OK', () => {
   for (const [run, x] of Object.entries(r)) assert.equal(x.result, 'not_ok', `${run}: ${x.headline}`);
 });
 
-test('a check is open when it gave no answer or failed, unless dev is shown to fail the same way, which no record shows yet', () => {
+test('a check is open when it gave no answer or failed, and without a record of its tests a failure on dev too does not clear it', () => {
   assert.deepEqual(openChecks([
     '# Fast checks on the PR head', '', '- A: timed out after 1800s. No result.', '', '- B: running', '- C: waiting',
     '- D: FAILED (exit 1), also fails on dev, so it is not from this PR', '', '```', 'The process "phpunit" exceeded the timeout of 300 seconds.', '```',

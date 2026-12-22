@@ -1,0 +1,144 @@
+// Failed tests, the pull request's beside dev's (lib/suites.mjs), and what
+// leaves the new result's count only with proof (lib/nextresult.mjs). The two
+// fixtures are what PHPUnit 9.6 and Vitest 4 printed.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { suiteRecord, compareSuite, plainError } from '../lib/suites.mjs';
+import { nextResult, openChecks, alsoOnDev, besideOld } from '../lib/nextresult.mjs';
+import { computeVerdict } from '../lib/report.mjs';
+import { markWaived, issueId } from '../lib/waivers.mjs';
+
+const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
+const PHP = fixture('suite-php.txt'), JS = fixture('suite-js.txt');
+const PR = '/data/wt/check-pr-shop/shop', DEV = '/data/wt/check-dev-shop/shop';
+// The same suite on dev, where every run differs: other folder, lines, times.
+const onDev = (out) => out.replaceAll(PR, DEV).replace(/(\.php|\.js):(\d+)/g, (_, f, n) => `${f}:${Number(n) + 7}`)
+  .replace('1797934792.6337', '1797934999.1').replace('14.999999663991145', '14.99999812');
+const rec = (out, side = 'pr', status = 1) => suiteRecord({ status, out }, { commit: side === 'pr' ? 'aaa' : 'bbb', dir: side === 'pr' ? PR : DEV });
+const php = (...tests) => `PHPUnit 9.6.39\n\nTime: 00:01.000, Memory: 6.00 MB\n\nThere ${tests.length === 1 ? 'was 1 failure' : `were ${tests.length} failures`}:\n\n${tests.map(([name, error], k) => `${k + 1}) ${name}\n${error}\n`).join('\n')}\nFAILURES!\nTests: 9, Assertions: 9, Failures: ${tests.length}.\n`;
+const FAILED = '- PHP tests: FAILED (exit 1), also fails on dev, so it is not from this PR\n';
+const passed = { criteria: [{ id: 1, results: { A: { status: 'pass' } } }], issues: [] };
+// The headline of a run that proved its claim, with the suite's two outputs.
+const headline = (pr, dev, text = FAILED) => { const suites = { 'PHP tests': { pr, dev } }; return nextResult(passed, { checks: openChecks(text, suites), onDev: alsoOnDev(suites) }).headline; };
+
+test('every failure of a real suite is read by name, with its error', () => {
+  const p = rec(PHP, 'pr', 2);
+  assert.deepEqual([p.commit, p.finished, p.failed.map((t) => t.name)], ['aaa', true, ['CartTest::test_error', 'CartTest::test_warn', 'CartTest::test_float', 'CartTest::test_rows with data set "two words" (2)', 'CartTest::test_rows with data set #0 (3)', 'CartTest::test_object', 'CartTest::test_risky']]);
+  assert.equal(p.failed[1].error, 'careful');
+  const j = rec(JS);
+  assert.deepEqual(j.failed.map((t) => t.name), ['t/b.test.js [ t/b.test.js ]', 't/a.test.js > cart > adds 1', 't/a.test.js > cart > adds 2', 't/a.test.js > cart > total', 't/a.test.js > late']);
+  assert.equal(j.failed[1].error, 'Error: same boom\n❯ t/a.test.js');
+  assert.equal(j.failed[2].error, j.failed[1].error);
+});
+
+test('the same failures on dev, in another folder at another time, are no open problem; one that ran out of time is', () => {
+  assert.equal(headline(rec(PHP, 'pr', 2), rec(onDev(PHP), 'dev', 2)), 'OK. 7 tests also fail on dev.');
+  const { same, fresh } = compareSuite({ pr: rec(JS), dev: rec(onDev(JS), 'dev') });
+  assert.deepEqual([same.length, fresh.map((t) => t.name)], [4, ['t/a.test.js > late']]);
+});
+
+test('another error, a renamed test and a new test stay open, by name', () => {
+  const pr = php(['A::one', 'expected 1, got 2'], ['A::two', 'broken']);
+  assert.equal(headline(rec(pr), rec(php(['A::one', 'expected 1, got 3'], ['A::two', 'broken']), 'dev')), 'OK with open problems: PHP tests: 1 new failure (A::one). 1 test also fails on dev.');
+  assert.equal(headline(rec(pr), rec(php(['A::one', 'expected 1, got 2'], ['A::second', 'broken']), 'dev')), 'OK with open problems: PHP tests: 1 new failure (A::two). 1 test also fails on dev.');
+  assert.equal(headline(rec(pr), { commit: 'bbb', finished: true, failed: [] }, '- PHP tests: FAILED (exit 1), passes on dev, so this PR introduced it\n'), 'OK with open problems: PHP tests: 2 new failures (A::one, A::two).');
+  const many = php(...['a', 'b', 'c', 'd', 'e'].map((x) => [`A::${x}`, x]));
+  assert.match(headline(rec(many), rec(php(['A::x', 'x']), 'dev')), /5 new failures \(A::a, A::b, A::c and 2 more\)/);
+});
+
+test('a suite that did not finish, on either side, is never the same', () => {
+  const out = php(['A::one', 'broken']), late = suiteRecord({ status: 124, out, timeoutSeconds: 1800 });
+  assert.deepEqual(late, { commit: null, finished: false, failed: null });
+  assert.equal(headline(rec(out), late, '- PHP tests: FAILED (exit 1), dev timed out after 1800s. No comparison.\n'), 'OK with open problems: PHP tests failed (dev did not finish).');
+  assert.equal(headline(late, rec(out, 'dev'), '- PHP tests: timed out after 1800s. No result.\n'), 'OK with open problems: PHP tests did not finish.');
+  // Killed, PHP's fatal error, Composer's own time limit, and a check that could not run.
+  for (const r of [{ status: null, out }, { status: 255, out }, { status: 1, out: `${out}The process "phpunit" exceeded the timeout of 300 seconds.\n` }, { notRun: 'the run is ending' }]) {
+    assert.equal(suiteRecord(r).finished, false, JSON.stringify(r).slice(0, 80));
+    assert.equal(headline(rec(out), suiteRecord(r)), 'OK with open problems: PHP tests failed (dev fails too, not shown to be the same failure).');
+  }
+});
+
+test('what cannot be read for certain is treated as before: not shown to be the same', () => {
+  const good = php(['A::one', 'broken'], ['A::two', 'broken']);
+  for (const [why, out] of Object.entries({
+    'no test names': 'src/a.ts(3,1): error TS2322: no\n',
+    'fewer names than the suite counted': good.replace('2) A::two\nbroken\n', ''),
+    'a failure of a kind not known here': good.replace('Failures: 2.', 'Failures: 2, PHPUnit Warnings: 1.'),
+    'two suites in one check': good + good,
+    'an error outside any test': JS.replace('Test Files', ' Errors  1 error\n Test Files'),
+    'too many to keep': php(...Array.from({ length: 301 }, (_, k) => [`A::t${k}`, 'x'])),
+  })) {
+    const pr = rec(out), dev = rec(out, 'dev');
+    assert.deepEqual([pr.finished, pr.failed], [true, null], why);
+    assert.equal(headline(pr, dev), 'OK with open problems: PHP tests failed (dev fails too, not shown to be the same failure).', why);
+    assert.equal(headline(rec(good), dev), headline(pr, dev), why);
+  }
+  assert.equal(headline(undefined, undefined), 'OK with open problems: PHP tests failed (dev fails too, not shown to be the same failure).');
+  // A failure that says nothing cannot be shown to be the same.
+  assert.equal(compareSuite({ pr: rec(php(['A::one', ''])), dev: rec(php(['A::one', '']), 'dev') }).same.length, 0);
+});
+
+test('only what differs between any two runs is left out of an error', () => {
+  const same = (a, b) => assert.equal(plainError(a, PR), plainError(b, DEV));
+  same(`in ${PR}/includes/a.php:12`, `in ${DEV}/includes/a.php:99`);
+  same(`${PR}/a.php on line 31`, `${DEV}/a.php on line 7`);
+  same('/data/wt/shop-pr/a.php(12): f()', '/data/wt/shop-dev/a.php(13): f()');
+  same('no /tmp/miu-check-Ab12Cd/shop-7f3a/page.html', 'no /tmp/miu-check-Zz98Yy/shop-91bc/page.html');
+  same('at 2026-12-22T10:19:54.123Z, took 212 ms or 1.25s, 1797934792', 'at 2026-12-22 10:25:01, took 198 ms or 1.31s, 1797934999');
+  same('Object #12 at 0x7ffee4c0 on 127.0.0.1:40123', 'Object #98 at 0x7f00a1b2 on 127.0.0.1:51234');
+  const differ = (a, b) => assert.notEqual(plainError(a, PR), plainError(b, DEV));
+  differ('max-age is 60 seconds', 'max-age is 600 seconds');
+  differ('expected 1.5', 'expected 2.5');
+  differ('expected 2026-01-01', 'expected 2025-01-01');
+  differ('key 5d41402abc4b2a76b9719d911017c592', 'key 7d793037a0760186574b0282f2f435e7');
+  differ(`${PR}/includes/a.php:12`, `${DEV}/includes/b.php:12`);
+  differ('no /tmp/page/a.html', 'no /tmp/page/b.html');
+});
+
+test('the record holds no secret and is cut short, and two errors that differ after the cut are not the same', () => {
+  const long = (end) => php(['A::one', `token SECRET-VALUE ${'x'.repeat(5000)}${end}`]);
+  const [a, b] = ['a', 'b'].map((end) => suiteRecord({ status: 1, out: long(end) }, { clean: (t) => t.replaceAll('SECRET-VALUE', '[redacted]') }));
+  assert.match(a.failed[0].error, /^token \[redacted\] x/);
+  assert.equal(a.failed[0].error.length, 600);
+  assert.equal(compareSuite({ pr: a, dev: b }).same.length, 0);
+  assert.equal(compareSuite({ pr: a, dev: a }).same.length, 1);
+  // Not read to its end in reasonable time: not compared.
+  const huge = suiteRecord({ status: 1, out: php(['A::one', 'x/'.repeat(500000)]) });
+  assert.equal(compareSuite({ pr: huge, dev: huge }).same.length, 0);
+});
+
+test('what a run publishes stays the old result while the new one tells dev\'s failures from new ones', () => {
+  const out = php(['A::one', 'broken']);
+  const results = { ...passed, issues: [{ kind: 'ci', severity: 'major', title: 'The PHP test suite fails', evidence: ['ev-001'], unconfirmed: true }] };
+  const [b] = besideOld([{ key: 'a#1', results, verdict: computeVerdict(results), fast: FAILED, suites: { 'PHP tests': { pr: rec(out), dev: rec(out, 'dev') } } }]);
+  assert.deepEqual([b.old, b.new], ['ok', 'not_ok']);
+  assert.equal(b.headline, 'NOT OK: 1 new blocker. 1 test also fails on dev.');
+});
+
+test('a blocker the agent calls unconfirmed counts when Miu holds the two captures that confirm one', () => {
+  const run = (issue) => { const r = { ...passed, issues: [{ title: 't', unconfirmed: true, ...issue }] }; return [computeVerdict(r), nextResult(r).result]; };
+  assert.deepEqual(run({ severity: 'blocker', evidence: ['ev-001', 'ev-002'] }), ['ok', 'not_ok']);
+  assert.deepEqual(run({ severity: 'blocker', evidence: ['ev-001'] }), ['ok', 'ok']);
+  assert.deepEqual(run({ severity: 'blocker', evidence: [] }), ['ok', 'ok']);
+  assert.deepEqual(run({ severity: 'major', evidence: ['ev-001', 'ev-002'] }), ['ok', 'ok']);
+});
+
+test('a waiver counts only for the finding it was given for, not for one with its id', () => {
+  const issue = { severity: 'blocker', title: 'The cart is empty', evidence: ['ev-001', 'ev-002'] }, id = issueId(issue);
+  const run = (waiver, i = issue) => {
+    const r = { criteria: [{ id: 1, results: { A: { status: 'pass' } } }, { id: 2, waived_with: issueId(i), results: { A: { status: 'fail' } } }], issues: [structuredClone(i)] };
+    markWaived(r, { waivers: [{ id: issueId(i), by: 'alim', reason: 'r', ...waiver }] });
+    const n = nextResult(r);
+    return [computeVerdict(r), n.result, n.counts.failed];
+  };
+  assert.equal(id, issueId({ ...issue, title: 'the cart is EMPTY.' }));
+  assert.deepEqual(run({ title: 'the cart is EMPTY.', severity: 'blocker' }), ['ok', 'ok', 0]);
+  assert.deepEqual(run({ title: 'Another finding with this id', severity: 'blocker' }), ['ok', 'not_ok', 1]);
+  assert.deepEqual(run({ title: 'The cart is empty', kind: 'business', severity: 'blocker' }), ['ok', 'not_ok', 1]);
+  // Nothing saved but the id, as an old waiver may be.
+  assert.deepEqual(run({}), ['ok', 'not_ok', 1]);
+  const rule = { kind: 'business', severity: 'blocker', rule: 'Never touch other plugins.', title: 'It edits a file', evidence: ['ev-001', 'ev-002'] };
+  assert.deepEqual(run({ kind: 'business', rule: 'Never touch other plugins.', title: 'Said in other words', severity: 'blocker' }, rule), ['ok', 'ok', 0]);
+  assert.deepEqual(run({ kind: 'business', rule: 'Another rule.', title: 'It edits a file', severity: 'blocker' }, rule), ['ok', 'not_ok', 1]);
+});

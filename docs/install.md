@@ -220,6 +220,11 @@ starts. With `new`, an OK with open problems gets a yellow heading and its
 headline in the comment and the report, and the labels, commit status and Slack
 words of an OK.
 
+`suites.json` keeps, for each of the repo's own suites and for the pull request
+and dev, the commit, whether it finished, and each failed test's name and error.
+In the new result a failure is dev's only when the same test fails there with
+the same error (`lib/suites.mjs`).
+
 ### Optional QA license activation
 
 Set `MIU_QA_LICENSE_OTP=1` on the Miu service, and name a licence provider in

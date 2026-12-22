@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { besideOld, besideLine, publishesNew, asVerdict } from '../lib/nextresult.mjs';
+import { suiteRecord } from '../lib/suites.mjs';
+import { redact, literalsFrom } from '../lib/redact.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, pairBlockers } from '../lib/report.mjs';
 import { resolveOpen } from '../lib/resolve.mjs';
@@ -722,6 +724,16 @@ const runCmd = async (check, dir) => {
   try { return await runCheck(check, dir, tmp.env); }
   finally { tmp.done(); }
 };
+// Which tests failed, on the pull request and on dev (lib/suites.mjs). Kept here
+// until the agent has ended, then saved as suites.json.
+const suites = {};
+const noteSuite = (c, side, r, dir) => {
+  if (c.sandbox_ci) return;
+  try {
+    const clean = (t) => scrub(redact(t, literalsFrom(path.join(runDir, 'private', 'redact.list'))), secrets());
+    (suites[c.label] ??= {})[side] = suiteRecord(r, { commit: slotInfo[side === 'pr' ? prLabel : devLabel]?.sha, dir, clean });
+  } catch (e) { log(`check ${c.label}: its failed tests are not recorded: ${e.message}`); }
+};
 async function runFastChecks() {
   fast.flush(false);
   let prSrc = null;
@@ -730,7 +742,7 @@ async function runFastChecks() {
     prDir: prSrc,
     devDir: slotInfo[devLabel] ? () => checkSlot(devLabel) : null,
     skip: (c) => c.sandbox_ci ? 'CI runs only by request' : mode !== 'full' || !touches(c.when) ? 'diff does not touch it' : null,
-    run: runCmd,
+    run: async (c, dir) => { const r = await runCmd(c, dir); noteSuite(c, dir === prSrc ? 'pr' : 'dev', r, dir); return r; },
   });
   const fastLines = fast.lines;
   // A fresh build that changes the committed bundle means the PR ships stale assets.
@@ -921,7 +933,7 @@ if (runtimeRegressions.length) {
   }
   // Files only Miu writes; one the agent made (a script previewing its own
   // verdict) would make the run look finished or posted. Miu writes its own below.
-  const dropAgentOutputs = () => { for (const f of ['verdict.json', 'posted.json', 'waiting.json', 'cleanup.json', 'screenshots.json', 'nextresult.json']) { if (fs.existsSync(path.join(runDir, f))) { rmAny(path.join(runDir, f)); log(`removed ${f} the agent wrote; Miu writes its own`); } } };
+  const dropAgentOutputs = () => { for (const f of ['verdict.json', 'posted.json', 'waiting.json', 'cleanup.json', 'screenshots.json', 'nextresult.json', 'suites.json']) { if (fs.existsSync(path.join(runDir, f))) { rmAny(path.join(runDir, f)); log(`removed ${f} the agent wrote; Miu writes its own`); } } };
   dropAgentOutputs();
   // A person's instruction that no pass has read yet (a Codex run takes its
   // task once; a Claude run can finish just as one arrives) gets a pass of its own.
@@ -1062,10 +1074,10 @@ const memberResults = members.map((m) => {
 // The new result beside it (lib/nextresult.mjs), one per pull request: saved and
 // logged with the verdict. It is published only when Miu's own setting says so.
 const fastText = [...fast.lines.values()].join('\n');
-const beside = besideOld(memberResults.map((m, k) => ({ ...m, fast: k ? '' : fastText })));
+const beside = besideOld(memberResults.map((m, k) => ({ ...m, ...(k ? {} : { fast: fastText, suites }) })));
 let nextAll = null;
 if (useNewResult) {
-  const [all] = besideOld([{ results, verdict, fast: fastText }]);
+  const [all] = besideOld([{ results, verdict, fast: fastText, suites }]);
   for (const [k, b] of beside.entries()) if (b.new) Object.assign(memberResults[k], { verdict: asVerdict(b.new), next: b });
   if (all.new) { verdict = asVerdict(all.new); nextAll = all; }
 }
@@ -1121,7 +1133,9 @@ fs.writeFileSync(path.join(runDir, 'verdict.json'), JSON.stringify({
 }, null, 2));
 log(`verdict ${own.verdict}${pairList.length ? ` (pair ${verdict}: ${memberResults.map((m) => `${m.label} #${m.pr} ${m.verdict}`).join(', ')})` : ''}, ${problems.length} downgrade(s), report ${reportUrl}`);
 for (const b of beside) log(besideLine(b));
-try { fs.writeFileSync(path.join(runDir, 'nextresult.json'), JSON.stringify({ published: useNewResult ? 'new' : 'old', results: beside }, null, 2)); } catch (e) { log(`nextresult.json not saved: ${e.message}`); }
+for (const [f, v] of Object.entries({ 'nextresult.json': { published: useNewResult ? 'new' : 'old', results: beside }, 'suites.json': suites })) {
+  try { fs.writeFileSync(path.join(runDir, f), JSON.stringify(v, null, 2)); } catch (e) { log(`${f} not saved: ${e.message}`); }
+}
 
 // ---------------------------------------------------------------- 7. publish
 // The CI of every pull request of the run (lib/ci.mjs, run by the dashboard

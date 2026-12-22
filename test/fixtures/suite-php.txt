@@ -1,0 +1,66 @@
+PHPUnit 9.6.39 by Sebastian Bergmann and contributors.
+
+EF.FFFRWS.                                                        10 / 10 (100%)
+
+Time: 00:00.007, Memory: 6.00 MB
+
+There was 1 error:
+
+1) CartTest::test_error
+RuntimeException: boom in /data/wt/check-pr-shop/shop/t/CartTest.php at 1797934792.6337
+
+/data/wt/check-pr-shop/shop/t/CartTest.php:3
+
+--
+
+There was 1 warning:
+
+1) CartTest::test_warn
+careful
+
+--
+
+There were 4 failures:
+
+1) CartTest::test_float
+Failed asserting that two arrays are identical.
+--- Expected
++++ Actual
+@@ @@
+ Array &0 (
+     0 => true
+-    1 => 15.0
++    1 => 14.999999663991145
+ )
+
+/data/wt/check-pr-shop/shop/t/CartTest.php:4
+
+2) CartTest::test_rows with data set "two words" (2)
+row message
+Failed asserting that 2 is identical to 1.
+
+/data/wt/check-pr-shop/shop/t/CartTest.php:6
+
+3) CartTest::test_rows with data set #0 (3)
+row message
+Failed asserting that 3 is identical to 1.
+
+/data/wt/check-pr-shop/shop/t/CartTest.php:6
+
+4) CartTest::test_object
+Failed asserting that two variables reference the same object.
+
+/data/wt/check-pr-shop/shop/t/CartTest.php:8
+
+--
+
+There was 1 risky test:
+
+1) CartTest::test_risky
+This test did not perform any assertions
+
+/data/wt/check-pr-shop/shop/t/CartTest.php:9
+
+ERRORS!
+Tests: 10, Assertions: 7, Errors: 1, Failures: 4, Warnings: 1, Skipped: 1, Risky: 1.
+Script phpunit handling the test event returned with error code 2
