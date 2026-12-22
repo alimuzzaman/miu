@@ -18,6 +18,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
+import { checked, limitIn, limitText, preflightOn, recordLimit, stackWhy, usageLimit } from '../lib/preflight.mjs';
 import { besideOld, besideLine, publishesNew, asVerdict } from '../lib/nextresult.mjs';
 import { suiteRecord } from '../lib/suites.mjs';
 import { redact, literalsFrom } from '../lib/redact.mjs';
@@ -295,6 +296,25 @@ if (!retest && !flag('--full') && humanQa.length) {
 const touches = (re) => files.some((f) => new RegExp(re).test(f));
 const areas = Object.fromEntries(Object.entries(profile.triage).map(([k, re]) => [k, k === 'docs_only' ? files.every((f) => new RegExp(re).test(f)) : touches(re)]));
 const mode = areas.docs_only ? 'light' : 'full';
+// Can this run finish (lib/preflight.mjs)? The dashboard looked before it
+// started it; once more now that the claim is ours. Nothing is changed or posted
+// yet. The stacks only for a run the dashboard started (--recheck-stack): it
+// tries again, and a run started by hand waits for its stack itself.
+let settings = {};
+try { settings = JSON.parse(fs.readFileSync(path.join(path.dirname(runDir), '.config.json'), 'utf8')); } catch { /* no dashboard */ }
+if (preflightOn(settings) && !flag('--skip-agent')) {
+  const engine = model.startsWith('auto') ? model.split(':')[1] || 'claude' : engineOf(model);
+  const limit = await checked('the usage limit', async () => usageLimit(path.dirname(runDir), engine, opt('--auth', 'plan')), { log });
+  const hub = selfRole === 'hub' ? { key: selfKey, sha } : partners.hub ? { key: keyOf(partners.hub), sha: partners.hub.headRefOid } : null;
+  const why = limit ? limitText(ENGINES[engine]?.label ?? engine, limit)
+    : flag('--recheck-stack') && hub && mode === 'full' && profileOf(roles().hub?.repo)?.stack?.kind === 'full'
+      ? await checked('the test stacks', async () => stackWhy((await loadProvider('stack', { log })).createStacks({ runsDir: path.dirname(runDir), sandboxUser: process.env.MIU_SANDBOX_USER }).list(), hub), { log }) : null;
+  if (why) {
+    fs.writeFileSync(path.join(runDir, 'waiting.json'), JSON.stringify({ at: new Date().toISOString(), reasons: [why], [limit ? 'limit' : 'notReady']: true }, null, 2));
+    log(`waiting: ${why}`);
+    process.exit(0);
+  }
+}
 // How deep to go, by the size of the change. Sets the agent's turn budget and
 // tells it how much to test, so a one-line fix doesn't get a 40-minute run.
 const changed = prData.files.reduce((a, f) => a + (f.additions ?? 0) + (f.deletions ?? 0), 0);
@@ -969,6 +989,9 @@ if (runtimeRegressions.length) {
   // instructions, and one that came in during the last pass gets its own.
   steer.close(runDir);
   await steerPasses();
+  // The plan's usage limit is reached: the dashboard starts no more runs on it (lib/preflight.mjs).
+  const limit = auth && limitIn(runDir);
+  if (limit) recordLimit(path.dirname(runDir), engine, opt('--auth', 'plan'), limit);
   // The service turned the sign-in away: no test happened, and none will
   // until someone signs in again. Wait (not "no result"), and tell the
   // dashboard to hold the queue.

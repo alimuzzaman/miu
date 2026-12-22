@@ -225,6 +225,29 @@ and dev, the commit, whether it finished, and each failed test's name and error.
 In the new result a failure is dev's only when the same test fails there with
 the same error (`lib/suites.mjs`).
 
+### Checks before a test starts
+
+Two things stopped tests that had already begun: a Hub test stack that was not
+at the pull request's commit, and the AI plan's usage limit. Miu looks at both
+before it starts a test, and again once the test has claimed its place
+(`lib/preflight.mjs`).
+
+- **Stack not ready:** the pull request keeps its place, with the reason on the
+  Pull requests page and in `miu-queue status`, and the others go on. Miu asks
+  for its stack (two at a time for pull requests it queued itself) and looks
+  again after 2, 4, 8, 16, 30, 30 and 30 minutes. Then it needs a person: start
+  it to try again. A new push starts the count again. A pull request that
+  changes only docs needs no stack.
+- **Usage limit:** nothing starts until the time the AI service gave. Without a
+  time, Miu tries again after 1, 2, 4 and 8 hours, then waits for a person.
+  Signing in with another account ends the wait; so does pausing and resuming
+  the queue. A run started by hand stops too.
+
+A check that fails or takes over 20 seconds is logged and the test starts.
+**Settings → Check that a test can finish before it starts** turns the checks
+off (`preflight` in `runs/.config.json`). Turn them off to test on stacks you
+made by hand while test stacks are off in Settings.
+
 ### Optional QA license activation
 
 Set `MIU_QA_LICENSE_OTP=1` on the Miu service, and name a licence provider in

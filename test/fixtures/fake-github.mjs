@@ -4,7 +4,8 @@
 // $FAKE_GITHUB/during.json ({ key, read, from, to }) moves a folder while that read of a head is under way.
 // $FAKE_GITHUB/labels.json ({ "o/r#1": [names] }): pull requests a real qa-run can read (each changes docs/x.md), and their labels.
 // $FAKE_GITHUB/die.json ({ file, after }): the process is killed when it is about to write a file of that name (once it has written after), or with { label: true } right after its first label change.
-// $FAKE_GITHUB/files.json: the files each pull request changes, for docs/x.md.
+// $FAKE_GITHUB/files.json: the files each pull request changes, for docs/x.md: a list, or one per pull request.
+// $FAKE_GITHUB/open.json ({ "o/r": [{ number, sha }] }): the open pull requests of a repo; ask-fails there and they cannot be listed.
 // $FAKE_GITHUB/mountinfo: more lines of /proc/self/mountinfo.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,6 +39,8 @@ globalThis.fetch = async (url, opts = {}) => {
   const pr = u.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/);
   const heads = JSON.parse(fs.readFileSync(path.join(dir, 'heads.json'), 'utf8'));
   const labels = json('labels.json');
+  const open = method === 'GET' && /\/pulls$/.test(u.pathname) && json('open.json')?.[u.pathname.slice(7, -6)];
+  if (open) return fs.existsSync(path.join(dir, 'ask-fails')) ? Response.json({ message: 'no' }, { status: 500 }) : Response.json(open.map(({ number, sha }) => ({ number, title: 'T', user: { login: 'dev' }, head: { sha, ref: `pr-${number}` }, base: { ref: 'main' }, html_url: `https://github.com/${u.pathname.slice(7, -6)}/pull/${number}`, labels: [] })));
   if (u.pathname === '/graphql') return Response.json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
   const label = labels && u.pathname.match(/^\/repos\/(.+)\/issues\/(\d+)\/labels(?:\/(.+))?$/);
   if (label) {
@@ -49,7 +52,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   while (method === 'POST' && fs.existsSync(path.join(dir, 'hang')) && fs.readFileSync(path.join(dir, 'hang'), 'utf8') === u.pathname) await new Promise((r) => setTimeout(r, 100));
   if (method === 'GET') {
-    if (labels && u.pathname.endsWith('/files')) return Response.json((json('files.json') ?? ['docs/x.md']).map((filename) => ({ filename, additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+x' })));
+    if (labels && u.pathname.endsWith('/files')) return Response.json([json('files.json')].map((f) => (Array.isArray(f) ? f : f?.[u.pathname.slice(7, -6).replace('/pulls/', '#')]) ?? ['docs/x.md'])[0].map((filename) => ({ filename, additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+x' })));
     if (labels && pr && /diff/.test(opts.headers?.Accept)) return new Response('diff --git a/docs/x.md b/docs/x.md\n');
     if (pr) {
       const key = `${pr[1]}#${pr[2]}`;

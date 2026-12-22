@@ -28,6 +28,7 @@ import * as cloud from '../lib/cloudinary.mjs';
 import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
+import { checked, clearLimits, limitText, mayAsk, preflightOn, pushed, requeueNotReady, stackWhy, usageLimit, waitMark } from '../lib/preflight.mjs';
 import * as users from '../lib/users.mjs';
 import { cloudinaryUrl, headMoved, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
@@ -440,7 +441,7 @@ const CONFIG_FILE = path.join(RUNS, '.config.json');
 // PR whose head moves past it (a new PR or a new push) is tested on its own;
 // the backlog that was already open is tested only when someone asks.
 // connections: how each engine is reached, plan | api | off (lib/connections.mjs).
-const DEFAULTS = { autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
+const DEFAULTS = { autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, preflight: true, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
 const getConfig = () => { const c = { ...DEFAULTS, ...(readJson(CONFIG_FILE) ?? {}) }; c.connections = { ...conn.DEFAULT_MODES, ...c.connections }; c.fix = { ...DEFAULTS.fix, ...c.fix }; c.labels = labelNames(c.labels); return c; };
 // The label names by role (Settings → GitHub and notices), in this process and
 // in the GitHub signal reader. A run gets them with --labels.
@@ -474,7 +475,7 @@ async function setConfig(patch) {
     if (heads && !next.autoTest) next.baseline = heads;
     next.autoTest = patch.autoTest;
   }
-  for (const k of ['post', 'slack', 'commands', 'testConflicts']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
+  for (const k of ['post', 'slack', 'commands', 'testConflicts', 'preflight']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
   // Turn one repo on or off; only repos with a test profile can be on.
   if (gh.validRepo(patch.repo) && typeof patch.on === 'boolean' && profiled().has(patch.repo)) {
     const cur = new Set(Array.isArray(next.repos) ? next.repos : [...profiled().keys()]);
@@ -631,6 +632,7 @@ async function setQueueState({ mode, paused, parallel }, by) {
     pump();
   }
   if (mode !== undefined || paused !== undefined) console.log(`queue: ${mode !== undefined ? `mode ${mode}` : ''}${mode !== undefined && paused !== undefined ? ', ' : ''}${paused !== undefined ? (paused ? 'paused' : 'resumed') : ''} by ${by}`);
+  if (paused === false) clearLimits(RUNS); // a person says to try again
   if (paused === false || mode === 'auto') { pump(); ciScan(); }
   return queueStatus();
 }
@@ -638,7 +640,7 @@ const queueStatus = () => {
   const st = queueState(), c = getConfig();
   return {
     ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRuns().join(', ') || null, parallel: parallelOf(c), held: queueHeld,
-    queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, waits: holdReason(q, st), why: q.why, full: !!q.full })),
+    queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, waits: holdReason(q, st), why: q.why, full: !!q.full, notReady: q.notReady ?? null })),
     ci: { running: ci.running(), queued: ci.queued(), parallel: ciParallel() },
   };
 };
@@ -906,7 +908,7 @@ function prView() {
       else if (latest) state = 'stale';
       const inLine = queue.find((q) => q.repo === p.repo && q.pr === p.number);
       return {
-        waits: inLine ? holdReason(inLine, queueState()) : null, by: inLine?.by ?? null,
+        waits: inLine ? holdReason(inLine, queueState()) : null, notReady: inLine?.notReady ?? null, by: inLine?.by ?? null,
         ci: ci.summary(ci.get(p.repo, p.number, p.headRefOid)),
         repo: p.repo, number: p.number, title: p.title, author: p.author?.login, sha: p.headRefOid, branch: p.headRefName, url: p.url,
         updatedAt: p.updatedAt, createdAt: p.createdAt, labels: p.labels, isDraft: p.isDraft, skip: skipReason(p), state,
@@ -931,8 +933,8 @@ function enqueue(repo, pr, why, { full = false, note = '', force = false, by = '
   if (have) {
     if (full) have.full = true; if (force) have.force = true; if (note) have.note = note;
     if (by === 'person') { have.by = 'person'; have.held = false; } else if (by === 'github' && have.by !== 'person') have.by = 'github';
-    // A person or a /miu comment asked for it: no label decides any more.
-    if (by === 'person' || asked) have.label = null; else if (label && !have.label && have.by !== 'person' && have.by !== 'auto') have.label = label;
+    // A person or a /miu comment asked for it: no label decides any more, and it is tried again now.
+    if (by === 'person' || asked) { have.label = null; delete have.notReady; } else if (label && !have.label && have.by !== 'person' && have.by !== 'auto') have.label = label;
     saveQueue(); pump(); return { ok: true, queued: true, waits: holdReason(have, queueState()) };
   }
   const q = { repo, pr, why, by, held: false, full, force, note, at: Date.now(), ...(label && by !== 'person' && !asked ? { label } : {}) };
@@ -1014,23 +1016,33 @@ function reclaimWaited() {
     // Started just before a restart: its process has not said so yet.
     const began = fs.existsSync(path.join(dir, 'qa-run.json'));
     if (!began && Date.now() - (fs.statSync(path.join(dir, STARTED_FROM), { throwIfNoEntry: false })?.mtimeMs ?? 0) < 60 * 1000) continue;
-    reclaim(entry, readJson(path.join(dir, 'waiting.json')), began);
+    reclaim(entry, readJson(path.join(dir, 'waiting.json')), began, dir);
     // Only now: a dashboard that dies in between does it again.
     if (!saveQueue()) return false;
     forgetStart(name);
   }
   return true;
 }
-function reclaim(entry, waited, began) {
+function reclaim(entry, waited, began, dir) {
   const key = `${entry.repo}#${entry.pr}`;
   // The dashboard died before the run's process began.
   if (!began) return backInLine(entry, 'never began');
+  // Or the run died before it claimed anything (companion.json comes right after), and nobody stopped it.
+  if (!['waiting.json', 'context/companion.json', 'cleanup.json'].some((f) => fs.existsSync(path.join(dir, f)))) return backInLine(entry, 'ended before it had its place');
   if (waited?.beside) {
     requeueBeside(queue, entry); saveQueue();
     console.error(`queue: ${key} is back in the line: ${waited.reasons?.[0]}`);
     return;
   }
   const names = stackWaited(waited?.reasons);
+  // Not ready after all (lib/preflight.mjs): back in line, and the others go on.
+  if (waited?.limit || (preflightOn(getConfig()) && (waited?.notReady || names.length))) {
+    const own = readJson(path.join(dir, 'context/pr.json'))?.headRefOid, pair = readJson(path.join(dir, 'context/pair.json')) ?? [];
+    const q = requeueNotReady(queue, entry, waited.limit ? null : { why: waited.reasons.find((r) => stackWaited([r]).length) ?? waited.reasons[0], heads: headsOf([[key, own], ...pair.map((p) => [`${p.repo}#${p.number}`, p.headRefOid])]) });
+    saveQueue();
+    console.error(`queue: ${key} is back in the line: ${q.notReady ? tellNotReady(q.notReady) : waited.reasons[0]}`);
+    return;
+  }
   if (!names.length) return;
   const { deferred } = requeueWaited(queue, entry, names, Date.now(), stackOf);
   saveQueue();
@@ -1083,6 +1095,46 @@ async function besideLive(q, all) {
   return why;
 }
 
+// Why this entry's run could not finish now, or null (lib/preflight.mjs). It
+// is marked, and its test stack asked for: a run is what asked for it before.
+const tellNotReady = (m) => `${m.why}. ${m.person ? 'It needs a person now' : m.asked ? `Try ${m.tries}, again at ${untilText(m.next)}` : 'Its stack is asked for once others are built'}`;
+const headNow = (key) => prCache.list.find((p) => `${p.repo}#${p.number}` === key)?.headRefOid;
+// As this dashboard knows them, which is what a push is seen against.
+const headsOf = (rows) => Object.fromEntries(rows.map(([k, sha]) => [k, headNow(k) ?? sha]).filter(([, sha]) => sha));
+const docsOnly = new Map(); // key and head -> no stack is needed (qa-run's light mode)
+async function notReady(q) {
+  const key = `${q.repo}#${q.pr}`, role = roleOf(q.repo);
+  const pair = Object.values(await partnersOf(q.repo, q.pr));
+  const sha = headNow(key), other = pair.find((p) => p.role === 'hub');
+  const hub = role === 'hub' ? { key, sha } : other && { key: `${other.repo}#${other.number}`, sha: other.headRefOid };
+  if (!hub || !hubOnStacks()) return null;
+  // As saved, so that the run reads the same (qa-run --recheck-stack).
+  const list = stackProvider ? stackProvider.createStacks({ runsDir: RUNS, sandboxUser: process.env.MIU_SANDBOX_USER || 'nobody' }).list() : [];
+  const why = stackWhy(list, { ...hub, on: stacksOn() });
+  if (!why) return null;
+  const at = `${key}@${sha}`;
+  if (!docsOnly.has(at)) { const re = new RegExp(profileOf(q.repo).triage.docs_only); docsOnly.set(at, (await gh.getPr(q.repo, q.pr)).files.every((f) => re.test(f.path))); }
+  if (docsOnly.get(at)) return null;
+  return { why, heads: headsOf([[key, sha], ...pair.map((p) => [`${p.repo}#${p.number}`, p.headRefOid])]), asked: mayAsk(queue, q) };
+}
+async function holdBack(q) {
+  if (!preflightOn(getConfig())) return null;
+  const found = await checked(`queue: ${q.repo}#${q.pr}`, () => notReady(q), { log: (m) => console.error(m) });
+  if (!found) return null;
+  const old = q.notReady;
+  q.notReady = waitMark(old, found);
+  if (q.notReady.asked || !old) console.error(`queue: ${q.repo}#${q.pr} waits: ${tellNotReady(q.notReady)}`);
+  saveQueue();
+  if (q.notReady.asked) stackScan();
+  return found.why;
+}
+// The usage limit that holds the whole line, or null.
+function limitHold() {
+  const cfg = getConfig(), engine = runEngine(cfg.model) ?? 'codex';
+  const r = preflightOn(cfg) && usageLimit(RUNS, engine, cfg.connections?.[engine] ?? conn.DEFAULT_MODES?.[engine]);
+  return r ? limitText(ENGINES[engine].label, r) : null;
+}
+
 async function pump() {
   if (pumping) return;
   settleClaims();
@@ -1100,6 +1152,13 @@ async function pump() {
   const lane = freeLane(lives.map((name) => (runMeta(path.join(RUNS, name)) ?? starting.get(name))?.lane ?? heldBy(CLAIMS, name)?.find((n) => n.startsWith('lane:'))?.slice(5) ?? ''));
   if (lane === null || (lives.length && memFreeGB() < SECOND_FREE_GB)) return;
   if (!reclaimWaited()) return;
+  const checks = preflightOn(getConfig());
+  // A push starts the count again. With the checks off nothing waits for them, and one that waits for a person asks for no stack.
+  const again = queue.filter((q) => q.notReady && (!checks || pushed(q.notReady, headNow) || ['manual', 'held'].includes(holdReason(q, queueState()))));
+  for (const q of again) delete q.notReady;
+  // The checks see to each entry on its own; without them, one waiting for its stack holds the line.
+  if (checks) for (const q of queue) delete q.stackWait;
+  if (again.length) saveQueue();
   if (nextIndex(queue, queueState()) < 0) return;
   const marked = queue.some((q) => q.stackWait);
   const holding = stackHold(queue, stackOf);
@@ -1122,6 +1181,13 @@ async function pump() {
       queueHeld = why;
       return;
     }
+    // Its plan's usage limit is reached: hold until it ends, instead of starting runs that cannot test.
+    const limit = limitHold();
+    if (limit) {
+      if (queueHeld !== limit) console.error(`queue held: ${limit}`);
+      queueHeld = limit;
+      return;
+    }
     // Signed in, but the service turned the sign-in away in a run: hold until it changes.
     const refused = refusal(RUNS, engine, cfg.connections?.[engine] ?? conn.DEFAULT_MODES?.[engine]);
     if (refused) {
@@ -1137,7 +1203,7 @@ async function pump() {
   let next = null;
   pumping = true;
   try {
-    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), log: (m) => console.error(m) });
+    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), waits: holdBack, log: (m) => console.error(m) });
     next = took.next;
     // With a next one, only once its run folder keeps the entry (below).
     if (took.dropped.length && !next) saveQueue();
@@ -1547,6 +1613,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, l
   if (effort && effort !== 'default') args.push('--effort', effort);
   if (dryRun) args.push('--dry-run');
   if (manual) args.push('--manual-queue-start');
+  if (preflightOn(getConfig()) && stacksOn()) args.push('--recheck-stack');
   if (full) args.push('--full');
   if (force) args.push('--force');
   if (note) args.push('--note', String(note).slice(0, 500));
@@ -2539,8 +2606,8 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/start') {
         const pr = Number(data.pr);
         const launch = { model: data.model, dryRun: data.dryRun !== false };
-        // A run keeping its turn for its test stack goes first: this one queues behind it, with its own model and dry run.
-        const holding = !liveRun() && stackHold(queue, stackOf);
+        // At the plan's usage limit it queues. So it does behind a run that keeps its turn for its test stack, with its own model and dry run.
+        const holding = limitHold() ?? (!preflightOn(getConfig()) && !liveRun() && stackHold(queue, stackOf));
         if (holding) {
           if (!repos().includes(data.repo) || !Number.isInteger(pr) || pr < 1) return json({ error: 'Unknown pull request' });
           if (!isModel(data.model)) return json({ error: 'Unknown model' });

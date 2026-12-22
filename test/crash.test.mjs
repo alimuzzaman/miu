@@ -31,7 +31,8 @@ const freePort = () => new Promise((resolve) => { const l = net.createServer().l
 // One server: runs, cache, acme/free with pull requests 1 and 2, and a Codex
 // that works until it is killed and does not listen to SIGTERM (or ends at
 // once, with $tmp/agent-ends there).
-function server({ config = {} } = {}) {
+// hubs: also acme/hub with these pull requests, tested on the stacks of test/fixtures/providers/fake.
+function server({ config = {}, hubs = [] } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'miu-crash-')));
   const runs = path.join(tmp, 'runs'), cache = path.join(tmp, 'cache'), claims = path.join(cache, 'claims');
   put(path.join(tmp, 'profiles/project.json'), { owner: 'acme' });
@@ -52,10 +53,18 @@ function server({ config = {} } = {}) {
   put(path.join(tmp, 'heads.json'), heads);
   put(path.join(tmp, 'labels.json'), { 'acme/free#1': ['mine'], 'acme/free#2': [] });
   put(path.join(tmp, 'sites.json'), []);
+  if (hubs.length) {
+    put(path.join(tmp, 'profiles/project.json'), { owner: 'acme', providers: { stack: 'fake' } });
+    put(path.join(tmp, 'profiles/hub.json'), { repo: 'acme/hub', role: 'app', label: 'Hub', stack: { kind: 'full' } });
+    for (const n of hubs) heads[`acme/hub#${n}`] = String(n).repeat(40);
+    put(path.join(tmp, 'heads.json'), heads);
+    put(path.join(tmp, 'open.json'), { 'acme/hub': hubs.map((number) => ({ number, sha: heads[`acme/hub#${number}`] })), 'acme/free': [{ number: 1, sha: heads['acme/free#1'] }] });
+    put(path.join(tmp, 'files.json'), Object.fromEntries(hubs.map((n) => [`acme/hub#${n}`, ['src/x.js']])));
+  }
   put(path.join(tmp, 'codex'), `#!/usr/bin/env bash
 case "$*" in *--version*) echo 'codex-cli 1'; exit;; 'login status') echo 'Logged in using ChatGPT'; exit;; esac
 echo "$$" >> ${tmp}/agents
-[ -e ${tmp}/agent-ends ] && exit
+[ -e ${tmp}/agent-ends ] && { cat > /dev/null; exit; }
 trap '' TERM
 while :; do sleep 0.2; done
 `, 0o755);
@@ -64,6 +73,7 @@ while :; do sleep 0.2; done
   const env = { ...process.env, HOME: tmp, PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`, MIU_PROFILES: path.join(tmp, 'profiles'), MIU_AUTH: '', MIU_HOST: '127.0.0.1', MIU_SANDBOX_USER: '', MIU_SANDBOX_WORKER: '', MIU_AGENT_USER: '', GITHUB_TOKEN: 'test', CLOUDINARY_URL: '', AGENT_NOTES_MCP_URL: '',
     GIT_CONFIG_GLOBAL: path.join(tmp, 'gitconfig'), QA_CACHE_DIR: cache, QA_CODEX_BIN: path.join(tmp, 'codex'), QA_REX_BIN: path.join(ROOT, 'test/fixtures/fake-rex.mjs'), FAKE_GITHUB: tmp, FAKE_REX: tmp, NODE_OPTIONS: `--import=file://${FAKE}` };
   for (const k of ['QA_LANE', 'NODE_TEST_CONTEXT']) delete env[k];
+  if (hubs.length) { env.MIU_SANDBOX_USER = 'nobody'; env.NODE_OPTIONS += ` --import=file://${path.join(ROOT, 'test/fixtures/fake-stacks.mjs')}`; }
   const kids = [];
   const claimFile = (run) => path.join(claims, fs.readdirSync(claims).find((f) => f.startsWith(`${run}.`) && f.endsWith('.json')));
   const s = { tmp, runs, claims, cache, env, log: '', dash: null,
@@ -520,5 +530,125 @@ test('a request whose run is over does not start again from an old saved line', 
     await new Promise((r) => setTimeout(r, 20000)); // one round of the queue
     assert.equal(s.names().length, 1, s.log);
     assert.deepEqual(readJson(path.join(s.runs, '.queue.json')), []);
+  } finally { await s.end(); }
+});
+
+// ---- before a run starts (lib/preflight.mjs)
+const person = (repo, pr, more = {}) => ({ repo, pr, why: 'x', by: 'person', held: false, full: false, force: false, note: '', at: pr, ...more });
+const line = (s) => readJson(path.join(s.runs, '.queue.json')) ?? [];
+const upAt = (sha) => ({ state: 'following', applied: true, appliedHead: sha });
+const stacksOf = (rows) => ({ base: { key: 'base', name: 'pr-hub-base', permanent: true, ...upAt('d') }, ...Object.fromEntries(rows.map(([n, s]) => [`acme/hub#${n}`, { key: `acme/hub#${n}`, name: `pr-hub-${n}`, ...s }])) });
+const posted = (s) => read(path.join(s.tmp, 'writes.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l).path);
+const onStacks = { stacks: { on: true } };
+
+test('two pull requests wait for their stacks, which are asked for, and the one behind them starts; ready, the next one starts by itself', { timeout: 180000 }, async () => {
+  const s = server({ hubs: [3, 4], config: onStacks });
+  try {
+    put(path.join(s.tmp, 'agent-ends'), '');
+    put(path.join(s.runs, '.queue.json'), [person('acme/hub', 3), person('acme/hub', 4, { by: 'earlier' }), person('acme/free', 1)]);
+    await s.start();
+    await until(() => `the ready one: ${s.log}`, () => s.agents().length);
+    assert.match(s.names().join(), /^free-1-/);
+    assert.deepEqual(line(s).map((q) => [q.pr, q.notReady.tries]), [[3, 1], [4, 1]], 'they keep their places');
+    const asked = await until('their stacks', () => { const x = readJson(path.join(s.runs, '.stacks.json')); return x?.base && x; });
+    assert.ok(asked['acme/hub#3'] && asked['acme/hub#4']);
+    const { out } = await s.cli('status');
+    assert.match(out, /1\. acme\/hub#3  not ready .*\n\s+The pr Hub stack for acme\/hub#3 is not ready: it is not up yet \(tried 1\)/);
+    const page = await (await fetch(`http://127.0.0.1:${s.port}/api/prs`)).json();
+    const row = page.prs.find((p) => p.repo === 'acme/hub' && p.number === 4);
+    assert.deepEqual([row.state, row.waits, row.notReady.tries], ['queued', 'notready', 1]);
+    assert.deepEqual(posted(s).filter((p) => p.includes('acme/hub')), [], 'nothing is written on them');
+    // Its stack is up, and its pause is over.
+    await until('the run is over', () => !fs.readdirSync(s.claims).length);
+    await s.kill();
+    put(path.join(s.runs, '.stacks.json'), stacksOf([[3, { state: 'waiting' }], [4, upAt('4'.repeat(40))]]));
+    put(path.join(s.runs, '.queue.json'), line(s).map((q) => ({ ...q, notReady: { ...q.notReady, next: 1 } })));
+    await s.start();
+    await until(() => `hub 4: ${s.log}`, () => s.names().some((n) => n.startsWith('hub-4-')));
+    assert.ok(!s.names().some((n) => n.startsWith('hub-3-')));
+    assert.equal(line(s).find((q) => q.pr === 3).notReady.tries, 2, 'its second try');
+  } finally { await s.end(); }
+});
+
+test('a stack that never comes ends with a person; a push starts the count again, and so does a person', { timeout: 180000 }, async () => {
+  const s = server({ hubs: [3, 4], config: onStacks });
+  try {
+    const mark = (n, sha) => ({ why: 'x', heads: { [`acme/hub#${n}`]: sha }, tries: 7, asked: true, person: false, next: 1 });
+    put(path.join(s.runs, '.stacks.json'), stacksOf([[3, { state: 'waiting' }], [4, { state: 'waiting' }]]));
+    put(path.join(s.runs, '.queue.json'), [person('acme/hub', 3, { notReady: mark(3, '3'.repeat(40)) }), person('acme/hub', 4, { notReady: { ...mark(4, 'before the push'), tries: 8, person: true, next: null } })]);
+    await s.start();
+    await until(() => `both looked at: ${s.log}`, () => line(s)[0]?.notReady?.person && line(s)[1]?.notReady?.tries === 1);
+    assert.match(s.log, /acme\/hub#3 waits: The pr Hub stack pr-hub-3 is not ready: it is waiting for its turn to be built\. It needs a person now/);
+    assert.match((await s.cli('status')).out, /acme\/hub#3  not ready, needs a person: start it to try again/);
+    await s.cli('start', 'acme/hub#3');
+    await until(() => `tried again: ${s.log}`, () => line(s).find((q) => q.pr === 3)?.notReady?.tries === 1);
+    assert.deepEqual(s.names(), [], 'no run was spent');
+  } finally { await s.end(); }
+});
+
+test('a crash between the check and the claim loses nothing and starts nothing twice', { timeout: 180000 }, async () => {
+  const s = server({ hubs: [3], config: onStacks });
+  try {
+    put(path.join(s.runs, '.stacks.json'), stacksOf([[3, upAt('3'.repeat(40))]]));
+    put(path.join(s.runs, '.queue.json'), [person('acme/hub', 3, { notReady: { why: 'x', heads: {}, tries: 2, asked: true, person: false, next: 1 } })]);
+    put(path.join(s.tmp, 'die.json'), { file: 'pair.json' });
+    await s.start();
+    await until(() => `the run died before its claim: ${s.log}`, () => !fs.existsSync(path.join(s.tmp, 'die.json')));
+    // By then the stack is gone.
+    put(path.join(s.runs, '.stacks.json'), stacksOf([[3, { state: 'removed' }]]));
+    await until(() => `back in line, and looked at again: ${s.log}`, () => line(s)[0]?.notReady?.tries === 3);
+    assert.match(s.log, /the run of acme\/hub#3 ended before it had its place; it is back in the line/);
+    assert.equal(s.names().length, 1);
+    assert.equal(line(s).length, 1);
+  } finally { await s.end(); }
+});
+
+test('a push between the check and the claim: the run stops there, changes nothing and goes back in line', { timeout: 180000 }, async () => {
+  const s = server({ hubs: [3], config: onStacks });
+  try {
+    put(path.join(s.runs, '.stacks.json'), stacksOf([[3, upAt('3'.repeat(40))]]));
+    // The dashboard's list still has the old head, and the run reads the new one.
+    put(path.join(s.tmp, 'heads.json'), { 'acme/hub#3': '5'.repeat(40) });
+    put(path.join(s.runs, '.queue.json'), [person('acme/hub', 3)]);
+    await s.start();
+    await until(() => `back in line: ${s.log}`, () => line(s)[0]?.notReady);
+    assert.match(line(s)[0].notReady.why, /pr-hub-3 is not ready: it is at 3333333, not 5555555/);
+    assert.deepEqual([s.names().length, posted(s), fs.readdirSync(s.claims)], [1, [], []]);
+    // The dashboard sees the push: looked at again at once, from the first try.
+    put(path.join(s.tmp, 'open.json'), { 'acme/hub': [{ number: 3, sha: '5'.repeat(40) }] });
+    await until(() => `the push: ${s.log}`, () => line(s)[0]?.notReady?.heads['acme/hub#3'] === '5'.repeat(40), 150);
+    assert.deepEqual([line(s)[0].notReady.tries, s.names().length], [1, 1]);
+  } finally { await s.end(); }
+});
+
+test('a check that fails lets the run start, and so does the setting', { timeout: 180000 }, async () => {
+  for (const off of [false, true]) {
+    const s = server({ hubs: [3], config: { ...onStacks, ...(off ? { preflight: false } : {}) } });
+    try {
+      if (!off) put(path.join(s.tmp, 'ask-fails'), '');
+      put(path.join(s.runs, '.queue.json'), [person('acme/hub', 3)]);
+      await s.start();
+      await until(() => `it starts: ${s.log}`, () => s.names().length);
+      if (!off) assert.match(s.log, /queue: acme\/hub#3 could not be checked \(.*\); starting it/);
+    } finally { await s.end(); }
+  }
+});
+
+test('at the plan\'s usage limit no other run starts, from the line or by hand, until a person resumes the queue', { timeout: 180000 }, async () => {
+  const s = server();
+  try {
+    const codex = path.join(s.tmp, 'codex');
+    put(codex, read(codex).replace('trap', `echo '{"type":"error","message":"You’ve hit your usage limit. Visit https://x.test/usage to purchase more credits or try again at Dec 6th, 2099 5:01 AM."}'; cat > /dev/null; exit 1\ntrap`), 0o755);
+    put(path.join(s.runs, '.queue.json'), [person('acme/free', 1), person('acme/free', 2)]);
+    await s.start();
+    await until(() => `held: ${s.log}${s.names().map((n) => s.note(n) + read(path.join(s.runs, n, 'qa-run.out')).slice(-1500))}`, () => /queue held: .*usage limit is reached/.test(s.log), 90);
+    assert.match((await s.cli('status')).out, /On hold: .*Tests go on 6 Dec.*pause and resume the queue/);
+    assert.equal(s.agents().length, 1);
+    const c = spawn(process.execPath, [path.join(ROOT, 'bin/qa-run'), '--repo', 'acme/free', '--pr', '2', '--dry-run', '--model', 'gpt-6-luna', '--run-dir', path.join(s.runs, 'by-hand')], { env: s.env, stdio: 'ignore' });
+    assert.equal(await new Promise((r) => c.on('exit', r)), 0);
+    assert.match(readJson(path.join(s.runs, 'by-hand/waiting.json')).reasons[0], /usage limit is reached/);
+    assert.equal(s.agents().length, 1);
+    await s.cli('pause'); await s.cli('resume');
+    await until(() => `tried again: ${s.log}`, () => s.agents().length === 2);
   } finally { await s.end(); }
 });
