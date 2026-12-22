@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { checked, limitIn, limitText, preflightOn, recordLimit, stackWhy, usageLimit } from '../lib/preflight.mjs';
-import { besideOld, besideLine, publishesNew, asVerdict } from '../lib/nextresult.mjs';
+import { besideOld, besideLine, publishesNew, asVerdict, proven, resultsDir, within } from '../lib/nextresult.mjs';
 import { suiteRecord } from '../lib/suites.mjs';
 import { redact, literalsFrom } from '../lib/redact.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
@@ -46,7 +46,7 @@ import { deleteRexScratch } from '../lib/rex-scratch.mjs';
 import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, CACHE } from '../lib/worktrees.mjs';
 import { lockDirOf } from '../lib/sandboxci.mjs';
 import { createFastChecks, holdFastChecks, runFastCommand, endFastCommands, commandsLeft } from '../lib/fastchecks.mjs';
-import { saveFile } from '../lib/savefile.mjs';
+import { saveFile, saveOwn } from '../lib/savefile.mjs';
 import { readCiRecord, readCiRecords } from '../lib/ci.mjs';
 import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
 import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
@@ -744,16 +744,10 @@ const runCmd = async (check, dir) => {
   try { return await runCheck(check, dir, tmp.env); }
   finally { tmp.done(); }
 };
-// Which tests failed, on the pull request and on dev (lib/suites.mjs). Kept here
-// until the agent has ended, then saved as suites.json.
-const suites = {};
-const noteSuite = (c, side, r, dir) => {
-  if (c.sandbox_ci) return;
-  try {
-    const clean = (t) => scrub(redact(t, literalsFrom(path.join(runDir, 'private', 'redact.list'))), secrets());
-    (suites[c.label] ??= {})[side] = suiteRecord(r, { commit: slotInfo[side === 'pr' ? prLabel : devLabel]?.sha, dir, clean });
-  } catch (e) { log(`check ${c.label}: its failed tests are not recorded: ${e.message}`); }
-};
+// What each check gave, on the pull request and on dev. Only noted here: which
+// tests failed is read once the agent has ended (countSuites).
+const suiteRuns = [];
+const noteSuite = (c, side, r, dir) => { if (!c.sandbox_ci) suiteRuns.push({ label: c.label, side, r, dir }); };
 async function runFastChecks() {
   fast.flush(false);
   let prSrc = null;
@@ -953,7 +947,7 @@ if (runtimeRegressions.length) {
   }
   // Files only Miu writes; one the agent made (a script previewing its own
   // verdict) would make the run look finished or posted. Miu writes its own below.
-  const dropAgentOutputs = () => { for (const f of ['verdict.json', 'posted.json', 'waiting.json', 'cleanup.json', 'screenshots.json', 'nextresult.json', 'suites.json']) { if (fs.existsSync(path.join(runDir, f))) { rmAny(path.join(runDir, f)); log(`removed ${f} the agent wrote; Miu writes its own`); } } };
+  const dropAgentOutputs = () => { for (const f of ['verdict.json', 'posted.json', 'waiting.json', 'cleanup.json', 'screenshots.json']) { if (fs.existsSync(path.join(runDir, f))) { rmAny(path.join(runDir, f)); log(`removed ${f} the agent wrote; Miu writes its own`); } } };
   dropAgentOutputs();
   // A person's instruction that no pass has read yet (a Codex run takes its
   // task once; a Claude run can finish just as one arrives) gets a pass of its own.
@@ -1085,7 +1079,7 @@ const { results, problems } = validate(raw, ledger, runDir);
 let verdict = computeVerdict(results);
 const matchPr = memberMatcher(members);
 if (pairList.length) results.pair_line = `**Paired test** ${members.map((m) => `${m.label} [#${m.pr}](https://github.com/${m.repo}/pull/${m.pr}) \`${m.sha.slice(0, 7)}\``).join(' + ')}, tested together in one run. Each PR's verdict covers its own claims and the shared ones.`;
-const memberResults = members.map((m) => {
+const partsOf = () => members.map((m) => {
   if (!pairList.length) return { ...m, results, verdict };
   const sub = forMember(results, m.key, matchPr);
   const others = members.filter((x) => x.key !== m.key).map((x) => `${x.label} #${x.pr}`).join(' and ');
@@ -1094,15 +1088,35 @@ const memberResults = members.map((m) => {
   sub.pair_blockers = pairBlockers(results, sub, (i) => { const x = members.find((y) => y.key === matchPr(i.pr)); return x ? `${x.label} #${x.pr}` : null; });
   return { ...m, results: sub, verdict: computeVerdict(sub) };
 });
-// The new result beside it (lib/nextresult.mjs), one per pull request: saved and
-// logged with the verdict. It is published only when Miu's own setting says so.
-const fastText = [...fast.lines.values()].join('\n');
-const beside = besideOld(memberResults.map((m, k) => ({ ...m, ...(k ? {} : { fast: fastText, suites }) })));
-let nextAll = null;
+let memberResults = partsOf();
+// The new result beside it (lib/nextresult.mjs), one per pull request, and which
+// tests failed (lib/suites.mjs). Counted before anything goes out only when
+// Miu's own setting says to publish it; else once today's result is out.
+function countSuites() {
+  const suites = {}, literals = literalsFrom(path.join(runDir, 'private', 'redact.list')), known = secrets();
+  for (const { label, side, r, dir } of suiteRuns) {
+    try { (suites[label] ??= {})[side] = within(10000, () => suiteRecord(r, { commit: slotInfo[side === 'pr' ? prLabel : devLabel]?.sha, dir, clean: (t) => scrub(redact(t, literals), known) })); }
+    catch (e) { log(`check ${label}: its failed tests are not recorded: ${e.message}`); }
+  }
+  return suites;
+}
+function countNew() {
+  let suites = {};
+  try { suites = countSuites(); } catch (e) { log(`failed tests are not recorded: ${e.message}`); }
+  const checks = { fast: [...fast.lines.values()].join('\n'), suites, from: pairList.length ? repo.split('/')[1] : null };
+  return { suites, beside: besideOld(memberResults.map((m) => ({ ...m, ...checks }))), all: () => besideOld([{ results, verdict, ...checks }])[0] };
+}
+let nextAll = null, counted = null;
 if (useNewResult) {
-  const [all] = besideOld([{ results, verdict, fast: fastText, suites }]);
-  for (const [k, b] of beside.entries()) if (b.new) Object.assign(memberResults[k], { verdict: asVerdict(b.new), next: b });
-  if (all.new) { verdict = asVerdict(all.new); nextAll = all; }
+  counted = countNew();
+  const all = counted.all(), lost = [all, ...counted.beside].find((b) => !b.new);
+  if (lost) log(`the new result cannot be counted (${lost.error}), so the old one is published`);
+  else {
+    // The comment and the report say what the headline counted: the same waivers, the same blockers.
+    Object.assign(results, proven(results));
+    memberResults = partsOf().map((m, k) => ({ ...m, verdict: asVerdict(counted.beside[k].new), next: counted.beside[k] }));
+    verdict = asVerdict(all.new); nextAll = all;
+  }
 }
 if (pairList.length) results.member_verdicts = memberResults.map((m) => ({ label: m.label ?? m.repo.split('/')[1], pr: m.pr, verdict: m.verdict }));
 const own = memberResults[0];
@@ -1155,10 +1169,6 @@ fs.writeFileSync(path.join(runDir, 'verdict.json'), JSON.stringify({
   ...(pairList.length ? { pair_verdict: verdict, members: memberResults.map(({ key, repo: r, pr: n, sha: h, label, round: rd, verdict: v, comment: c, readOnly }) => ({ key, repo: r, pr: n, sha: h, label, round: rd, verdict: v, comment: c, ...(readOnly ? { read_only: true } : {}) })) } : {}),
 }, null, 2));
 log(`verdict ${own.verdict}${pairList.length ? ` (pair ${verdict}: ${memberResults.map((m) => `${m.label} #${m.pr} ${m.verdict}`).join(', ')})` : ''}, ${problems.length} downgrade(s), report ${reportUrl}`);
-for (const b of beside) log(besideLine(b));
-for (const [f, v] of Object.entries({ 'nextresult.json': { published: useNewResult ? 'new' : 'old', results: beside }, 'suites.json': suites })) {
-  try { fs.writeFileSync(path.join(runDir, f), JSON.stringify(v, null, 2)); } catch (e) { log(`${f} not saved: ${e.message}`); }
-}
 
 // ---------------------------------------------------------------- 7. publish
 // The CI of every pull request of the run (lib/ci.mjs, run by the dashboard
@@ -1203,6 +1213,14 @@ if (publishNow) {
 if (dryRun) {
   log(`dry run: comment at ${path.join(runDir, 'comment.md')}`);
 }
+// Today's result is out and the labels are done: nothing from here on can hold them up.
+try {
+  counted ??= countNew();
+  for (const b of counted.beside) log(besideLine(b));
+  for (const [f, v] of Object.entries({ 'nextresult.json': { published: nextAll ? 'new' : 'old', results: counted.beside }, 'suites.json': counted.suites })) {
+    try { saveOwn(path.join(resultsDir(runDir), f), JSON.stringify(v, null, 2)); } catch (e) { log(`${f} not saved: ${e.message}`); }
+  }
+} catch (e) { log(`the new result is not saved: ${e.message}`); }
 
 stub?.close();
 { const left = dropSessions(runDir, stackProvider); if (left.length) log(`wp-admin sessions not ended on ${left.join(', ')} (tried again on exit; they expire within 4 hours)`); }

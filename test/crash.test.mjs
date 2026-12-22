@@ -7,13 +7,17 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resultsDir } from '../lib/nextresult.mjs';
+import { readOwn } from '../lib/savefile.mjs';
+import { issueId } from '../lib/waivers.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const FAKE = path.join(ROOT, 'test/fixtures/fake-github.mjs');
 const put = (f, v, mode) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof v === 'string' ? v : JSON.stringify(v), { mode }); };
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+const readOwnJson = (f) => { try { return JSON.parse(readOwn(f)); } catch { return null; } };
 const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 async function until(what, fn, seconds = 60) {
@@ -396,37 +400,58 @@ test('qa-run: an error keeps the claim, a clean end gives it back, and a run.loc
 
 test('qa-run: the new result goes beside the old one, which stays the one published; the setting publishes the new one', { timeout: 180000 }, async () => {
   const s = server();
-  const run = async (name, env = {}, before = () => {}) => {
+  const run = async (name, env = {}, before = () => {}, { how = '--dry-run', ends = 0 } = {}) => {
     const dir = path.join(s.runs, name);
     put(path.join(dir, 'evidence/a.log'), 'x\n');
-    put(path.join(dir, 'evidence/index.jsonl'), ['ev-001', 'ev-002'].map((id) => JSON.stringify({ id, kind: 'cmd', label: id, file: 'a.log', exit: 0 })).join('\n'));
+    put(path.join(dir, 'evidence/index.jsonl'), ['ev-001', 'ev-002'].map((id) => `${JSON.stringify({ id, kind: 'cmd', label: id, file: 'a.log', exit: 0 })}\n`).join(''));
     const evidence = ['ev-001', 'ev-002'];
     put(path.join(dir, 'results.json'), { environments: [{ id: 'A', label: 'A' }], criteria: [{ id: 1, claim: 'c', visible: false, baseline: { status: 'same_before', evidence }, results: { A: { status: 'pass', evidence } } }],
       issues: [{ severity: 'major', title: 'The cart is empty', evidence }], published: 'new', MIU_PUBLISH_RESULT: 'new' });
     before(dir);
     const r = await new Promise((resolve) => {
-      const c = spawn(process.execPath, [path.join(ROOT, 'bin/qa-run'), '--repo', 'acme/free', '--pr', '1', '--dry-run', '--skip-agent', '--run-dir', dir], { env: { ...s.env, ...env }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const c = spawn(process.execPath, [path.join(ROOT, 'bin/qa-run'), '--repo', 'acme/free', '--pr', '1', how, '--skip-agent', '--run-dir', dir], { env: { ...s.env, ...env }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = ''; for (const o of [c.stdout, c.stderr]) o.on('data', (d) => { out += d; });
       c.on('close', (code) => resolve({ code, out }));
     });
-    assert.equal(r.code, 0, r.out);
-    return { ...r, comment: read(path.join(dir, 'comment.md')).replaceAll(name, 'RUN'), verdict: readJson(path.join(dir, 'verdict.json')).verdict, next: readJson(path.join(dir, 'nextresult.json')) };
+    assert.equal(r.code, ends, r.out);
+    return { ...r, comment: read(path.join(dir, 'comment.md')).replaceAll(name, 'RUN'), verdict: readJson(path.join(dir, 'verdict.json')).verdict, next: readOwnJson(path.join(resultsDir(dir), 'nextresult.json')) };
   };
   try {
     const old = await run('old');
     assert.equal(old.verdict, 'ok');
     assert.match(old.comment, /^## ✅ FOUND OK\n/);
     assert.doesNotMatch(old.comment, /open problems/i);
-    assert.match(old.out, /\] verdict ok, .*\n.*\] result of acme\/free#1: old OK, new OK with open problems; OK with open problems: 1 new major problem\.\n/);
+    assert.match(old.out, /\] verdict ok, [^]*\] dry run: comment at .*\n.*\] result of acme\/free#1: old OK, new OK with open problems; OK with open problems: 1 new major problem\.\n/);
     assert.equal(old.next.published, 'old');
     assert.deepEqual(old.next.results.map((x) => [x.key, x.old, x.new]), [['acme/free#1', 'ok', 'open_problems']]);
-    // The new one cannot be saved: the run ends as it would have.
-    const broken = await run('broken', {}, (dir) => fs.mkdirSync(path.join(dir, 'nextresult.json')));
+    // The new one cannot be saved, or a pipe and a link wait where it goes: the run ends as it would have.
+    const broken = await run('broken', {}, (dir) => fs.mkdirSync(path.join(resultsDir(dir), 'nextresult.json'), { recursive: true }));
     assert.match(broken.out, /nextresult\.json not saved/);
     assert.deepEqual([broken.verdict, broken.comment], [old.verdict, old.comment]);
+    const kept = path.join(s.tmp, 'kept');
+    fs.writeFileSync(kept, 'mine');
+    const planted = await run('planted', {}, (dir) => {
+      for (const d of [dir, resultsDir(dir)]) { fs.mkdirSync(d, { recursive: true }); execFileSync('mkfifo', [path.join(d, 'nextresult.json')]); fs.symlinkSync(kept, path.join(d, 'suites.json')); }
+    });
+    assert.deepEqual([planted.verdict, planted.comment, planted.next, read(kept)], [old.verdict, old.comment, old.next, 'mine']);
+    assert.equal(fs.statSync(resultsDir(path.join(s.runs, 'old'))).mode & 0o077, 0);
+    // Killed as it saves the new one: today's was out by then, labels and all.
+    put(path.join(s.tmp, 'die.json'), { file: 'nextresult.json' });
+    const killed = await run('killed', {}, () => {}, { how: '--no-slack', ends: null });
+    assert.deepEqual([killed.verdict, killed.next], [old.verdict, null]);
+    assert.equal(readJson(path.join(s.runs, 'killed/posted.json')).verdict, 'ok', killed.out);
+    assert.match(killed.out, /labels acme\/free#1: /);
     const now = await run('now', { MIU_PUBLISH_RESULT: 'new' });
     assert.match(now.comment, /^## 🟡 FOUND OK WITH OPEN PROBLEMS\n\nOK with open problems: 1 new major problem\.\n/);
     assert.deepEqual([now.verdict, now.next.published], ['ok', 'new']);
+    // A waiver given for another finding with this one's id: what the headline counts is not under "Waived" below it.
+    const id = issueId({ title: 'The cart is empty' });
+    put(path.join(s.runs, '.waivers.json'), { 'acme/free#1': [{ id, by: 'alim', reason: 'fine', title: 'Another finding', severity: 'major' }] });
+    const [wasWaived, isOpen] = [await run('waived'), await run('counted', { MIU_PUBLISH_RESULT: 'new' })];
+    assert.match(wasWaived.comment, /\*\*Waived, tested and not counted:\*\*\n- The cart is empty/);
+    assert.match(isOpen.comment, /^## 🟡 FOUND OK WITH OPEN PROBLEMS\n\nOK with open problems: 1 new major problem\.\n/);
+    for (const text of [isOpen.comment, read(path.join(s.runs, 'counted/report.md'))]) { assert.match(text, /The cart is empty/); assert.doesNotMatch(text, /Waived/); }
+    fs.rmSync(path.join(s.runs, '.waivers.json'));
     // The repo's suite fails on both sides, in another folder and at another time, with one more failure on the pull request.
     put(path.join(s.tmp, 'files.json'), ['free.php']);
     put(path.join(s.tmp, 'suite.sh'), `n=1; [ -e docs/x.md ] && n=2
@@ -435,12 +460,22 @@ printf 'Time: 00:01, Memory: 6.00 MB\\n\\nThere were %s failures:\\n\\n1) A::old
 printf 'FAILURES!\\nTests: 9, Assertions: 9, Failures: %s.\\n' $n; exit 1\n`);
     put(path.join(s.tmp, 'profiles/free.json'), { repo: 'acme/free', role: 'main', label: 'Free', base_branch: 'main', fast_checks: [{ label: 'PHP tests', when: '.', cmd: `bash ${s.tmp}/suite.sh` }] });
     const both = await run('both', {}, (dir) => put(path.join(dir, 'private/redact.list'), 'a-secret-of-this-run\n'));
-    const { pr, dev } = readJson(path.join(s.runs, 'both/suites.json'))['PHP tests'];
+    const { pr, dev } = readOwnJson(path.join(s.runs, '.results/both/suites.json'))['PHP tests'];
     assert.deepEqual([pr, dev].map((x) => [x.finished, x.failed.map((t) => t.name)]), [[true, ['A::old', 'A::fresh']], [true, ['A::old']]], both.out);
     assert.ok(/^[0-9a-f]{40}$/.test(pr.commit) && /^[0-9a-f]{40}$/.test(dev.commit) && pr.commit !== dev.commit);
     assert.equal(pr.failed[0].error, 'broken at <time> with [redacted]\na.php');
     assert.equal(both.next.results[0].headline, 'OK with open problems: 1 new major problem, PHP tests: 1 new failure (A::fresh). 1 test also fails on dev.');
     assert.match(both.comment, /^## ✅ FOUND OK\n/);
+    // Tested with an add-on's pull request of the same branch: the suite counts for both, and with the setting on, in both comments.
+    put(path.join(s.tmp, 'profiles/pro.json'), { repo: 'acme/pro', role: 'addon', label: 'Pro' });
+    fs.cpSync(path.join(s.tmp, 'git/acme/free.git'), path.join(s.tmp, 'git/acme/pro.git'), { recursive: true });
+    const heads = readJson(path.join(s.tmp, 'heads.json')), sha = heads['acme/free#1'];
+    put(path.join(s.tmp, 'heads.json'), { ...heads, 'acme/pro#1': sha });
+    put(path.join(s.tmp, 'open.json'), { 'acme/pro': [{ number: 1, sha }], 'acme/free': [{ number: 1, sha }] });
+    const pair = await run('pair', { MIU_PUBLISH_RESULT: 'new' });
+    const line = 'OK with open problems: 1 new major problem, free PHP tests: 1 new failure (A::fresh). 1 free test also fails on dev.';
+    assert.deepEqual(pair.next?.results.map((x) => [x.key, x.headline]), [['acme/free#1', line], ['acme/pro#1', line]], pair.out);
+    for (const c of ['comment.md', 'comment-pro-1.md']) assert.ok(read(path.join(s.runs, 'pair', c)).includes(line), c);
   } finally { await s.end(); }
 });
 

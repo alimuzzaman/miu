@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { suiteRecord, compareSuite, plainError } from '../lib/suites.mjs';
 import { nextResult, openChecks, alsoOnDev, besideOld } from '../lib/nextresult.mjs';
 import { computeVerdict } from '../lib/report.mjs';
-import { markWaived, issueId } from '../lib/waivers.mjs';
+import { markWaived, issueId, savedText } from '../lib/waivers.mjs';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 const PHP = fixture('suite-php.txt'), JS = fixture('suite-js.txt');
@@ -32,8 +32,10 @@ test('every failure of a real suite is read by name, with its error', () => {
   assert.equal(j.failed[2].error, j.failed[1].error);
 });
 
-test('the same failures on dev, in another folder at another time, are no open problem; one that ran out of time is', () => {
-  assert.equal(headline(rec(PHP, 'pr', 2), rec(onDev(PHP), 'dev', 2)), 'OK. 7 tests also fail on dev.');
+test('the same failures on dev, in another folder at another time, are no open problem; another number is, and one that ran out of time', () => {
+  assert.equal(headline(rec(PHP, 'pr', 2), rec(onDev(PHP), 'dev', 2)), 'OK with open problems: PHP tests: 1 new failure (CartTest::test_float). 6 tests also fail on dev.');
+  const sameNumber = onDev(PHP).replace('14.99999812', '14.999999663991145');
+  assert.equal(headline(rec(PHP, 'pr', 2), rec(sameNumber, 'dev', 2)), 'OK. 7 tests also fail on dev.');
   const { same, fresh } = compareSuite({ pr: rec(JS), dev: rec(onDev(JS), 'dev') });
   assert.deepEqual([same.length, fresh.map((t) => t.name)], [4, ['t/a.test.js > late']]);
 });
@@ -45,6 +47,22 @@ test('another error, a renamed test and a new test stay open, by name', () => {
   assert.equal(headline(rec(pr), { commit: 'bbb', finished: true, failed: [] }, '- PHP tests: FAILED (exit 1), passes on dev, so this PR introduced it\n'), 'OK with open problems: PHP tests: 2 new failures (A::one, A::two).');
   const many = php(...['a', 'b', 'c', 'd', 'e'].map((x) => [`A::${x}`, x]));
   assert.match(headline(rec(many), rec(php(['A::x', 'x']), 'dev')), /5 new failures \(A::a, A::b, A::c and 2 more\)/);
+});
+
+test('one failure on dev clears one on the pull request', () => {
+  const one = ['A::one', 'broken'], pr = rec(php(one, one, one));
+  assert.equal(headline(pr, rec(php(one), 'dev')), 'OK with open problems: PHP tests: 2 new failures (A::one, A::one). 1 test also fails on dev.');
+  assert.equal(headline(pr, rec(php(one, one, one), 'dev')), 'OK. 3 tests also fail on dev.');
+});
+
+test('another exit code than dev\'s, or a word after the summary, is not the same', () => {
+  const out = php(['A::one', 'broken']), open = 'OK with open problems: PHP tests failed (dev fails too, not shown to be the same failure).';
+  assert.equal(headline(rec(out), rec(out, 'dev', 2)), open);
+  for (const end of ['Error: the build is broken\n', 'Script phpunit handling the test event returned with error code 2\n', '\n> tsc\n', 'PHP Fatal error:  x\n']) {
+    assert.equal(headline(rec(out + end), rec(out, 'dev')), open, end);
+    assert.equal(rec(JS + end).failed, null, end);
+  }
+  assert.equal(headline(rec(`${out}Script phpunit handling the test event returned with error code 1\n`), rec(out, 'dev')), 'OK. 1 test also fails on dev.');
 });
 
 test('a suite that did not finish, on either side, is never the same', () => {
@@ -66,6 +84,8 @@ test('what cannot be read for certain is treated as before: not shown to be the 
     'fewer names than the suite counted': good.replace('2) A::two\nbroken\n', ''),
     'a failure of a kind not known here': good.replace('Failures: 2.', 'Failures: 2, PHPUnit Warnings: 1.'),
     'two suites in one check': good + good,
+    'a summary cut off': JS.slice(0, JS.lastIndexOf('Duration')),
+    'more output than is read': `${'x\n'.repeat(2e6 + 1)}${good}`,
     'an error outside any test': JS.replace('Test Files', ' Errors  1 error\n Test Files'),
     'too many to keep': php(...Array.from({ length: 301 }, (_, k) => [`A::t${k}`, 'x'])),
   })) {
@@ -84,8 +104,8 @@ test('only what differs between any two runs is left out of an error', () => {
   same(`in ${PR}/includes/a.php:12`, `in ${DEV}/includes/a.php:99`);
   same(`${PR}/a.php on line 31`, `${DEV}/a.php on line 7`);
   same('/data/wt/shop-pr/a.php(12): f()', '/data/wt/shop-dev/a.php(13): f()');
-  same('no /tmp/miu-check-Ab12Cd/shop-7f3a/page.html', 'no /tmp/miu-check-Zz98Yy/shop-91bc/page.html');
-  same('at 2026-12-22T10:19:54.123Z, took 212 ms or 1.25s, 1797934792', 'at 2026-12-22 10:25:01, took 198 ms or 1.31s, 1797934999');
+  same('no /tmp/miu-check-Ab12Cd/shop-694912345abcd/page.html', 'no /tmp/miu-check-Zz98Yy/shop-6949123fffff0/page.html');
+  same('at 2026-12-22T10:19:54.123Z, 1797934792', 'at 2026-12-22 10:25:01, 1797934999');
   same('Object #12 at 0x7ffee4c0 on 127.0.0.1:40123', 'Object #98 at 0x7f00a1b2 on 127.0.0.1:51234');
   const differ = (a, b) => assert.notEqual(plainError(a, PR), plainError(b, DEV));
   differ('max-age is 60 seconds', 'max-age is 600 seconds');
@@ -94,6 +114,11 @@ test('only what differs between any two runs is left out of an error', () => {
   differ('key 5d41402abc4b2a76b9719d911017c592', 'key 7d793037a0760186574b0282f2f435e7');
   differ(`${PR}/includes/a.php:12`, `${DEV}/includes/b.php:12`);
   differ('no /tmp/page/a.html', 'no /tmp/page/b.html');
+  differ('no /tmp/miu-check-Ab12Cd/cart2.html', 'no /tmp/miu-check-Zz98Yy/cart3.html');
+  differ('no /tmp/A1/page.html', 'no /tmp/B2/page.html');
+  differ('1.234567', '1.234568');
+  differ('it took 5 ms', 'it took 500 ms');
+  differ('/data/wt/shop-pr/a.php', '/data/wt/shop-pro-dev/a.php');
 });
 
 test('the record holds no secret and is cut short, and two errors that differ after the cut are not the same', () => {
@@ -120,6 +145,7 @@ test('a blocker the agent calls unconfirmed counts when Miu holds the two captur
   const run = (issue) => { const r = { ...passed, issues: [{ title: 't', unconfirmed: true, ...issue }] }; return [computeVerdict(r), nextResult(r).result]; };
   assert.deepEqual(run({ severity: 'blocker', evidence: ['ev-001', 'ev-002'] }), ['ok', 'not_ok']);
   assert.deepEqual(run({ severity: 'blocker', evidence: ['ev-001'] }), ['ok', 'ok']);
+  assert.deepEqual(run({ severity: 'blocker', evidence: ['ev-001', 'ev-001'] }), ['ok', 'ok']);
   assert.deepEqual(run({ severity: 'blocker', evidence: [] }), ['ok', 'ok']);
   assert.deepEqual(run({ severity: 'major', evidence: ['ev-001', 'ev-002'] }), ['ok', 'ok']);
 });
@@ -136,6 +162,13 @@ test('a waiver counts only for the finding it was given for, not for one with it
   assert.deepEqual(run({ title: 'the cart is EMPTY.', severity: 'blocker' }), ['ok', 'ok', 0]);
   assert.deepEqual(run({ title: 'Another finding with this id', severity: 'blocker' }), ['ok', 'not_ok', 1]);
   assert.deepEqual(run({ title: 'The cart is empty', kind: 'business', severity: 'blocker' }), ['ok', 'not_ok', 1]);
+  // The same words, less severe or more: not the finding that was waived.
+  assert.deepEqual(run({ title: issue.title, severity: 'blocker' }, { ...issue, severity: 'major' }), ['ok', 'open_problems', 1]);
+  assert.deepEqual(run({ title: issue.title, severity: 'major' }), ['not_ok', 'not_ok', 1]);
+  // The dashboard saves 300 characters of a title.
+  const long = { ...issue, title: `${'The cart is empty. '.repeat(30)}` };
+  assert.deepEqual(run({ title: savedText(long.title), severity: 'blocker' }, long), ['ok', 'ok', 0]);
+  assert.equal(savedText(long.title).length, 300);
   // Nothing saved but the id, as an old waiver may be.
   assert.deepEqual(run({}), ['ok', 'not_ok', 1]);
   const rule = { kind: 'business', severity: 'blocker', rule: 'Never touch other plugins.', title: 'It edits a file', evidence: ['ev-001', 'ev-002'] };

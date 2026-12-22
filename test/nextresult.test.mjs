@@ -2,21 +2,22 @@
 // test/crash.test.mjs has a real qa-run with both, test/replay.test.mjs the counting.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { besideOld, besideLine, publishesNew, asVerdict } from '../lib/nextresult.mjs';
+import { besideOld, besideLine, publishesNew, asVerdict, within } from '../lib/nextresult.mjs';
 import { computeVerdict, renderComment, renderFull } from '../lib/report.mjs';
 
 const results = (issues = [], claims = ['pass']) => ({ repo: 'acme/shop', pr: 1, head_sha: 'abcdef1', environments: [], builds: [], not_covered: [], infra_problems: [], observations: [], business: [], issues,
   criteria: claims.map((status, k) => ({ id: k + 1, claim: `claim ${k + 1}`, results: { A: { status, evidence: ['ev-001', 'ev-002'] } } })) });
 const major = { severity: 'major', title: 'The cart is empty', evidence: ['ev-001', 'ev-002'] };
 
-test('one line per pull request of a pair, and the suites count for the run\'s own', () => {
+test('one line per pull request of a pair, and the suites count for both, by their repo', () => {
+  const suites = { fast: '- PHP tests: FAILED (exit 1), passes on dev, so this PR introduced it', from: 'shop' };
   const b = besideOld([
-    { key: 'acme/shop#1', results: results(), verdict: 'ok', fast: '- PHP tests: FAILED (exit 1), passes on dev, so this PR introduced it' },
-    { key: 'acme/shop-pro#2', results: results([major]), verdict: 'ok', fast: '' },
+    { key: 'acme/shop#1', results: results(), verdict: 'ok', ...suites },
+    { key: 'acme/shop-pro#2', results: results([major]), verdict: 'ok', ...suites },
   ]);
   assert.deepEqual(b.map(besideLine), [
-    'result of acme/shop#1: old OK, new OK with open problems; OK with open problems: PHP tests failed (passes on dev).',
-    'result of acme/shop-pro#2: old OK, new OK with open problems; OK with open problems: 1 new major problem.',
+    'result of acme/shop#1: old OK, new OK with open problems; OK with open problems: shop PHP tests failed (passes on dev).',
+    'result of acme/shop-pro#2: old OK, new OK with open problems; OK with open problems: 1 new major problem, shop PHP tests failed (passes on dev).',
   ]);
 });
 
@@ -27,6 +28,11 @@ test('results it cannot count give a reason, never an error, and nothing it is g
   assert.match(besideLine(bad), /^result of b#2: old NOT OK, new not counted \(.+\)$/);
   assert.equal(next.new, 'open_problems');
   assert.deepEqual(good, was);
+});
+
+test('a count that would take for ever ends', () => {
+  assert.throws(() => within(100, () => /^(a+)+$/.test(`${'a'.repeat(60)}b`)), /timed out/);
+  assert.equal(within(100, () => 7), 7);
 });
 
 test('the new result is published only on the exact word in the environment', () => {

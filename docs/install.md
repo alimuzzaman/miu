@@ -213,17 +213,20 @@ their own MCP settings.
 
 Each finished run counts its result twice: by today's rules, and by the new ones
 (`lib/nextresult.mjs`: OK, OK with open problems, NOT OK, with the numbers).
-Today's is published. The new one goes beside it in the run's log and in its
-`nextresult.json`, one per pull request. Set `MIU_PUBLISH_RESULT=new` on the Miu
-service to publish the new one; remove it to go back. A run reads it when it
-starts. With `new`, an OK with open problems gets a yellow heading and its
-headline in the comment and the report, and the labels, commit status and Slack
-words of an OK.
+Today's is published. The new one is counted once today's is out and the labels
+are done, and goes in the run's log and in
+`runs/.results/<run>/nextresult.json`, one per pull request. The agent's account
+cannot write there. Set `MIU_PUBLISH_RESULT=new` on the Miu service to publish
+the new one; remove it to go back. A run reads it when it starts. With `new`, an
+OK with open problems gets a yellow heading and its headline in the comment and
+the report, and the labels, commit status and Slack words of an OK.
 
-`suites.json` keeps, for each of the repo's own suites and for the pull request
-and dev, the commit, whether it finished, and each failed test's name and error.
-In the new result a failure is dev's only when the same test fails there with
-the same error (`lib/suites.mjs`).
+`suites.json`, beside it, keeps for each of the repo's own suites, on the pull
+request and on dev, the commit, whether it finished, its exit code, and each
+failed test's name and error. In the new result a failure is dev's only when the
+same test fails there with the same error, numbers included, and the suite ended
+with the same exit code and nothing after its summary (`lib/suites.mjs`). In a
+paired run the suites count for both pull requests, under their repo's name.
 
 ### Checks before a test starts
 

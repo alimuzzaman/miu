@@ -50,7 +50,8 @@ import { ensureRepo, CACHE } from '../lib/worktrees.mjs';
 import { heldBy, allClaims, claimOf, standing, leftovers, named, drop, untilText, HOLD_MS, EVERYTHING } from '../lib/claims.mjs';
 import { BOOT, isStill } from '../lib/procs.mjs';
 import { laneCache } from '../lib/lane.mjs';
-import { saveFile } from '../lib/savefile.mjs';
+import { saveFile, readOwn } from '../lib/savefile.mjs';
+import { resultsDir } from '../lib/nextresult.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
 
 // A deployment may still carry the old Gmail OAuth secret. Keep it out of QA subprocesses.
@@ -78,6 +79,7 @@ const repos = () => { const p = profiled(), on = getConfig().repos; return [...p
 
 const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+const readOwnJson = (f) => { try { return JSON.parse(readOwn(f)); } catch { return null; } };
 const safeName = (n) => /^[\w.-]+$/.test(n) ? n : null;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const runMeta = (dir) => readJson(path.join(dir, 'qa-run.json'));
@@ -190,7 +192,7 @@ function status(dir, name) {
       : /\] gather /.test(log) ? 'Reading the pull request' : 'Starting',
     startedAt: meta?.started ?? null,
     // The new result, while the old one is the one published (lib/nextresult.mjs).
-    beside: verdict && !going ? ((n) => (n?.published === 'old' ? n.results?.[0]?.headline ?? null : null))(readJson(path.join(dir, 'nextresult.json'))) : null,
+    beside: verdict && !going ? ((n) => (n?.published === 'old' ? n.results?.[0]?.headline ?? null : null))(readOwnJson(path.join(resultsDir(dir), 'nextresult.json'))) : null,
     model: verdict?.model ?? history.at(-1)?.model ?? meta?.model ?? log.match(/agent start \(model ([\w.-]+)\)/)?.[1] ?? null,
     // A run can change model only within its engine, and only where the engine allows it.
     // A person can still tell the agent something until it has run for the last time.
@@ -1970,7 +1972,7 @@ function prFindings(repo, pr) {
   for (const r of runsByPr().get(`${repo}#${pr}`) ?? []) {
     if (!r.postedAt) continue;
     const res = readJson(path.join(RUNS, r.name, 'results.json'));
-    for (const i of res?.issues ?? []) out.push({ waive_id: waive.issueId(i), waivable: waive.waivable(i), kind: i.kind ?? null, title: String(i.title ?? '').slice(0, 300), rule: i.rule ? String(i.rule).slice(0, 300) : null, severity: waive.severityOf(i.severity) });
+    for (const i of res?.issues ?? []) out.push({ waive_id: waive.issueId(i), waivable: waive.waivable(i), kind: i.kind ?? null, title: waive.savedText(i.title), rule: i.rule ? waive.savedText(i.rule) : null, severity: waive.severityOf(i.severity) });
   }
   return out;
 }
