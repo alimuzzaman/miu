@@ -43,6 +43,21 @@ const FORMS = [
   `{"name":"wordpress_${HASH}","value":"${VALUE}"}`, `{\\"value\\":\\"${VALUE}\\",\\"name\\":\\"wordpress_${HASH}\\"}`, `{ name: 'xspeed_hub_session', value: '${VALUE}' }`,
   `Authorization: Bearer ${TOKEN}`, `-H "X-Token: ${TOKEN}"`, `-H 'X-Token: ${TOKEN}'`,
 ];
+test('a quote inside a nested value hides no tail, and long runs of backslashes stay fast', () => {
+  let v = { name: `wordpress_${HASH}`, value: `a"${TOKEN}`, path: '/' };
+  for (let depth = 0; depth < 4; depth++) {
+    const out = redact(JSON.stringify(v), []);
+    assert.doesNotMatch(out, new RegExp(TOKEN), `depth ${depth}`);
+    let back = JSON.parse(out); while (typeof back.in === 'string') back = JSON.parse(back.in);
+    assert.deepEqual([back.value, back.path], [MASK, '/'], `depth ${depth}`);
+    v = { in: JSON.stringify(v) };
+  }
+  assert.doesNotMatch(redact(`{"name":"wordpress_${HASH}","value":"${TOKEN}\\\\"}`, []), new RegExp(TOKEN), 'a value that ends in a backslash');
+  const long = '\\'.repeat(200_000), at = Date.now();
+  for (const t of [`wordpress_${HASH}=${long}`, `{${long}}`, `{"name":"wordpress_${HASH}","x":"${long}","value":"${long}"}`]) redact(t, []);
+  assert.ok(Date.now() - at < 2000, `${Date.now() - at} ms`);
+});
+
 const HIDDEN = new RegExp(`${TOKEN}|${SIG}`);
 test('a cookie or token in a label or a command, in either quote style, is in no row and no file, and every row parses', linux, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-redact-')), ev = path.join(dir, 'evidence');

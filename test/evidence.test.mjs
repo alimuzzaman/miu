@@ -90,12 +90,13 @@ test('the run folder\'s two accounts can both take ids, whichever came first', l
 
 test('a capture cut short by a full disk gives no id', linux, async () => {
   const dir = tmpRun();
-  const server = http.createServer((_, res) => res.end('x'.repeat(5000)));
+  const server = http.createServer((req, res) => res.end('x'.repeat(req.url === '/' ? 5000 : 5)));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   // Stands in for the full disk: every write past 1 KB of a file fails.
   const small = (...args) => run('bash', ['-c', 'trap "" XFSZ; ulimit -f 1; exec bash "$@"', 'x', path.join(ROOT, 'bin/qa-evidence'), ...args], { QA_EVIDENCE_DIR: path.join(dir, 'evidence'), QA_REDACT_FILE: '' });
+  const big = `http://127.0.0.1:${server.address().port}/`;
   try {
-    for (const args of [['run', 'big', '--', 'head', '-c', '5000', '/dev/zero'], ['http', 'big', `http://127.0.0.1:${server.address().port}/`]]) {
+    for (const args of [['run', 'big', '--', 'head', '-c', '5000', '/dev/zero'], ['http', 'big', big], ['http', 'big then small', big, '--next', '-sS', `${big}small`]]) {
       const r = await small(...args);
       assert.notEqual(r.code, 0, args[0]);
       assert.doesNotMatch(r.last, /^ev-\d+$/, args[0]);

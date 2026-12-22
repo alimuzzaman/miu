@@ -96,8 +96,9 @@ case "$cmd" in
     id=$(next_id) || exit 1; file="$id.http"
     curl -sS -D - --max-time 60 "$@" -o "$STAGE/$id.body" > "$STAGE/$file" 2>&1
     code=$?
-    # 23 is curl's "could not write what it received".
-    [ "$code" != 23 ] && touch "$STAGE/$id.body" || lost
+    # 23 is curl's "could not write what it received". With several requests
+    # (--next) curl exits with the last one's code, so its messages count too.
+    [ "$code" != 23 ] && ! grep -aq '^curl: (23)' "$STAGE/$file" && touch "$STAGE/$id.body" || lost
     { echo && echo "--- body (first 4000 bytes) ---" && head -c 4000 "$STAGE/$id.body"; } >> "$STAGE/$file" || lost
     publish "$file" "$id.body"
     status=$(head -n1 "$EVIDENCE_DIR/$file" | awk '{print $2}')
