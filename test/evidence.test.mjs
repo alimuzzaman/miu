@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import https from 'node:https';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadLedger } from '../lib/report.mjs';
 import { recordMcpEvidence } from '../lib/rules.mjs';
@@ -57,4 +58,40 @@ test('ids go on after rows carried from an earlier round', () => {
   const dir = tmpRun();
   fs.writeFileSync(path.join(dir, 'evidence/index.jsonl'), '{"id":"ev-p001","file":"a"}\n{"id":"ev-p002","file":"b"}\n');
   assert.equal(recordMcpEvidence(dir, { tool_name: 'mcp__rexenv__site_info', tool_input: {}, tool_response: 'x' }), 'ev-003');
+});
+
+// Two authorities, each with a certificate for 127.0.0.1: the QA one and a stranger's.
+function authority(dir, name) {
+  const f = (x) => path.join(dir, `${name}-${x}`), ssl = (...a) => execFileSync('openssl', a, { stdio: 'ignore' });
+  ssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2', '-subj', `/CN=${name}`, '-keyout', f('ca.key'), '-out', f('ca.pem'));
+  ssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-subj', '/CN=qa', '-keyout', f('key.pem'), '-out', f('csr.pem'));
+  fs.writeFileSync(f('ext'), 'subjectAltName=IP:127.0.0.1\n');
+  ssl('x509', '-req', '-days', '2', '-in', f('csr.pem'), '-CA', f('ca.pem'), '-CAkey', f('ca.key'), '-CAcreateserial', '-extfile', f('ext'), '-out', f('cert.pem'));
+  return { ca: f('ca.pem'), key: fs.readFileSync(f('key.pem')), cert: fs.readFileSync(f('cert.pem')) };
+}
+test('shot and clip open a site with the QA certificate and refuse any other bad one', { ...linux, timeout: 120000 }, async () => {
+  const dir = tmpRun();
+  const qa = authority(dir, 'qa'), other = authority(dir, 'other');
+  const servers = await Promise.all([qa, other].map((c) => new Promise((r) => {
+    const s = https.createServer(c, (_, res) => res.end('<h1>hello</h1>')); s.listen(0, '127.0.0.1', () => r(s));
+  })));
+  const port = (s) => s.address().port;
+  const steps = (name, url) => { const f = path.join(dir, `${name}.mjs`); fs.writeFileSync(f, `export default async ({ page }) => { await page.goto('${url}'); };`); return f; };
+  const env = { QA_CA_FILE: qa.ca };
+  const [good, bad] = servers.map((s) => `https://127.0.0.1:${port(s)}/`);
+  try {
+    const [shot, sandboxed, badShot, wrongName, clip, badClip] = await Promise.all([
+      evidence(dir, ['shot', 'qa', good], env),
+      evidence(dir, ['shot', 'qa in the agent sandbox', good], { ...env, QA_SANDBOXED: '1' }),
+      evidence(dir, ['shot', 'stranger', bad], env),
+      evidence(dir, ['shot', 'wrong name', good.replace('127.0.0.1', 'localhost')], env),
+      evidence(dir, ['clip', 'qa', steps('good', good)], env),
+      evidence(dir, ['clip', 'stranger', steps('bad', bad)], env),
+    ]);
+    for (const r of [shot, sandboxed, clip]) { assert.equal(r.code, 0, r.out + r.err); assert.match(r.last, /^ev-\d+$/); }
+    assert.match(badShot.out, /ERR_CERT_AUTHORITY_INVALID/);
+    assert.match(wrongName.out, /ERR_CERT_COMMON_NAME_INVALID/);
+    assert.match(badClip.out, /ERR_CERT_AUTHORITY_INVALID/);
+    for (const r of [badShot, wrongName]) { assert.notEqual(r.code, 0); assert.doesNotMatch(r.last, /^ev-\d+$/, 'no picture, no id'); }
+  } finally { servers.forEach((s) => s.close()); }
 });

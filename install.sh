@@ -78,7 +78,8 @@ export DEBIAN_FRONTEND=noninteractive
 say "Installing system packages"
 apt-get update -qq
 # iproute2 and systemd-resolved carry rexenv's .rex names; a minimal image can lack them.
-apt-get install -y -qq git curl ca-certificates gnupg acl jq unzip xz-utils xvfb xauth ffmpeg iproute2 systemd-resolved default-mysql-client-core \
+# libnss3-tools (certutil) lets the screenshot browser trust the QA sites (lib/qacert.mjs).
+apt-get install -y -qq git curl ca-certificates gnupg acl jq unzip xz-utils xvfb xauth ffmpeg iproute2 systemd-resolved default-mysql-client-core libnss3-tools \
   php-cli php-xml php-mbstring php-curl php-zip php-mysql php-gd php-intl composer >/dev/null
 if ! command -v gh >/dev/null; then
   install -d -m 0755 /etc/apt/keyrings
