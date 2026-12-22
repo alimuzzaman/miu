@@ -36,9 +36,9 @@ record() { # id kind label file exit extra_json
     }
     const row = { id, kind, label, file, exit: exit === "" ? null : Number(exit),
                   at: new Date().toISOString(), ...JSON.parse(extra || "{}") };
-    // The row is redacted before it is appended (a command line can hold a cookie).
-    import(process.env.QA_REDACT_LIB).then(({ redact, literalsFrom }) => {
-      fs.appendFileSync(process.env.LEDGER, redact(JSON.stringify(row), literalsFrom(process.env.QA_REDACT_FILE)) + "\n");
+    // The row is redacted before it is serialized (a command line can hold a cookie).
+    import(process.env.QA_REDACT_LIB).then(({ redactValues, literalsFrom }) => {
+      fs.appendFileSync(process.env.LEDGER, JSON.stringify(redactValues(row, literalsFrom(process.env.QA_REDACT_FILE))) + "\n");
     }).catch((e) => { console.error(`qa-evidence: the ledger row was not written: ${e.message}`); process.exit(4); });
   ' "$@"
 }
@@ -59,8 +59,15 @@ publish() { # publish <name>...: redact the staged files, then move each into ev
     echo "qa-evidence: could not redact the capture, so it is not kept; take it again" >&2
     exit 5
   fi
-  for f in "$@"; do mv -f "$STAGE/$f" "$EVIDENCE_DIR/$f" || exit 5; done
+  # A link, then the staged name goes: unlike mv, it never replaces a file.
+  for f in "$@"; do ln "$STAGE/$f" "$EVIDENCE_DIR/$f" && rm -f "$STAGE/$f" || exit 5; done
 }
+lost() { # the staged file is not whole: no evidence, no id
+  rm -f "$STAGE/$id".*
+  echo "qa-evidence: the capture was not saved whole (see the error above; a full disk does this), so it is not kept; take it again" >&2
+  exit 6
+}
+whole_json() { node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$1" 2>/dev/null || lost; }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
@@ -68,11 +75,13 @@ case "$cmd" in
     label="$1"; shift
     [[ "${1:-}" == "--" ]] && shift
     id=$(next_id) || exit 1; file="$id.log"
-    {
-      printf '$ %s\n' "$*"
+    code=
+    printf '$ %s\n' "$*" > "$STAGE/$file" && {
       "$@" 2>&1
-      echo "[exit $?]"
-    } > "$STAGE/$file"
+      code=$?
+      echo "[exit $code]"
+    } >> "$STAGE/$file"
+    tail -n1 "$STAGE/$file" | grep -aq "\[exit $code\]\$" || lost
     publish "$file"
     # The whole output is the evidence; the agent sees the start and the end,
     # because every line it reads is paid for again on every later turn.
@@ -80,7 +89,6 @@ case "$cmd" in
     if (( lines > 80 )); then
       head -n 25 "$EVIDENCE_DIR/$file"; echo "... ($((lines - 65)) lines cut; the full output is in evidence/$file) ..."; tail -n 40 "$EVIDENCE_DIR/$file"
     else cat "$EVIDENCE_DIR/$file"; fi
-    code=$(tail -n1 "$EVIDENCE_DIR/$file" | sed -E 's/\[exit ([0-9]+)\]/\1/')
     record "$id" cmd "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({cmd: process.argv.slice(1).join(" ")}))' "$@")" && echo "$id"
     ;;
   http)
@@ -88,8 +96,9 @@ case "$cmd" in
     id=$(next_id) || exit 1; file="$id.http"
     curl -sS -D - --max-time 60 "$@" -o "$STAGE/$id.body" > "$STAGE/$file" 2>&1
     code=$?
-    touch "$STAGE/$id.body"
-    { echo; echo "--- body (first 4000 bytes) ---"; head -c 4000 "$STAGE/$id.body"; } >> "$STAGE/$file"
+    # 23 is curl's "could not write what it received".
+    [ "$code" != 23 ] && touch "$STAGE/$id.body" || lost
+    { echo && echo "--- body (first 4000 bytes) ---" && head -c 4000 "$STAGE/$id.body"; } >> "$STAGE/$file" || lost
     publish "$file" "$id.body"
     status=$(head -n1 "$EVIDENCE_DIR/$file" | awk '{print $2}')
     cat "$EVIDENCE_DIR/$file"
@@ -107,6 +116,7 @@ case "$cmd" in
     id=$(next_id) || exit 1; file="$id.png"
     QA_MARKS="$marks_json" node "$HERE/../lib/shot.mjs" "$url" "$EVIDENCE_DIR/$file" "$size" "$auth" > "$STAGE/$id.console.json"
     code=$?
+    whole_json "$STAGE/$id.console.json"
     publish "$id.console.json"
     cat "$EVIDENCE_DIR/$id.console.json"
     record "$id" shot "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({url: process.argv[1], size: process.argv[2], console: process.argv[3], marks: JSON.parse(process.argv[4])}))' "$url" "$size" "$id.console.json" "$marks_json")" && echo "$id"
@@ -116,6 +126,7 @@ case "$cmd" in
     id=$(next_id) || exit 1; file="$id.gif"
     node "$HERE/../lib/clip.mjs" "$steps" "$EVIDENCE_DIR/$file" "$size" "$auth" > "$STAGE/$id.console.json"
     code=$?
+    whole_json "$STAGE/$id.console.json"
     publish "$id.console.json"
     cat "$EVIDENCE_DIR/$id.console.json"
     record "$id" clip "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({steps: require("path").basename(process.argv[1]), size: process.argv[2], console: process.argv[3]}))' "$steps" "$size" "$id.console.json")" && echo "$id"

@@ -41,6 +41,7 @@ URL=${MIU_URL:-http://127.0.0.1:4747/}
 export PATH="${MIU_NODE_BIN:-/opt/miu/node/bin}:$PATH"
 SHARED=(runs .cache .agent-codex)
 UNIT_DIR=${MIU_UNIT_DIR:-/etc/systemd/system}
+CERTUTIL=${MIU_CERTUTIL:-/usr/bin/certutil}
 REPO=$RELEASES/repo.git
 # Root owns every release and worker file; the tests run as someone else.
 OWN=(-o root -g root); [ -z "${MIU_RELEASE_TEST:-}" ] || OWN=()
@@ -409,6 +410,8 @@ case "$cmd" in
       opts=(); [ "$restart_it" = 1 ] || opts=(--no-restart)
       MIU_RELEASE_HANDOFF=1 exec "$LIB/miu-release" deploy "$sha" "${opts[@]}"
     fi
+    # The capture browser needs it to trust the QA sites (lib/qacert.mjs).
+    [ ! -f "$RELEASES/$sha/lib/qacert.mjs" ] || [ -x "$CERTUTIL" ] || die "$CERTUTIL is missing, and without it this release cannot take screenshots of the QA sites; nothing was switched. Install it first: apt-get install libnss3-tools"
     convert
     install -d -m 0755 "$DATA"
     for e in "${SHARED[@]}"; do [ -d "$DATA/$e" ] || ! id "$MIU_USER" >/dev/null 2>&1 || install -d -o "$MIU_USER" -g "$MIU_USER" -m 0750 "$DATA/$e"; done

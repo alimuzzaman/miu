@@ -92,6 +92,22 @@ test('a commit that does not link never becomes current', linux, () => {
   assert.ok(!fs.existsSync(path.join(s.root, 'releases', bad)));
 });
 
+test('a release whose capture browser needs certutil does not go live without it', linux, () => {
+  const s = server();
+  const one = s.commit('one');
+  assert.equal(s.run('deploy', one).status, 0);
+  fs.writeFileSync(path.join(s.src, 'lib/qacert.mjs'), 'export {};\n');
+  const two = s.commit('two');
+  s.env.MIU_CERTUTIL = path.join(s.bin, 'certutil');
+  const r = s.run('deploy', two);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /apt-get install libnss3-tools/);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), one, 'nothing was switched');
+  script(s.env.MIU_CERTUTIL, 'exit 0');
+  assert.equal(s.run('deploy', two).status, 0);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), two);
+});
+
 test('three releases stay, and so does one a process still runs from', linux, async () => {
   const s = server();
   const shas = [];

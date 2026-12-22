@@ -9,6 +9,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redact, redactFile, MASK } from '../lib/redact.mjs';
+import { recordMcpEvidence } from '../lib/rules.mjs';
 
 const EVIDENCE = fileURLToPath(new URL('../bin/qa-evidence', import.meta.url));
 const linux = { skip: process.platform === 'linux' ? false : 'needs bash and curl as on the QA server' };
@@ -32,6 +33,34 @@ test('redact masks session cookies by name and the run\'s literals, encoded or n
   assert.doesNotMatch(redact(`curl -b 'wordpress_logged_in_${HASH}=${VALUE}' url`, []), new RegExp(SIG));
   assert.equal(redact(`token ${TOKEN} and ${encodeURIComponent(`${TOKEN}|`)}`, [TOKEN]), `token ${MASK} and ${MASK}%7C`);
   assert.equal(redact('short', ['abc']), 'short', 'a short literal is never a mask');
+});
+
+// However a cookie or a token is quoted, in a label or in a command, its value
+// goes and the row still parses.
+const FORMS = [
+  `wordpress_sec_${HASH}=${VALUE}`, `wordpress_sec_${HASH}="${VALUE}"`, `wordpress_sec_${HASH}='${VALUE}'`,
+  `curl -H "Cookie: wordpress_logged_in_${HASH}=\\"${VALUE}\\"; a=1"`, `fetch(u, { headers: { cookie: '__Host-xspeed_admin_session="${VALUE}"' } })`,
+  `{"name":"wordpress_${HASH}","value":"${VALUE}"}`, `{\\"value\\":\\"${VALUE}\\",\\"name\\":\\"wordpress_${HASH}\\"}`, `{ name: 'xspeed_hub_session', value: '${VALUE}' }`,
+  `Authorization: Bearer ${TOKEN}`, `-H "X-Token: ${TOKEN}"`, `-H 'X-Token: ${TOKEN}'`,
+];
+const HIDDEN = new RegExp(`${TOKEN}|${SIG}`);
+test('a cookie or token in a label or a command, in either quote style, is in no row and no file, and every row parses', linux, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-redact-')), ev = path.join(dir, 'evidence');
+  fs.mkdirSync(path.join(dir, 'private'));
+  fs.writeFileSync(path.join(dir, 'private/redact.list'), `${TOKEN}\n`);
+  const env = { ...process.env, QA_EVIDENCE_DIR: ev, QA_REDACT_FILE: path.join(dir, 'private/redact.list') };
+  const all = await Promise.all(FORMS.map((f) => sh(['run', f, '--', 'echo', f], env)));
+  for (const r of all) { assert.equal(r.code, 0, r.out); assert.doesNotMatch(r.out, HIDDEN); }
+  for (const f of FORMS) recordMcpEvidence(dir, { tool_name: 'mcp__rexenv__site_wp_run', tool_input: { site_id: 's', args: ['eval', f] }, tool_response: [{ text: JSON.stringify({ succeeded: true, exitCode: 0, stdout: `${f}\n${JSON.stringify({ f })}\n` }) }] });
+  const lines = fs.readFileSync(path.join(ev, 'index.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(lines.length, 2 * FORMS.length);
+  for (const l of lines) { assert.doesNotMatch(l, HIDDEN); JSON.parse(l); }
+  for (const f of fs.readdirSync(ev).filter((x) => x.endsWith('.log'))) {
+    const text = fs.readFileSync(path.join(ev, f), 'utf8');
+    assert.doesNotMatch(text, HIDDEN, f);
+    // lib/baseline-proof.mjs reads a rexenv capture's two parts as JSON.
+    if (text.startsWith('$ rexenv')) { const at = text.indexOf('\n'); JSON.parse(text.slice('$ rexenv site_wp_run '.length, at)); JSON.parse(text.slice(at)); }
+  }
 });
 
 test('a file with a NUL or invalid UTF-8 is redacted byte for byte, every other byte kept', () => {
