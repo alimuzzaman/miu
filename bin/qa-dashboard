@@ -46,7 +46,10 @@ import { sweepCiComments } from '../lib/cicomment.mjs';
 import { sweepFastChecks } from '../lib/fastchecks.mjs';
 import { runSandboxCi, adoptSandboxCi, sweepMirrorCopies, drainCi, lockDirOf } from '../lib/sandboxci.mjs';
 import { ensureRepo, CACHE } from '../lib/worktrees.mjs';
-import { heldBy, allClaims, claimOf, standing, leftovers, drop, untilText, HOLD_MS, EVERYTHING } from '../lib/claims.mjs';
+import { heldBy, allClaims, claimOf, standing, leftovers, named, drop, untilText, HOLD_MS, EVERYTHING } from '../lib/claims.mjs';
+import { BOOT, isStill } from '../lib/procs.mjs';
+import { laneCache } from '../lib/lane.mjs';
+import { deleteRexScratch } from '../lib/rex-scratch.mjs';
 
 // A deployment may still carry the old Gmail OAuth secret. Keep it out of QA subprocesses.
 delete process.env.MIU_GMAIL_CLIENT_SECRET;
@@ -576,7 +579,8 @@ const pairMoved = (run, heads) => (run?.pairOthers ?? []).filter((o) => heads.ha
 // The queue survives a restart of this server.
 const QUEUE_FILE = path.join(RUNS, '.queue.json');
 const queue = readJson(QUEUE_FILE) ?? [];
-const saveQueue = () => { try { fs.writeFileSync(QUEUE_FILE, JSON.stringify(queue, null, 2)); } catch { /* runs dir missing */ } };
+// id: the request's own, for as long as it is asked for: in the line, in its run's folder (STARTED_FROM) and back.
+const saveQueue = () => { for (const q of queue) q.id ??= crypto.randomUUID(); try { fs.writeFileSync(QUEUE_FILE, JSON.stringify(queue, null, 2)); } catch { /* runs dir missing */ } };
 
 // ---- the queue's two switches: auto or manual, and paused (lib/queuectl.mjs)
 const queueState = () => { const c = getConfig(); return { mode: modeOf(c), paused: !!c.paused }; };
@@ -930,7 +934,8 @@ let pumping = false;
 // between the start and the wait still finds it (loadStarted).
 const STARTED_FROM = 'queue-entry.json';
 const startedFrom = new Map();
-function rememberStart(name, entry) {
+function rememberStart(name, asked) {
+  const entry = { id: crypto.randomUUID(), ...asked };
   startedFrom.set(name, entry);
   try { fs.writeFileSync(path.join(RUNS, name, STARTED_FROM), JSON.stringify(entry)); } catch (e) { console.error(`queue: could not keep ${name}'s entry: ${e.message}`); }
 }
@@ -941,6 +946,29 @@ function loadStarted() {
     const entry = readJson(path.join(RUNS, name, STARTED_FROM));
     if (entry?.repo && Number.isInteger(entry.pr)) startedFrom.set(name, entry);
   }
+  // Written to the one place before it left the other, so a dashboard that died
+  // in between left it in both: the run's folder decides, and it goes back from there.
+  const ids = new Set([...startedFrom.values()].map((e) => e.id).filter(Boolean));
+  for (const q of queue.filter((x) => ids.has(x.id))) queue.splice(queue.indexOf(q), 1);
+  saveQueue();
+  // A reboot ended these before they had a result.
+  for (const [name, entry] of startedFrom) {
+    const dir = path.join(RUNS, name), { boot } = runMeta(dir) ?? {};
+    if (!boot || boot === BOOT || ['verdict.json', 'waiting.json', 'conflict.json', 'cleanup.json'].some((f) => fs.existsSync(path.join(dir, f)))) continue;
+    backInLine(entry, 'was ended by a reboot');
+    forgetStart(name);
+  }
+}
+function forgetStart(name) {
+  startedFrom.delete(name);
+  fs.rmSync(path.join(RUNS, name, STARTED_FROM), { force: true });
+}
+// First in line again, twice at most, unless its pull request is in the line already.
+function backInLine(entry, why) {
+  const startTries = (entry.startTries ?? 0) + 1, again = startTries < 3;
+  if (queue.some((q) => q.repo === entry.repo && q.pr === entry.pr)) return;
+  if (again) { queue.unshift({ ...entry, startTries }); saveQueue(); }
+  console.error(`queue: the run of ${entry.repo}#${entry.pr} ${why}; ${again ? 'it is back in the line' : 'given up after 3 tries'}`);
 }
 loadStarted();
 const stackOf = (name) => stacks.list().find((s) => s.name === name && s.state !== 'removed') ?? null;
@@ -953,20 +981,13 @@ function reclaimWaited() {
     if (!began && Date.now() - (fs.statSync(path.join(dir, STARTED_FROM), { throwIfNoEntry: false })?.mtimeMs ?? 0) < 60 * 1000) continue;
     reclaim(entry, readJson(path.join(dir, 'waiting.json')), began);
     // Only now: a dashboard that dies in between does it again.
-    startedFrom.delete(name);
-    fs.rmSync(path.join(dir, STARTED_FROM), { force: true });
+    forgetStart(name);
   }
 }
 function reclaim(entry, waited, began) {
   const key = `${entry.repo}#${entry.pr}`;
-  // The dashboard died before the run's process began: the entry goes back, twice at most.
-  if (!began) {
-    if (queue.some((q) => q.repo === entry.repo && q.pr === entry.pr)) return;
-    const startTries = (entry.startTries ?? 0) + 1;
-    if (startTries < 3) { queue.unshift({ ...entry, startTries }); saveQueue(); }
-    console.error(`queue: the run of ${key} never began; ${startTries < 3 ? 'it is back in the line' : 'given up after 3 tries'}`);
-    return;
-  }
+  // The dashboard died before the run's process began.
+  if (!began) return backInLine(entry, 'never began');
   if (waited?.beside) {
     requeueBeside(queue, entry); saveQueue();
     console.error(`queue: ${key} is back in the line: ${waited.reasons?.[0]}`);
@@ -1011,8 +1032,10 @@ function memFreeGB() {
   return kb ? kb / 1024 / 1024 : Infinity;
 }
 const hubOnStacks = () => profileOf(roles().hub?.repo)?.stack?.kind === 'full';
-async function besideLive(q, lives) {
-  if (!lives.length && parallelOf(getConfig()) < 2) return null;
+async function besideLive(q, all) {
+  if (!all.length && parallelOf(getConfig()) < 2) return null;
+  // One that ended long ago and still works has only its lane left (lib/claims.mjs), which pump saw to.
+  const lives = all.filter((name) => { const c = claimOf(CLAIMS, name); return !(c && standing(c)?.names); });
   let keys = null;
   try { keys = [`${q.repo}#${q.pr}`, ...Object.values(await partnersOf(q.repo, q.pr)).map((x) => `${x.repo}#${x.number}`)]; } catch (e) { console.error('pair lookup:', e.message); }
   // A run whose pair nobody knows yet: what may run beside it is not known either.
@@ -1641,6 +1664,10 @@ function stopRun(name) {
   const dir = path.join(RUNS, name);
   const m = runMeta(dir);
   if (!m || !alive(m.pid)) return { error: 'That run is not going' };
+  if (m.boot !== BOOT || !runAlive(dir, m) || !isStill({ pid: m.pid, started: m.start, uid: process.getuid() })) {
+    console.error(`stop ${name}: process ${m.pid} is not surely this run, so it was not ended`);
+    return { error: `Not stopped: process ${m.pid} is not surely this run any more` };
+  }
   try { process.kill(-m.pid, 'SIGTERM'); } catch { try { process.kill(m.pid, 'SIGTERM'); } catch { /* gone */ } }
   cleanupRun(dir, 'stopped from the dashboard', { stopped: true });
   return { ok: true };
@@ -1678,13 +1705,14 @@ function settleClaims() {
     if (s?.live) continue;
     if (!s) {
       drop(c);
-      const left = leftovers(c.pid);
-      if (left.length || cleaning.has(c.run)) console.error(`queue: ${c.run} ended over ${HOLD_MS / 60000} minutes ago; its lane and pull requests are free again, although ${left.length ? `${left.length} process(es) of it still go on` : 'its clean-up has not finished'}`);
+      const { unsure } = leftovers(c);
+      if (unsure.length || cleaning.has(c.run)) console.error(`queue: ${c.run} ended over ${HOLD_MS / 60000} minutes ago; its lane and pull requests are free again, although ${unsure.length ? `these may be its own: ${named(unsure)}` : 'its clean-up has not finished'}`);
       waitsFor.delete(c.run);
       continue;
     }
-    if (waitsFor.get(c.run) !== s.why) console.error(`queue: ${c.run} ended, but ${s.why}; ${c.names.join(', ')} stay reserved until then, ${untilText(s.until)} at the latest`);
-    waitsFor.set(c.run, s.why);
+    const waits = `${s.why}; ${s.until ? `${c.names.join(', ')} stay reserved until then, ${untilText(s.until)} at the latest` : `only ${s.names.join(', ')} stays reserved, for as long as that goes on`}`;
+    if (waitsFor.get(c.run) !== waits) console.error(`queue: ${c.run} ended, but ${waits}`);
+    waitsFor.set(c.run, waits);
     if (c.cleanup && fs.existsSync(path.join(RUNS, c.run))) cleanupRun(path.join(RUNS, c.run), 'the run ended without finishing; cleaned up after it');
   }
 }
@@ -1705,34 +1733,36 @@ function cleanupRun(dir, why, { stopped = false } = {}) {
     cleaning.delete(name);
     waitsFor.delete(name);
     const c = claimOf(CLAIMS, name);
-    if (c) drop(c);
+    if (c && !leftovers(c).own.length) drop(c);
     pump();
   });
 }
 async function cleanUp(dir, name, note, stopped) {
-  const m = runMeta(dir) ?? {};
-  await endLeftovers(dir, name, m, note);
+  const m = runMeta(dir) ?? {}, before = claimOf(CLAIMS, name);
+  await endLeftovers(dir, name, before?.pid ?? m.pid, note);
   try {
     const left = dropSessions(dir, stackProvider);
     if (left.length) console.error('run clean-up: WordPress sessions expire within 4 hours on', left.join(', '));
   } catch (e) { console.error('run clean-up: private:', e.message); }
-  const claimed = claimOf(CLAIMS, name);
+  const claimed = claimOf(CLAIMS, name) ?? before;
+  // Whether it still holds its pull requests, so that no other run has them.
+  const holds = () => { const c = claimOf(CLAIMS, name); return !!(c && standing(c)?.until); };
   // A stopped run claims nothing: give the PR back the labels it had. Not one
   // that crashed with its verdict made: it may have posted already.
-  const before = m.githubApp || (!stopped && fs.existsSync(path.join(dir, 'verdict.json'))) ? null : readJson(path.join(dir, 'labels-before.json'));
+  const labels = m.githubApp || (!stopped && fs.existsSync(path.join(dir, 'verdict.json'))) ? null : readJson(path.join(dir, 'labels-before.json'));
   // A paired run put "Test Ongoing" on every PR of the pair.
-  const back = before?.members ?? (before?.labels ? [before] : []);
+  const back = labels?.members ?? (labels?.labels ? [labels] : []);
   if (back.length) {
     const { setLabels, LABELS } = await import('../lib/publish.mjs');
     await withAppToken(async () => {
       for (const b of back) {
-        // While the claim stands no other run has this PR. Without it, one may have put its own labels on.
-        if (!claimOf(CLAIMS, name) && testedSince(name, m, `${b.repo}#${b.pr}`)) { note(`labels ${b.repo}#${b.pr}: left alone, a newer run has it`); continue; }
+        // One that has it now may have put its own labels on.
+        if (!holds() && testedSince(name, m, `${b.repo}#${b.pr}`)) { note(`labels ${b.repo}#${b.pr}: left alone, a newer run has it`); continue; }
         try { await setLabels(b.repo, b.pr, { add: b.labels.filter((l) => l !== LABELS.ongoing), remove: [LABELS.ongoing] }); note(`labels ${b.repo}#${b.pr}: put back ${b.labels.join(', ') || 'none'}`); } catch (e) { console.error('labels after stop:', e.message); }
       }
     });
   }
-  await deleteScratch(claimed?.sites, m.pr ?? readJson(path.join(dir, 'context/pr.json'))?.number, name, note).catch((e) => console.error('rexenv clean-up after stop:', e.message));
+  await deleteScratch(claimed, m.pr ?? readJson(path.join(dir, 'context/pr.json'))?.number, name, note).catch((e) => console.error('rexenv clean-up after stop:', e.message));
   await new Promise((resolve) => {
     const hub = spawn(path.join(ROOT, 'env/hub/env.sh'), ['down'], { env: { ...process.env, QA_RUN_DIR: dir }, stdio: 'ignore', detached: true });
     hub.on('error', resolve);
@@ -1742,22 +1772,32 @@ async function cleanUp(dir, name, note, stopped) {
   });
 }
 // The agent can outlive its run, and nobody reads what it does then: end it, so
-// that nothing works on the sites the next run gets. Waits until it is gone, as
-// long as the claim stands (a run without one: a minute).
-async function endLeftovers(dir, name, m, note) {
-  const from = Date.now(), had = claimOf(CLAIMS, name);
-  const pid = had?.pid ?? m.pid;
-  for (let sent = null; pid && (runAlive(dir, { pid }) || leftovers(pid).length); await new Promise((r) => setTimeout(r, 500))) {
-    if (had ? !claimOf(CLAIMS, name) : Date.now() - from > 60 * 1000) return;
-    const signal = Date.now() - from < 10 * 1000 ? 'SIGTERM' : 'SIGKILL';
-    if (sent === signal) continue;
-    sent = signal;
-    const left = leftovers(pid);
-    if (!left.length) continue;
-    note(`ending what the run left going: ${left.map((p) => `${p.name} ${p.pid}`).join(', ')} (${signal})`);
-    for (const p of left) { try { process.kill(p.pid, signal); } catch { /* gone, or the agent account's */ } }
-    if (AGENT_USER) { const [cmd, args] = asAgent('kill', ['-s', signal.slice(3), ...left.map((p) => String(p.pid))]); spawnSync(cmd, args, { stdio: 'ignore', timeout: 10000 }); }
+// that nothing works on the sites the next run gets. Waits until all of it is
+// gone. What is not surely the run's (lib/claims.mjs leftovers) is never ended,
+// only waited for while the claim stands.
+async function endLeftovers(dir, name, pid, note) {
+  const from = Date.now(), said = new Set();
+  const say = (text) => { if (!said.has(text)) note(text); said.add(text); };
+  for (let asked = false; ;) {
+    const c = claimOf(CLAIMS, name), took = Date.now() - from;
+    const { own, unsure } = c ? leftovers(c) : { own: [], unsure: [] };
+    if (!own.length && !unsure.length && !(pid && runAlive(dir, { pid }) && (c || took < 60 * 1000))) return;
+    if (unsure.length) say(`left alone, not surely this run's: ${named(unsure)}`);
+    const signal = took < 10 * 1000 ? 'SIGTERM' : 'SIGKILL';
+    if (own.length && !(asked && signal === 'SIGTERM')) {
+      asked = true;
+      say(`ending what the run left going: ${named(own)} (${signal})`);
+      for (const p of own) endProcess(p, signal);
+    }
+    await new Promise((r) => setTimeout(r, Math.min(30 * 1000, Math.max(500, took / 10))));
   }
+}
+const agentUid = AGENT_USER ? Number(spawnSync('id', ['-u', AGENT_USER], { encoding: 'utf8' }).stdout || NaN) : null;
+// Only that very process, and only as Miu or the agent account. Another user's (sudo) ends with its child.
+function endProcess(p, signal) {
+  if (!isStill(p)) return;
+  if (p.uid === process.getuid()) { try { process.kill(p.pid, signal); } catch { /* gone */ } }
+  else if (p.uid === agentUid) { const [cmd, args] = asAgent('kill', ['-s', signal.slice(3), String(p.pid)]); spawnSync(cmd, args, { stdio: 'ignore', timeout: 10000 }); }
 }
 // Whether a run that started after this one tests a pull request.
 function testedSince(name, m, key) {
@@ -1765,19 +1805,24 @@ function testedSince(name, m, key) {
   return liveRuns({ waiting: true }).some((n) => n !== name && has(n))
     || fs.readdirSync(RUNS).some((n) => n !== name && (runMeta(path.join(RUNS, n))?.started ?? '') > (m.started ?? '') && has(n));
 }
-// The scratch sites a run made, by the ids kept with its claim. A run without
-// that record: those the agent names qa<pr>..., unless a test going on now has
-// a pull request of that number too (in another repo, say).
-async function deleteScratch(made, pr, name, note) {
-  if (made ? !made.length : !pr) return;
-  const shared = () => liveRuns({ waiting: true }).some((n) => n !== name && (n === UNNAMED || runKeys(n).some((k) => k.endsWith(`#${pr}`))));
-  const own = (site) => (made ? made.some((x) => x.id === site.id && x.domain === site.domain)
-    : new RegExp(`^qa${pr}(?!\\d)[a-z0-9-]*\\.scratch\\.`).test(site.domain) && !allClaims(CLAIMS).some((c) => c.sites?.some((x) => x.id === site.id)));
+// The scratch sites a run made, by the ids kept with its claim, with the checks
+// of its own clean-up (lib/rex-scratch.mjs). One that only looks like the run's
+// (the agent names them qa<pr>...) stays, and the log says so.
+async function deleteScratch(claimed, pr, name, note) {
+  const made = claimed?.sites ?? [];
+  const cache = laneCache(CACHE, claimed?.names.find((n) => n.startsWith('lane:'))?.slice(5) ?? '');
+  const bare = path.join(cache, 'repos');
+  const copies = fs.existsSync(bare) ? fs.readdirSync(bare).filter((f) => f.endsWith('.git')).map((f) => path.join(bare, f)) : [];
   await withRex(async (rex) => {
     const listed = await rex.call('list_sites');
-    for (const site of Array.isArray(listed) ? listed : (listed.sites ?? [])) {
-      if (!own(site) || (!made && shared())) continue;
-      await rex.call('scratch_delete_site', { site_id: site.id }).then(() => note(`rexenv: deleted ${site.domain}`)).catch((e) => note(`rexenv: could not delete ${site.domain}: ${e.message}`));
+    for (const { id, domain } of Array.isArray(listed) ? listed : (listed.sites ?? [])) {
+      if (!made.some((x) => x.id === id && x.domain === domain)) {
+        if (pr && new RegExp(`^qa${pr}(?!\\d)[a-z0-9-]*\\.scratch\\.`).test(domain)) note(`rexenv: left ${domain}, which is not recorded as this run's`);
+        continue;
+      }
+      const retained = path.join(cache, 'retained-scratch', name, id);
+      try { await deleteRexScratch(rex, { id, domain }, copies, retained); note(`rexenv: deleted ${domain}`); } catch (e) { note(`rexenv: could not delete ${domain}: ${e.message}`); }
+      if (fs.existsSync(retained)) note(`rexenv: retained worktrees in ${retained}`);
     }
   });
 }

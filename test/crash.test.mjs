@@ -65,10 +65,16 @@ while :; do sleep 0.2; done
     GIT_CONFIG_GLOBAL: path.join(tmp, 'gitconfig'), QA_CACHE_DIR: cache, QA_CODEX_BIN: path.join(tmp, 'codex'), QA_REX_BIN: path.join(ROOT, 'test/fixtures/fake-rex.mjs'), FAKE_GITHUB: tmp, FAKE_REX: tmp, NODE_OPTIONS: `--import=file://${FAKE}` };
   for (const k of ['QA_LANE', 'NODE_TEST_CONTEXT']) delete env[k];
   const kids = [];
+  const claimFile = (run) => path.join(claims, fs.readdirSync(claims).find((f) => f.startsWith(`${run}.`) && f.endsWith('.json')));
   const s = { tmp, runs, claims, cache, env, log: '', dash: null,
+    change(run, fn) { const f = claimFile(run); put(f, fn(readJson(f))); },
+    // Its run was first seen gone 16 minutes ago.
+    age(run) { const f = `${claimFile(run)}.ended`, t = new Date(Date.now() - 16 * 60 * 1000); put(f, ''); fs.utimesSync(f, t, t); },
+    note: (run) => read(path.join(runs, run, 'run.log')),
     async start() {
       const child = s.dash = spawn(process.execPath, [path.join(ROOT, 'bin/qa-dashboard'), '--port', String(await freePort()), '--runs', runs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
       kids.push(child);
+      s.port = Number(child.spawnargs[child.spawnargs.indexOf('--port') + 1]);
       for (const o of [child.stdout, child.stderr]) o.on('data', (d) => { s.log += d; });
       const from = s.log.length;
       await until(() => `dashboard: ${s.log}`, () => /listening on/.test(s.log.slice(from)));
@@ -80,18 +86,23 @@ while :; do sleep 0.2; done
       c.on('close', (code) => resolve({ code, out }));
     }),
     // A process that looks like a run of this folder; it holds what a run holds and starts a child that outlives it.
-    worker(name, names, { sites = [], cleanup = true, at = path.join(runs, name) } = {}) {
+    // check: also a fast check, in a process group of its own.
+    worker(name, names, { sites = [], cleanup = true, check = false } = {}) {
       put(path.join(tmp, 'qa-run.mjs'), `import { spawn } from 'node:child_process';
         const { claim } = await import(${JSON.stringify(path.join(ROOT, 'lib/claims.mjs'))});
-        const [dir, names, sites, cleanup] = process.argv.slice(2);
-        if (names !== '[]') { const c = claim(${JSON.stringify(claims)}, dir.split('/').pop(), JSON.parse(names), { cleanup: cleanup === 'true' }); if (!c.release) { console.log(JSON.stringify(c)); process.exit(); } for (const x of JSON.parse(sites)) c.made?.(x); }
+        const { runFastCommand } = await import(${JSON.stringify(path.join(ROOT, 'lib/fastchecks.mjs'))});
+        const [dir, names, sites, cleanup, check] = process.argv.slice(2);
+        let started;
+        if (names !== '[]') { const c = claim(${JSON.stringify(claims)}, dir.split('/').pop(), JSON.parse(names), { cleanup: cleanup === 'true' }); if (!c.release) { console.log(JSON.stringify(c)); process.exit(); } for (const x of JSON.parse(sites)) c.made?.(x); started = c.started; }
         const kid = spawn('sleep', ['300'], { stdio: 'ignore' });
-        console.log(kid.pid);
+        if (check === 'true') runFastCommand({ cmd: 'echo $$ > "$0.check"; exec sleep 300'.replace('$0', dir) }, '/', process.env, started);
+        // Seen alive since the child began (lib/claims.mjs beat).
+        setTimeout(() => console.log(kid.pid), names === '[]' ? 0 : 6000);
         setInterval(() => {}, 1000);`);
-      const child = spawn(process.execPath, [path.join(tmp, 'qa-run.mjs'), path.join(runs, name), JSON.stringify(names), JSON.stringify(sites), String(cleanup)], { env: { ...env, NODE_OPTIONS: '' }, detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
+      const child = spawn(process.execPath, [path.join(tmp, 'qa-run.mjs'), path.join(runs, name), JSON.stringify(names), JSON.stringify(sites), String(cleanup), String(check)], { env: { ...env, NODE_OPTIONS: '' }, detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
       kids.push(child);
       return new Promise((resolve) => child.stdout.once('data', (d) => { const v = JSON.parse(String(d)); resolve(typeof v === 'number' ? { child, kid: v } : v); }))
-        .then((w) => { if (w.child) put(path.join(at, 'qa-run.json'), { pid: child.pid, repo: 'acme/free', pr: 12, started: new Date().toISOString() }); return w; });
+        .then((w) => { if (w.child) put(path.join(runs, name, 'qa-run.json'), { pid: child.pid, repo: 'acme/free', pr: 12, started: new Date().toISOString() }); return w; });
     },
     agents: () => read(path.join(tmp, 'agents')).split('\n').filter(Boolean).map(Number),
     names: () => fs.readdirSync(runs).filter((n) => !n.startsWith('.')).sort(),
@@ -116,6 +127,7 @@ test('a killed run keeps its lane and pull requests while its agent works; then 
     const first = await until(() => s.log, () => s.agents()[0]);
     const run = s.names()[0], pid = readJson(path.join(s.runs, run, 'qa-run.json')).pid;
     assert.deepEqual(readJson(path.join(s.tmp, 'labels.json'))['acme/free#1'], ['mine', 'Test Ongoing']);
+    await new Promise((r) => setTimeout(r, 6000)); // seen alive since its agent began (lib/claims.mjs beat)
     process.kill(pid, 'SIGKILL');
     await until('the run is gone', () => !alive(pid));
     assert.ok(alive(first), 'its agent goes on without it');
@@ -135,9 +147,8 @@ test('a killed run keeps its lane and pull requests while its agent works; then 
   } finally { await s.end(); }
 });
 
-test('a claim says what a dead run left, waits for it, and never longer than its limit', { timeout: 60000 }, async () => {
+test('a claim says what a dead run left, waits for it, and for its clean-up never longer than its limit', { timeout: 120000 }, async () => {
   const s = server();
-  const age = () => { const f = path.join(s.claims, fs.readdirSync(s.claims).find((x) => x.endsWith('.ended'))); const t = new Date(Date.now() - 16 * 60 * 1000); fs.utimesSync(f, t, t); };
   try {
     const a = await s.worker('a', ['lane:', 'hub']);
     assert.deepEqual(await s.worker('b', ['lane:2', 'hub']), { taken: 'hub', by: 'a' });
@@ -152,7 +163,7 @@ test('a claim says what a dead run left, waits for it, and never longer than its
     const c = await s.worker('c', ['lane:2']);
     assert.ok(c.child, 'what it does not hold is free');
     await die(c);
-    age();
+    s.age('a');
     b = await s.worker('b', ['lane:', 'hub']);
     assert.ok(b.child, 'nobody cleaned up in 15 minutes: it no longer blocks');
     assert.ok(!fs.readdirSync(s.claims).some((f) => f.startsWith('a.')));
@@ -167,48 +178,165 @@ test('a claim says what a dead run left, waits for it, and never longer than its
   } finally { await s.end(); }
 });
 
-test('the clean-up deletes the sites a run made and no other; it does not start over what a restart cut short', { timeout: 120000 }, async () => {
+test('past the limit a dead run keeps its lane, and nothing else, while its fast check goes on; the clean-up ends that', { timeout: 120000 }, async () => {
   const s = server();
-  const site = (id, domain) => ({ id, domain: `${domain}.scratch.rex` });
+  try {
+    const a = await s.worker('a', ['lane:', 'pr:acme/free#1', 'hub', '*'], { check: true });
+    const check = Number(read(path.join(s.runs, 'a.check')));
+    fs.rmSync(path.join(s.runs, 'a.check'));
+    await die(a); process.kill(a.kid, 'SIGKILL');
+    assert.ok(alive(check), 'it does not end with its run');
+    const early = await s.worker('b', ['lane:2', 'hub']);
+    assert.match(early.why, new RegExp(`what it started still works \\(sleep ${check}\\)`));
+    s.age('a');
+    const b = await s.worker('b', ['lane:2', 'pr:acme/free#1', 'hub']);
+    assert.ok(b.child, 'its pull request and the Hub are free');
+    await die(b); process.kill(b.kid, 'SIGKILL');
+    fs.rmSync(path.join(s.runs, 'b'), { recursive: true });
+    const c = await s.worker('c', ['lane:']);
+    assert.deepEqual([c.taken, c.by, c.until], ['lane:', 'a', null]);
+    await s.start();
+    await until(() => `the check has ended: ${s.log}`, () => !alive(check));
+    await until('the lane is free', () => !fs.readdirSync(s.claims).some((f) => f.startsWith('a.')));
+    assert.match(s.log, new RegExp(`a ended, but what it started still works \\(sleep ${check}\\); only lane: stays reserved, for as long as that goes on`));
+  } finally { await s.end(); }
+});
+
+test('the clean-up signals nothing it cannot tell is the run\'s: another boot, a reused pid', { timeout: 180000 }, async () => {
+  for (const boot of [true, false]) {
+    const s = server();
+    try {
+      const w = await s.worker('x', ['lane:']);
+      await die(w);
+      // What still runs under the old number began after the run was last seen: in another boot, or after a pid was reused.
+      s.change('x', (c) => (boot ? { ...c, boot: 'the one before' } : { ...c, procs: c.procs?.map((p) => ({ ...p, seen: 1 })) }));
+      await s.start();
+      if (boot) await until(() => `cleaned up: ${s.log}`, () => !fs.readdirSync(s.claims).length);
+      else {
+        await until(() => `said so: ${s.log}`, () => s.note('x').includes(`left alone, not surely this run's: sleep ${w.kid}`));
+        await new Promise((r) => setTimeout(r, 13000)); // past the SIGKILL
+        assert.equal(fs.readdirSync(s.claims).filter((f) => f.endsWith('.json')).length, 1, 'its lane waits');
+        s.age('x');
+        await until(() => `free again: ${s.log}`, () => !fs.readdirSync(s.claims).length);
+        await until(() => `said so: ${s.log}`, () => /these may be its own: sleep \d+/.test(s.log), 10);
+      }
+      assert.ok(alive(w.kid), boot ? 'another boot' : 'a reused pid');
+      process.kill(w.kid, 'SIGKILL');
+    } finally { await s.end(); }
+  }
+});
+
+test('Stop ends the run itself, and not another process that has its pid', { timeout: 60000 }, async () => {
+  const s = server();
+  try {
+    const { BOOT, startOf } = await import('../lib/procs.mjs');
+    const w = await s.worker('x', ['lane:']);
+    const file = path.join(s.runs, 'x/qa-run.json'), meta = { ...readJson(file), boot: BOOT, start: startOf(w.child.pid) };
+    await s.start();
+    for (const other of [{ boot: 'the one before' }, { start: meta.start - 1 }]) {
+      put(file, { ...meta, ...other });
+      const r = await s.cli('stop', 'x');
+      assert.equal(r.code, 1);
+      assert.match(r.out, /is not surely this run/);
+      assert.ok(alive(w.child.pid));
+    }
+    put(file, meta);
+    const gone = new Promise((r) => w.child.on('exit', r));
+    assert.equal((await s.cli('stop', 'x')).code, 0);
+    await gone;
+  } finally { await s.end(); }
+});
+
+test('the clean-up deletes the sites a run made, with the checks of its own clean-up, and no other', { timeout: 120000 }, async () => {
+  const s = server();
+  const site = (id, name) => { const domain = `${name}.scratch.rex`, at = path.join(s.tmp, 'sites', domain); fs.mkdirSync(at, { recursive: true }); return { id, domain, path: at }; };
   const left = () => readJson(path.join(s.tmp, 'sites.json')).map((x) => x.id);
   try {
-    const mine = site('s1', 'qa12-a');
-    put(path.join(s.tmp, 'sites.json'), [mine, site('s2', 'qa123-b'), site('s3', 'qa12-other-repo')]);
-    const w = await s.worker('free-12-x', ['lane:', 'pr:acme/free#12'], { sites: [mine] });
+    const mine = site('s1', 'qa12-a'), kept = site('s4', 'qa12-tree'), mounted = site('s5', 'qa12-mount');
+    const bare = path.join(s.cache, 'repos/free.git'), tree = path.join(kept.path, 'wp-content/plugins/free');
+    for (const args of [['clone', '-q', '--bare', path.join(s.tmp, 'work'), bare], ['-C', bare, 'worktree', 'add', '-q', '--detach', tree]]) assert.equal(spawnSync('git', args).status, 0);
+    put(path.join(tree, 'unsaved.txt'), 'keep this');
+    put(path.join(s.tmp, 'mountinfo'), `1 1 0:1 / ${mounted.path}/src rw - ext4 x rw\n`);
+    put(path.join(s.tmp, 'sites.json'), [mine, site('s2', 'qa123-b'), site('s3', 'qa12-other-repo'), kept, mounted]);
+    const w = await s.worker('free-12-x', ['lane:', 'pr:acme/free#12'], { sites: [mine, kept, mounted] });
     put(path.join(s.runs, 'free-12-x/context/pr.json'), { number: 12, url: 'https://github.com/acme/free/pull/12' });
     put(path.join(s.runs, 'free-12-x/labels-before.json'), { repo: 'acme/free', pr: 12, labels: ['mine'], members: [{ repo: 'acme/free', pr: 12, labels: ['mine'] }] });
     await die(w); process.kill(w.kid, 'SIGKILL');
     // The dashboard before this one began the clean-up and died in it.
     put(path.join(s.runs, 'free-12-x/cleanup.json'), { at: new Date().toISOString(), why: 'x' });
     await s.start();
-    await until(() => `cleaned up: ${s.log}`, () => !left().includes('s1'));
-    await until('the claim goes', () => !fs.readdirSync(s.claims).length);
-    assert.deepEqual(left(), ['s2', 's3']);
+    await until(() => `cleaned up: ${s.log}`, () => !fs.readdirSync(s.claims).length);
+    const log = s.note('free-12-x');
+    assert.deepEqual(left(), process.platform === 'linux' ? ['s2', 's3', 's5'] : ['s2', 's3'], log);
+    if (process.platform === 'linux') assert.match(log, /could not delete qa12-mount\.scratch\.rex: Scratch docroot has a filesystem mount/);
+    assert.match(log, /left qa12-other-repo\.scratch\.rex, which is not recorded as this run's/);
+    assert.doesNotMatch(log, /qa123/);
+    const saved = path.join(s.cache, 'retained-scratch/free-12-x/s4');
+    assert.equal(read(path.join(saved, fs.readdirSync(saved)[0], 'free/unsaved.txt')), 'keep this');
     assert.deepEqual(readJson(path.join(s.tmp, 'labels.json'))['acme/free#12'], ['mine']);
   } finally { await s.end(); }
 });
 
-test('a run from before sites were recorded: its exact number only, and none once a live run may own them', { timeout: 120000 }, async () => {
-  for (const taken of [false, true]) {
-    const s = server();
-    const left = () => readJson(path.join(s.tmp, 'sites.json'))?.map((x) => x.id);
-    try {
-      put(path.join(s.tmp, 'sites.json'), [{ id: 's1', domain: 'qa12-a.scratch.rex' }, { id: 's2', domain: 'qa123-b.scratch.rex' }]);
-      put(path.join(s.runs, 'free-12-old/qa-run.json'), { pid: 0, repo: 'acme/free', pr: 12, started: new Date().toISOString() });
-      put(path.join(s.runs, 'free-12-old/context/pr.json'), { number: 12, url: 'https://github.com/acme/free/pull/12' });
-      if (taken) {
-        // Number 12 of another repo, whose run shows up while the sites are being listed.
-        const at = path.join(s.tmp, 'pro-12-live');
-        await s.worker('pro-12-live', [], { at });
-        put(path.join(at, 'qa-run.json'), { ...readJson(path.join(at, 'qa-run.json')), repo: 'acme/pro' });
-        put(path.join(s.tmp, 'during.json'), { from: at, to: path.join(s.runs, 'pro-12-live') });
-      }
-      await s.start();
-      await until(() => `swept: ${s.log}`, () => (taken ? !fs.existsSync(path.join(s.tmp, 'during.json')) : !left()?.includes('s1')));
-      await new Promise((r) => setTimeout(r, 1500));
-      assert.deepEqual(left(), taken ? ['s1', 's2'] : ['s2']);
-    } finally { await s.end(); }
-  }
+test('a run without recorded sites: nothing is deleted, and its log says what was left', { timeout: 120000 }, async () => {
+  const s = server();
+  try {
+    const sites = [{ id: 's1', domain: 'qa12-a.scratch.rex' }, { id: 's2', domain: 'qa123-b.scratch.rex' }];
+    put(path.join(s.tmp, 'sites.json'), sites);
+    put(path.join(s.runs, 'free-12-old/qa-run.json'), { pid: 0, repo: 'acme/free', pr: 12, started: new Date().toISOString() });
+    put(path.join(s.runs, 'free-12-old/context/pr.json'), { number: 12, url: 'https://github.com/acme/free/pull/12' });
+    await s.start();
+    await until(() => `swept: ${s.log}`, () => s.note('free-12-old').includes('rexenv: left qa12-a.scratch.rex') || readJson(path.join(s.tmp, 'sites.json')).length < 2);
+    assert.deepEqual(readJson(path.join(s.tmp, 'sites.json')), sites);
+    assert.doesNotMatch(s.note('free-12-old'), /qa123/);
+  } finally { await s.end(); }
+});
+
+test('a request that was saved in the line and in its run\'s folder starts once', { timeout: 180000 }, async () => {
+  const s = server();
+  try {
+    put(path.join(s.tmp, 'agent-ends'), '');
+    await s.start();
+    // Killed after the run's folder has the request and before the line is saved without it.
+    put(path.join(s.tmp, 'die.json'), { file: '.queue.json', after: 'queue-entry.json' });
+    const gone = new Promise((r) => s.dash.on('exit', r));
+    s.cli('start', 'acme/free#1');
+    await gone;
+    const first = s.names()[0], entry = readJson(path.join(s.runs, first, 'queue-entry.json'));
+    assert.deepEqual(readJson(path.join(s.runs, '.queue.json')).map((q) => q.pr), [entry.pr], 'it is in both');
+    const f = path.join(s.runs, first, 'queue-entry.json'), t = new Date(Date.now() - 30000);
+    fs.utimesSync(f, t, t);
+    await s.start();
+    await until(() => `an agent: ${s.log}`, () => s.agents().length, 90);
+    await new Promise((r) => setTimeout(r, 60000));
+    assert.equal(s.names().filter((n) => fs.existsSync(path.join(s.runs, n, 'qa-run.json'))).length, 1, s.log);
+    assert.deepEqual(readJson(path.join(s.runs, '.queue.json')), []);
+  } finally { await s.end(); }
+});
+
+test('a request whose run a reboot ended goes back in line once', { timeout: 180000 }, async () => {
+  const s = server();
+  try {
+    await s.start();
+    await s.cli('start', 'acme/free#1');
+    const agent = await until(() => `an agent: ${s.log}`, () => s.agents()[0]);
+    const first = s.names()[0], file = path.join(s.runs, first, 'qa-run.json');
+    // The power goes, and the server comes back.
+    await s.kill();
+    for (const p of [readJson(file).pid, agent]) process.kill(p, 'SIGKILL');
+    put(file, { ...readJson(file), boot: 'the one before' });
+    s.change(first, (c) => ({ ...c, boot: 'the one before' }));
+    put(path.join(s.tmp, 'agent-ends'), '');
+    await s.start();
+    await until(() => `a second run: ${s.log}`, () => s.agents()[1], 90);
+    assert.match(s.log, /the run of acme\/free#1 was ended by a reboot; it is back in the line/);
+    // Restarted once more in the same boot: nothing starts again.
+    await until('the second run is over', () => !fs.readdirSync(s.claims).length);
+    await s.kill();
+    await s.start();
+    await new Promise((r) => setTimeout(r, 35000));
+    assert.equal(s.names().length, 2, s.log);
+    assert.deepEqual(readJson(path.join(s.runs, '.queue.json')), []);
+  } finally { await s.end(); }
 });
 
 test('a start is never lost when the dashboard dies between the line and the run', { timeout: 180000 }, async () => {

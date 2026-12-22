@@ -47,6 +47,7 @@ import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts,
 import { buildRuntimeAssets, hasRuntimeBuild, verifyRuntimeAssets } from '../lib/runtime-assets.mjs';
 import { LANE, qasiteShim } from '../lib/lane.mjs';
 import { claim, untilText, EVERYTHING } from '../lib/claims.mjs';
+import { BOOT, startOf } from '../lib/procs.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -80,7 +81,7 @@ fs.mkdirSync(ctx, { recursive: true });
 let model = opt('--model', process.env.QA_MODEL ?? 'claude-opus-5-5');
 // The label names from Settings, by role (lib/labels.mjs); a bad value keeps the defaults.
 try { setLabelNames(JSON.parse(opt('--labels', 'null'))); } catch { /* defaults */ }
-fs.writeFileSync(path.join(runDir, 'qa-run.json'), JSON.stringify({ pid: process.pid, model, repo, pr, started: new Date().toISOString(), ...(LANE ? { lane: LANE } : {}), ...(noLabels ? { githubApp: appSlug } : {}) }));
+fs.writeFileSync(path.join(runDir, 'qa-run.json'), JSON.stringify({ pid: process.pid, boot: BOOT, start: startOf(process.pid), model, repo, pr, started: new Date().toISOString(), ...(LANE ? { lane: LANE } : {}), ...(noLabels ? { githubApp: appSlug } : {}) }));
 const profile = profileOf(repo);
 if (!profile) { console.error(`No test profile for ${repo}: add one to the profiles folder (see docs/profiles.md).`); process.exit(2); }
 // The project's own notes and live hosts, appended to the agent's instructions.
@@ -154,7 +155,7 @@ let held;
     [`lane:${LANE}`, `pr:${selfKey}`, ...pairList.map((p) => `pr:${keyOf(p)}`), ...(usesHub ? ['hub'] : []), ...(pairRead ? [] : [EVERYTHING])],
     { cleanup: fs.existsSync(path.join(path.dirname(runDir), '.inbox')) }); // a dashboard's runs folder
   if (!held.release) {
-    const what = `${held.by} ${held.why ? 'ended, but still holds' : 'is using'} ${held.taken === 'hub' ? 'the Hub base stack' : held.taken === EVERYTHING ? 'the server, and the pair of one of the two is unknown' : held.taken.replace(/^pr:/, '').replace(/^lane:.*/, 'this lane')}${held.why ? `: ${held.why}, until ${untilText(held.until)} at the latest` : ''}`;
+    const what = `${held.by} ${held.why ? 'ended, but still holds' : 'is using'} ${held.taken === 'hub' ? 'the Hub base stack' : held.taken === EVERYTHING ? 'the server, and the pair of one of the two is unknown' : held.taken.replace(/^pr:/, '').replace(/^lane:.*/, 'this lane')}${held.why ? `: ${held.why}${held.until ? `, until ${untilText(held.until)} at the latest` : ''}` : ''}`;
     fs.writeFileSync(path.join(runDir, 'waiting.json'), JSON.stringify({ at: new Date().toISOString(), reasons: [what], beside: held.by }, null, 2));
     log(`waiting: ${what}`);
     process.exit(0);
@@ -162,6 +163,8 @@ let held;
   // Not after an error: the agent may still be working (lib/claims.mjs).
   process.on('exit', (code) => { if (!code) held.release(); });
 }
+// A command in a process group of its own, kept with the claim while it goes on.
+const runCheck = (check, dir, env) => runFastCommand(check, dir, env, held.started);
 // Older code and the dashboard still read the sibling-repo companion.
 const companion = profile.sibling ? Object.values(partners).find((p) => p.repo === profile.sibling.repo) ?? null : null;
 write('companion.json', companion ?? {});
@@ -462,7 +465,7 @@ async function useSlot(label, r, ref, slotName, expected, pinnedSha = null) {
     const main = mf && fs.readdirSync(dir).find((f) => f === mf);
     const version = main ? (fs.readFileSync(path.join(dir, main), 'utf8').match(/Version:\s*(\S+)/) ?? [])[1] ?? null : null;
     if (runtimeBuild && !version) throw new Error('the plugin header has no Version');
-    const assets = runtimeBuild ? await buildRuntimeAssets(dir, r === REPO_OF.free ? dir : freeDirFor(dir, srcs)) : null;
+    const assets = runtimeBuild ? await buildRuntimeAssets(dir, r === REPO_OF.free ? dir : freeDirFor(dir, srcs), { run: runCheck }) : null;
     if (assets) did.push('npm run build');
     write(`builds/${label}.json`, { label, ok: true, repo: r, ref, sha, version, dir, deps: did, ...(assets ? { assets } : {}) });
     slotInfo[label] = { repo: r, sha, dir, assets, version };
@@ -707,7 +710,7 @@ const checkSlot = (label) => {
 const fast = createFastChecks({ checks: profile.fast_checks ?? [], write, log, hold: (text, at) => { try { holdFastChecks(lockDirOf(process.env), path.join(ctx, 'fast-checks.md'), text, at); } catch (e) { log(`fast checks: could not keep the held text: ${e.message}`); } } });
 const runCmd = async (check, dir) => {
   const tmp = checkEnv({ ...envVars, PATH: `${path.dirname(process.execPath)}:${envVars.PATH}`, XSPEED_DIR: freeDirFor(dir, srcs) });
-  try { return await runFastCommand(check, dir, tmp.env); }
+  try { return await runCheck(check, dir, tmp.env); }
   finally { tmp.done(); }
 };
 async function runFastChecks() {

@@ -3,21 +3,29 @@
 // $FAKE_GITHUB/refuse and $FAKE_GITHUB/hang hold a path whose writes fail, or wait.
 // $FAKE_GITHUB/during.json ({ key, read, from, to }) moves a folder while that read of a head is under way.
 // $FAKE_GITHUB/labels.json ({ "o/r#1": [names] }): pull requests a real qa-run can read (each changes docs/x.md), and their labels.
-// $FAKE_GITHUB/die.json ({ file }): the process is killed when it is about to write a file of that name.
+// $FAKE_GITHUB/die.json ({ file, after }): the process is killed when it is about to write a file of that name (once it has written after).
+// $FAKE_GITHUB/mountinfo: more lines of /proc/self/mountinfo.
 import fs from 'node:fs';
 import path from 'node:path';
 
 const dir = process.env.FAKE_GITHUB;
 const writes = () => { try { return fs.readFileSync(path.join(dir, 'writes.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
 const json = (f) => { try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { return null; } };
-const reads = {};
+const reads = {}, wrote = new Set();
 for (const fn of ['writeFileSync', 'openSync']) {
   const was = fs[fn];
   fs[fn] = (f, ...rest) => {
-    if (typeof f === 'string' && path.basename(f) === (json('die.json')?.file ?? '')) { fs.rmSync(path.join(dir, 'die.json')); process.kill(process.pid, 'SIGKILL'); }
+    const name = typeof f === 'string' ? path.basename(f) : '', die = json('die.json');
+    if (name && name === die?.file && (!die.after || wrote.has(die.after))) { fs.rmSync(path.join(dir, 'die.json')); process.kill(process.pid, 'SIGKILL'); }
+    wrote.add(name);
     return was(f, ...rest);
   };
 }
+const readFile = fs.readFileSync;
+fs.readFileSync = (f, ...rest) => {
+  const more = path.join(dir, 'mountinfo');
+  return f === '/proc/self/mountinfo' && fs.existsSync(more) ? readFile(f, ...rest) + readFile(more, 'utf8') : readFile(f, ...rest);
+};
 const real = globalThis.fetch;
 globalThis.fetch = async (url, opts = {}) => {
   const u = new URL(url);

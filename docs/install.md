@@ -131,7 +131,17 @@ The Pull requests page has the queue's switches. **Auto** tests new pull request
 
 A run a person picked from the queue (**Start**, **Start now** or `miu-queue start`) posts nothing by itself, in either mode and whatever its verdict. When the work on the pull request is done, post its result with `miu-queue post <run-name>`, or `miu-queue post owner/repo#12` for its newest run. It posts to every pull request of a paired run, sets the labels, and writes `posted.json` in the run's folder. It refuses when a pull request's head moved since the run or a newer run tested it, unless you add `--force`. Posting a run twice only prints where it went the first time. When only part of a pair went out, posting again sends only what is missing, with `--force` too.
 
-A run that crashed keeps its lane, its pull requests and the Hub until its agent has ended and the dashboard has cleaned up after it, 15 minutes at most. The dashboard's log says what it waits for.
+A run that crashed keeps its lane, its pull requests and the Hub until its agent has ended and the dashboard has cleaned up after it, 15 minutes at most. After that only its lane stays taken, and only while a process that is surely the run's still works. The dashboard's log says what it waits for. Clean-up ends no process it cannot tell is the run's, and deletes only the scratch sites the run recorded; its log lists the rest.
+
+A test that a reboot ended goes back in the line, twice at most.
+
+Known gaps:
+
+- Labels: a person's label change during a run that then crashes can be lost when the old labels are put back.
+- A full disk: a crashed run's clean-up can start over or wait out its 15 minutes, because what it did cannot be saved.
+- Posting: a push in the seconds between the last look at a pull request's head and the comment is not seen.
+- A pair: a crash between a comment and saving `posted.json` leaves that comment unrecorded, so posting again updates it.
+- Two runs that renew the ChatGPT sign-in in the same moment can still leave the older one.
 
 One test runs at a time. `miu-queue parallel 2` lets a second one run beside it (`parallel 1` goes back; a test already going finishes). The second has its own worktrees and its own QA sites (`qa-pr-2.rex`, `qa-dev-2.rex`). The queue skips over, and keeps in place, an entry that cannot run beside the current test:
 
