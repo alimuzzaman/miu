@@ -452,10 +452,10 @@ test('qa-run: the new result goes beside the old one, which stays the one publis
     assert.match(isOpen.comment, /^## 🟡 FOUND OK WITH OPEN PROBLEMS\n\nOK with open problems: 1 new major problem\.\n/);
     for (const text of [isOpen.comment, read(path.join(s.runs, 'counted/report.md'))]) { assert.match(text, /The cart is empty/); assert.doesNotMatch(text, /Waived/); }
     fs.rmSync(path.join(s.runs, '.waivers.json'));
-    // The repo's suite fails on both sides, in another folder and at another time, with one more failure on the pull request.
+    // The repo's suite fails on both sides, in another folder, with one more failure on the pull request.
     put(path.join(s.tmp, 'files.json'), ['free.php']);
     put(path.join(s.tmp, 'suite.sh'), `n=1; [ -e docs/x.md ] && n=2
-printf 'Time: 00:01, Memory: 6.00 MB\\n\\nThere were %s failures:\\n\\n1) A::old\\nbroken at %s with a-secret-of-this-run\\n\\n%s/a.php:3\\n\\n' $n "$(date +%T.%N)" "$PWD"
+printf 'Time: 00:01, Memory: 6.00 MB\\n\\nThere were %s failures:\\n\\n1) A::old\\nbroken with a-secret-of-this-run\\n\\n%s/a.php:3\\n\\n' $n "$PWD"
 [ $n = 2 ] && printf '2) A::fresh\\nbroken\\n\\n'
 printf 'FAILURES!\\nTests: 9, Assertions: 9, Failures: %s.\\n' $n; exit 1\n`);
     put(path.join(s.tmp, 'profiles/free.json'), { repo: 'acme/free', role: 'main', label: 'Free', base_branch: 'main', fast_checks: [{ label: 'PHP tests', when: '.', cmd: `bash ${s.tmp}/suite.sh` }] });
@@ -463,7 +463,7 @@ printf 'FAILURES!\\nTests: 9, Assertions: 9, Failures: %s.\\n' $n; exit 1\n`);
     const { pr, dev } = readOwnJson(path.join(s.runs, '.results/both/suites.json'))['PHP tests'];
     assert.deepEqual([pr, dev].map((x) => [x.finished, x.failed.map((t) => t.name)]), [[true, ['A::old', 'A::fresh']], [true, ['A::old']]], both.out);
     assert.ok(/^[0-9a-f]{40}$/.test(pr.commit) && /^[0-9a-f]{40}$/.test(dev.commit) && pr.commit !== dev.commit);
-    assert.equal(pr.failed[0].error, 'broken at <time> with [redacted]\na.php');
+    assert.equal(pr.failed[0].error, 'broken with [redacted]\na.php');
     assert.equal(both.next.results[0].headline, 'OK with open problems: 1 new major problem, PHP tests: 1 new failure (A::fresh). 1 test also fails on dev.');
     assert.match(both.comment, /^## ✅ FOUND OK\n/);
     // Tested with an add-on's pull request of the same branch: the suite counts for both, and with the setting on, in both comments.
@@ -638,6 +638,52 @@ test('a crash between the check and the claim loses nothing and starts nothing t
   } finally { await s.end(); }
 });
 
+test('a run that dies before it has its place goes back in line once, wherever it died and whoever cleaned up; one a person stopped does not', { timeout: 300000 }, async () => {
+  for (const at of [{ file: 'qa-run.json' }, { file: 'pr.json' }, { file: 'pair.json' }, { file: 'companion.json' }, { file: 'qa-run.json', after: 'companion.json' }]) {
+    const s = server(), what = JSON.stringify(at);
+    try {
+      put(path.join(s.tmp, 'agent-ends'), '');
+      put(path.join(s.runs, '.queue.json'), [person('acme/free', 1, { launch: { model: 'gpt-6-luna', dryRun: true } })]);
+      put(path.join(s.tmp, 'die.json'), at);
+      await s.start();
+      await until(() => `it died at ${what}: ${s.log}`, () => !fs.existsSync(path.join(s.tmp, 'die.json')));
+      const [first] = s.names(), entry = path.join(s.runs, first, 'queue-entry.json');
+      // One that never said it is there is given a minute; not here.
+      if (!at.after && at.file === 'qa-run.json') fs.utimesSync(entry, 1, 1);
+      // A crash clean-up that came before the queue looked.
+      else if (at.file === 'pair.json') put(path.join(s.runs, first, 'cleanup.json'), { why: 'x' });
+      await until(() => `a second run after ${what}: ${s.log}`, () => s.agents().length, 60);
+      assert.match(s.log, /the run of acme\/free#1 (never began|ended before it had its place); it is back in the line/);
+      await until('it is over', () => !fs.existsSync(path.join(s.runs, s.names().find((n) => n !== first), 'queue-entry.json')));
+      assert.deepEqual([s.names().length, line(s)], [2, []], what);
+    } finally { await s.end(); }
+  }
+  const s = server();
+  try {
+    put(path.join(s.tmp, 'hang-read'), '/repos/acme/free/pulls/1');
+    put(path.join(s.runs, '.queue.json'), [person('acme/free', 1)]);
+    await s.start();
+    const [name] = await until(() => `it reads: ${s.log}`, () => { const n = s.names(); return n[0] && s.note(n[0]).includes('gather') && n; });
+    assert.equal(readJson(path.join(s.runs, name, 'qa-run.json')).claimed, false);
+    const r = await fetch(`http://127.0.0.1:${s.port}/api/runs/${name}/stop`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-qa-dashboard': '1', origin: `http://127.0.0.1:${s.port}` }, body: '{}' });
+    assert.deepEqual(await r.json(), { ok: true });
+    await new Promise((ok) => setTimeout(ok, 17000)); // one round of the queue
+    assert.deepEqual([s.names().length, line(s)], [1, []], s.log);
+  } finally { await s.end(); }
+});
+
+test('a stack that cannot be asked for holds up its own pull request, not the others or dev', { timeout: 120000 }, async () => {
+  const s = server({ hubs: [3, 4], config: onStacks });
+  try {
+    put(path.join(s.runs, '.want-fails'), '3');
+    put(path.join(s.runs, '.queue.json'), [person('acme/hub', 3), person('acme/hub', 4)]);
+    await s.start();
+    await until(() => `the others: ${s.log}`, () => { const x = readJson(path.join(s.runs, '.stacks.json')); return x?.base && x['acme/hub#4'] && !x['acme/hub#3']; });
+    await until(() => `it says so: ${s.log}`, () => /stack of acme\/hub#3: no such branch/.test(s.log));
+    assert.deepEqual(line(s).map((q) => [q.pr, q.notReady.tries]), [[3, 1], [4, 1]]);
+  } finally { await s.end(); }
+});
+
 test('a push between the check and the claim: the run stops there, changes nothing and goes back in line', { timeout: 180000 }, async () => {
   const s = server({ hubs: [3], config: onStacks });
   try {
@@ -685,5 +731,48 @@ test('at the plan\'s usage limit no other run starts, from the line or by hand, 
     assert.equal(s.agents().length, 1);
     await s.cli('pause'); await s.cli('resume');
     await until(() => `tried again: ${s.log}`, () => s.agents().length === 2);
+  } finally { await s.end(); }
+});
+
+test('a limit on one account holds its own requests only: the others start, and a run it stops goes to the back and is tried when the limit ends', { timeout: 240000 }, async () => {
+  const until2099 = Date.UTC(2099, 11, 6), row = async (s, key) => (await (await fetch(`http://127.0.0.1:${s.port}/api/prs`)).json()).control.queue.find((q) => q.key === key);
+  const limit = (s, engine) => { const at = path.join(s.runs, '.usage-limit.json'); put(at, spawnSync(process.execPath, ['--input-type=module', '-e', `const { recordLimit } = await import(${JSON.stringify(path.join(ROOT, 'lib/preflight.mjs'))}); recordLimit(${JSON.stringify(s.runs)}, '${engine}', 'plan', 'You hit your usage limit');`], { env: { ...s.env, NODE_OPTIONS: '' }, encoding: 'utf8' }).status === 0 ? { [engine]: { ...readJson(at)[engine], until: until2099 } } : 'no limit'); };
+  const codex = { model: 'gpt-6-luna', dryRun: true }, both = { model: 'claude-opus-5-5', connections: { claude: 'plan', codex: 'plan' } };
+  // Claude, the one in Settings, is at its limit: a request for Codex behind it starts.
+  let s = server({ config: both });
+  try {
+    limit(s, 'claude');
+    put(path.join(s.tmp, 'agent-ends'), '');
+    put(path.join(s.runs, '.queue.json'), [person('acme/free', 2), person('acme/free', 1, { launch: codex })]);
+    await s.start();
+    await until(() => `the Codex one: ${s.log}`, () => s.agents().length);
+    assert.match(s.names().join(), /^free-1-/);
+    const q = await row(s, 'acme/free#2');
+    assert.deepEqual([q.waits, q.notReady.next], ['account', until2099]);
+    assert.match(q.notReady.why, /usage limit is reached/);
+  } finally { await s.end(); }
+  // Codex is at its limit and Settings says Claude: a request for Codex does not start at all.
+  s = server({ config: both });
+  try {
+    limit(s, 'codex');
+    put(path.join(s.runs, '.queue.json'), [person('acme/free', 1, { launch: codex })]);
+    await s.start();
+    await until(() => `held: ${s.log}`, () => /queue held: Codex's usage limit is reached/.test(s.log));
+    assert.deepEqual([s.names(), line(s).length], [[], 1]);
+  } finally { await s.end(); }
+  // The limit is reached while a run reads its pull request.
+  s = server();
+  try {
+    put(path.join(s.tmp, 'hang-read'), '/repos/acme/free/pulls/1');
+    put(path.join(s.runs, '.queue.json'), [person('acme/free', 1), person('acme/free', 2)]);
+    await s.start();
+    await until(() => `it reads: ${s.log}`, () => s.names()[0] && s.note(s.names()[0]).includes('gather'));
+    limit(s, 'codex');
+    fs.rmSync(path.join(s.tmp, 'hang-read'));
+    await until(() => `back in line: ${s.log}`, () => line(s).length === 2);
+    assert.deepEqual(line(s).map((q) => q.pr), [2, 1]);
+    await new Promise((r) => setTimeout(r, 17000)); // one round of the queue
+    const q = await row(s, 'acme/free#1');
+    assert.deepEqual([q.waits, q.notReady.next, s.names().length, s.agents()], ['account', until2099, 1, []], s.log);
   } finally { await s.end(); }
 });

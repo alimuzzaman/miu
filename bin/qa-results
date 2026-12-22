@@ -21,11 +21,15 @@ function check() {
   const later = (raw.issues ?? []).filter((i) => i.baseline?.status === 'same_failure');
   for (const i of later) delete i.baseline;
   const { results, problems } = validate(raw, loadLedger(runDir), runDir);
-  const said = (o) => raw.criteria.find((c) => c.id === o.id)?.results?.[o.column]?.status;
+  // Every row, not the first with an id: another one can say something else.
+  const rows = (raw.criteria ?? []).flatMap((c) => Object.entries(c.results ?? {}).map(([column, v]) => ({ cell: `${c.id}/${column}`, said: v?.status })));
+  const twice = [...new Set(rows.map((x) => x.cell))].map((cell) => [cell, rows.filter((x) => x.cell === cell)]).filter(([, same]) => same.length > 1);
+  const said = (o) => rows.some((x) => x.cell === `${o.id}/${o.column}` && x.said === o.status);
   return {
     lines: [...problems,
+      ...twice.map(([cell, same]) => `criterion ${cell} is there ${same.length} times (${same.map((x) => x.said).join(', ')}): one row per claim, one result per column`),
       // One the rules opened is explained above.
-      ...openCells(results).filter((o) => said(o) === o.status).map((o) => `criterion ${o.id}/${o.column} is open: ${o.status}${o.note ? ` (${o.note})` : ''}`),
+      ...openCells(results).filter(said).map((o) => `criterion ${o.id}/${o.column} is open: ${o.status}${o.note ? ` (${o.note})` : ''}`),
       ...(computeVerdict(results) === 'no_result' ? ['nothing is proven either way, so the run would have no result'] : [])],
     notes: later.map((i) => `issue "${i.title}": Miu compares it with dev after the run`),
   };

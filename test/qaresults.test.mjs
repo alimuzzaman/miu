@@ -41,6 +41,14 @@ test('it says what validate() says, and what is open and why', () => {
   assert.deepEqual(out.trim().split('\n'), [...problems.map((p) => `- ${p}`), '- criterion 3/rex is open: blocked (no Stripe account)', '4 to look at.']);
 });
 
+test('a second row for the same criterion and column is named, and what it says is not hidden', () => {
+  const r = of([good, { id: 1, results: { rex: { status: 'blocked', note: 'no Stripe account' } } }, { id: 1, results: { other: { status: 'pass', evidence: ['ev-002'] } } }]);
+  r.environments.push({ id: 'other', label: 'Other' });
+  const { code, out } = run(r);
+  assert.equal(code, 1);
+  assert.deepEqual(out.trim().split('\n'), ['- criterion 1/rex is there 2 times (pass, blocked): one row per claim, one result per column', '- criterion 1/rex is open: blocked (no Stripe account)', '2 to look at.']);
+});
+
 test('a missing, broken or odd file is said, not thrown', () => {
   for (const [f, what] of [[null, /cannot be read/], ['{', /cannot be read/], [{ criteria: 3 }, /cannot read this shape/], [{}, /no result/]]) {
     const { code, out } = run(f);

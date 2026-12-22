@@ -117,6 +117,19 @@ test('a run that started meanwhile stops the pick before anything leaves the lin
   assert.equal(line.length, 1, 'it keeps its place for the next pump');
 });
 
+test('a pause, a hold or a limit that comes during any check stops the entry it was for', async () => {
+  const label = { by: 'github', label: 'Needs Testing', why: 'labelled Needs Testing' };
+  for (const during of ['beside', 'readPr', 'covered', 'waits']) {
+    for (const [what, change] of Object.entries({ paused: (s) => { s.paused = true; }, held: (s, line) => { line[0].held = true; }, account: (s) => { s.hold = (q) => q.pr === 9; } })) {
+      const line = [{ repo: 'a/b', pr: 9, ...label }, { repo: 'a/b', pr: 10, ...label }], now = { mode: 'auto', paused: false };
+      const at = (name, answer) => async (x, pr) => { if (name === during && (x.pr ?? pr) === 9) { await null; change(now, line); } return answer; };
+      const took = await takeNext(line, () => now, { asks, readPr: at('readPr', { state: 'OPEN', labels: ['Needs Testing'] }), beside: at('beside', null), covered: at('covered', null), waits: at('waits', null) });
+      assert.equal(took.next?.pr, what === 'paused' ? undefined : 10, `${what} during ${during}`);
+      assert.deepEqual([line[0].pr, line.length, took.dropped], [9, what === 'paused' ? 2 : 1, []], 'it keeps its place');
+    }
+  }
+});
+
 test('a stack goes to the live run, its pair and what a person queued', () => {
   const queue = [
     { repo: 'a/free', pr: 1, by: 'person', why: 'asked from the dashboard' },

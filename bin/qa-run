@@ -18,9 +18,9 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
-import { checked, limitIn, limitText, preflightOn, recordLimit, stackWhy, usageLimit } from '../lib/preflight.mjs';
+import { checked, limitIn, limitOn, preflightOn, recordLimit, runsOn, stackWhy } from '../lib/preflight.mjs';
 import { besideOld, besideLine, publishesNew, asVerdict, proven, resultsDir, within } from '../lib/nextresult.mjs';
-import { suiteRecord } from '../lib/suites.mjs';
+import { suiteOutput, suiteRecord } from '../lib/suites.mjs';
 import { redact, literalsFrom } from '../lib/redact.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, pairBlockers } from '../lib/report.mjs';
@@ -88,7 +88,8 @@ fs.mkdirSync(ctx, { recursive: true });
 let model = opt('--model', process.env.QA_MODEL ?? 'claude-opus-5-5');
 // The label names from Settings, by role (lib/labels.mjs); a bad value keeps the defaults.
 try { setLabelNames(JSON.parse(opt('--labels', 'null'))); } catch { /* defaults */ }
-fs.writeFileSync(path.join(runDir, 'qa-run.json'), JSON.stringify({ pid: process.pid, boot: BOOT, start: startOf(process.pid), model, repo, pr, started: new Date().toISOString(), ...(LANE ? { lane: LANE } : {}), ...(noLabels ? { githubApp: appSlug } : {}) }));
+// claimed: whether the request is this run's yet (below).
+saveFile(path.join(runDir, 'qa-run.json'), JSON.stringify({ claimed: false, pid: process.pid, boot: BOOT, start: startOf(process.pid), model, repo, pr, started: new Date().toISOString(), ...(LANE ? { lane: LANE } : {}), ...(noLabels ? { githubApp: appSlug } : {}) }));
 const profile = profileOf(repo);
 if (!profile) { console.error(`No test profile for ${repo}: add one to the profiles folder (see docs/profiles.md).`); process.exit(2); }
 // The project's own notes and live hosts, appended to the agent's instructions.
@@ -303,10 +304,10 @@ const mode = areas.docs_only ? 'light' : 'full';
 let settings = {};
 try { settings = JSON.parse(fs.readFileSync(path.join(path.dirname(runDir), '.config.json'), 'utf8')); } catch { /* no dashboard */ }
 if (preflightOn(settings) && !flag('--skip-agent')) {
-  const engine = model.startsWith('auto') ? model.split(':')[1] || 'claude' : engineOf(model);
-  const limit = await checked('the usage limit', async () => usageLimit(path.dirname(runDir), engine, opt('--auth', 'plan')), { log });
+  // The account the dashboard started it with; its own when started by hand.
+  const limit = await checked('the usage limit', async () => limitOn(path.dirname(runDir), { ...runsOn(model), mode: opt('--auth', 'plan') }), { log });
   const hub = selfRole === 'hub' ? { key: selfKey, sha } : partners.hub ? { key: keyOf(partners.hub), sha: partners.hub.headRefOid } : null;
-  const why = limit ? limitText(ENGINES[engine]?.label ?? engine, limit)
+  const why = limit ? limit.why
     : flag('--recheck-stack') && hub && mode === 'full' && profileOf(roles().hub?.repo)?.stack?.kind === 'full'
       ? await checked('the test stacks', async () => stackWhy((await loadProvider('stack', { log })).createStacks({ runsDir: path.dirname(runDir), sandboxUser: process.env.MIU_SANDBOX_USER }).list(), hub), { log }) : null;
   if (why) {
@@ -315,6 +316,9 @@ if (preflightOn(settings) && !flag('--skip-agent')) {
     process.exit(0);
   }
 }
+// It has its place and can begin, so the request is this run's now. Until here,
+// however it ends, the dashboard puts the request back in the line (reclaim).
+saveFile(path.join(runDir, 'qa-run.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(runDir, 'qa-run.json'), 'utf8')), claimed: true }));
 // How deep to go, by the size of the change. Sets the agent's turn budget and
 // tells it how much to test, so a one-line fix doesn't get a 40-minute run.
 const changed = prData.files.reduce((a, f) => a + (f.additions ?? 0) + (f.deletions ?? 0), 0);
@@ -339,8 +343,7 @@ const DEPTH = {
 // Auto model and effort, from this PR's depth and areas (lib/autopick.mjs).
 let autoEffort = null, autoWhy = null;
 if (model.startsWith('auto') || opt('--effort', '') === 'auto') {
-  const engineForAuto = model.startsWith('auto') ? (model.split(':')[1] || 'claude') : engineOf(model);
-  const p = autoPick({ engine: engineForAuto, depth, areas });
+  const p = autoPick({ engine: runsOn(model).engine, depth, areas });
   const was = model;
   if (model.startsWith('auto')) model = p.model;
   if (opt('--effort', '') === 'auto') autoEffort = p.effort;
@@ -747,7 +750,7 @@ const runCmd = async (check, dir) => {
 // What each check gave, on the pull request and on dev. Only noted here: which
 // tests failed is read once the agent has ended (countSuites).
 const suiteRuns = [];
-const noteSuite = (c, side, r, dir) => { if (!c.sandbox_ci) suiteRuns.push({ label: c.label, side, r, dir }); };
+const noteSuite = (c, side, r, dir) => { if (!c.sandbox_ci) suiteRuns.push({ label: c.label, side, r: suiteOutput(r), dir }); };
 async function runFastChecks() {
   fast.flush(false);
   let prSrc = null;

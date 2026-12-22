@@ -224,9 +224,9 @@ the report, and the labels, commit status and Slack words of an OK.
 `suites.json`, beside it, keeps for each of the repo's own suites, on the pull
 request and on dev, the commit, whether it finished, its exit code, and each
 failed test's name and error. In the new result a failure is dev's only when the
-same test fails there with the same error, numbers included, and the suite ended
-with the same exit code and nothing after its summary (`lib/suites.mjs`). In a
-paired run the suites count for both pull requests, under their repo's name.
+same test fails there with the same error, numbers, dates and times included,
+and the suite ended with the same exit code and nothing after its summary
+(`lib/suites.mjs`). In a paired run the suites count for both pull requests, under their repo's name.
 
 ### Checks before a test starts
 
@@ -240,11 +240,19 @@ before it starts a test, and again once the test has claimed its place
   for its stack (two at a time for pull requests it queued itself) and looks
   again after 2, 4, 8, 16, 30, 30 and 30 minutes. Then it needs a person: start
   it to try again. A new push starts the count again. A pull request that
-  changes only docs needs no stack.
-- **Usage limit:** nothing starts until the time the AI service gave. Without a
-  time, Miu tries again after 1, 2, 4 and 8 hours, then waits for a person.
-  Signing in with another account ends the wait; so does pausing and resuming
-  the queue. A run started by hand stops too.
+  changes only docs needs no stack. A stack that cannot be asked for holds up
+  its own pull request only.
+- **Usage limit:** what would run on that AI account waits until the time the
+  AI service gave, and requests for the other one go on. The account is the one
+  of the request's own model: the model picked for a start by hand, else the one
+  in Settings. Without a time, Miu tries again after 1, 2, 4 and 8 hours, then
+  waits for a person. Signing in with another account ends the wait; so does
+  pausing and resuming the queue. A run that finds the limit after it began goes
+  to the back of the line and waits there. One started by hand stops too.
+
+A request leaves the line for good once its run has its place and these checks
+have passed (`claimed` in the run's `qa-run.json`). A run that dies before that
+puts it back, three starts at most; one a person stopped does not.
 
 A check that fails or takes over 20 seconds is logged and the test starts.
 **Settings → Check that a test can finish before it starts** turns the checks

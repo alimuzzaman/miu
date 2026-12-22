@@ -28,7 +28,7 @@ import * as cloud from '../lib/cloudinary.mjs';
 import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
-import { checked, clearLimits, limitText, mayAsk, preflightOn, pushed, requeueNotReady, stackWhy, usageLimit, waitMark } from '../lib/preflight.mjs';
+import { checked, clearLimits, limitOn, mayAsk, preflightOn, pushed, requeueNotReady, runsOn, stackWhy, waitMark } from '../lib/preflight.mjs';
 import * as users from '../lib/users.mjs';
 import { cloudinaryUrl, headMoved, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
@@ -458,13 +458,23 @@ const AUTO = { id: 'auto', engine: 'auto', label: 'Auto', note: 'Picked per pull
 const isModel = (id) => id === 'auto' || MODELS.some((m) => m.id === id);
 const offered = () => { const on = getConfig().connections; return [AUTO, ...MODELS.filter((m) => on[m.engine] !== 'off')]; };
 let lastReady = null; // engines last seen connected, from conn.statusAll
-function autoEngine() {
-  const on = getConfig().connections;
-  const ok = (e) => on[e] !== 'off' && (!lastReady || lastReady.has(e));
-  return ok('claude') ? 'claude' : ok('codex') ? 'codex' : null;
+let notReadyWhy = {}; // and why each of the others is not
+function seeReady(all) {
+  lastReady = new Set(all.filter((c) => c.ready).map((c) => c.engine));
+  notReadyWhy = Object.fromEntries(all.filter((c) => !c.ready).map((c) => [c.engine, `${ENGINES[c.engine].label} is not connected: ${c.problem || 'sign in under Settings'}`]));
 }
-const runEngine = (model) => (model === 'auto' ? autoEngine() : engineOf(model));
-const refreshReady = () => conn.statusAll(getConfig().connections).then((all) => { lastReady = new Set(all.filter((c) => c.ready).map((c) => c.engine)); }).catch(() => {});
+const refreshReady = () => conn.statusAll(getConfig().connections).then(seeReady).catch(() => {});
+// Why the account this model runs on cannot be used now, or null: its plan's usage
+// limit, no sign-in, or one the service turned away in a run. Other accounts go on.
+function accountHold(model, cfg = getConfig()) {
+  const on = runsOn(model, cfg.connections, lastReady);
+  const limit = preflightOn(cfg) ? limitOn(RUNS, on) : null;
+  if (limit) return limit;
+  if (!on.engine) return { why: 'No AI engine is connected: sign in under Settings', until: null };
+  if (notReadyWhy[on.engine]) return { why: notReadyWhy[on.engine], until: null };
+  const refused = refusal(RUNS, on.engine, on.mode);
+  return refused ? { why: `${ENGINES[on.engine].label} refused Miu's sign-in at ${new Date(refused.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} (${refused.message}). Sign in again under Settings`, until: null } : null;
+}
 setTimeout(refreshReady, 3000);
 setInterval(refreshReady, 5 * 60 * 1000);
 const snapshotHeads = async () => Object.fromEntries((await refreshPrs()).list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
@@ -615,7 +625,18 @@ function saveQueue() {
 }
 
 // ---- the queue's two switches: auto or manual, and paused (lib/queuectl.mjs)
-const queueState = () => { const c = getConfig(); return { mode: modeOf(c), paused: !!c.paused }; };
+// hold: what keeps an entry's own account from being used (accountHold). A person's
+// direct start keeps its model (launch); others take the one in Settings.
+const queueState = () => {
+  const c = getConfig(), seen = new Map();
+  const hold = (q) => { const m = q.launch?.model ?? c.model; if (!seen.has(m)) seen.set(m, accountHold(m, c)); return seen.get(m); };
+  return { mode: modeOf(c), paused: !!c.paused, hold };
+};
+// An entry as it is shown: why it waits, and until when.
+const waitsOf = (q, st = queueState()) => {
+  const waits = holdReason(q, st), h = waits === 'account' ? st.hold(q) : null;
+  return { waits, notReady: h ? { why: h.why, next: h.until } : q.notReady ?? null };
+};
 // Who changed them and when, for the dashboard's "paused by" line.
 async function setQueueState({ mode, paused, parallel }, by) {
   if (mode !== undefined && !['auto', 'manual'].includes(mode)) throw new Error('The mode is auto or manual.');
@@ -642,7 +663,7 @@ const queueStatus = () => {
   const st = queueState(), c = getConfig();
   return {
     ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRuns().join(', ') || null, parallel: parallelOf(c), held: queueHeld,
-    queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, waits: holdReason(q, st), why: q.why, full: !!q.full, notReady: q.notReady ?? null })),
+    queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, why: q.why, full: !!q.full, ...waitsOf(q, st) })),
     ci: { running: ci.running(), queued: ci.queued(), parallel: ciParallel() },
   };
 };
@@ -910,7 +931,7 @@ function prView() {
       else if (latest) state = 'stale';
       const inLine = queue.find((q) => q.repo === p.repo && q.pr === p.number);
       return {
-        waits: inLine ? holdReason(inLine, queueState()) : null, notReady: inLine?.notReady ?? null, by: inLine?.by ?? null,
+        ...(inLine ? waitsOf(inLine) : { waits: null, notReady: null }), by: inLine?.by ?? null,
         ci: ci.summary(ci.get(p.repo, p.number, p.headRefOid)),
         repo: p.repo, number: p.number, title: p.title, author: p.author?.login, sha: p.headRefOid, branch: p.headRefName, url: p.url,
         updatedAt: p.updatedAt, createdAt: p.createdAt, labels: p.labels, isDraft: p.isDraft, skip: skipReason(p), state,
@@ -957,8 +978,8 @@ async function enqueuePair(repo, pr, why, by = 'auto', label = null) {
 }
 
 // Start the next queued run that may start (lib/queuectl.mjs) when nothing is running.
-// A queued run waits, rather than failing on its first turn, while the
-// model's engine is not signed in (lib/connections.mjs); queueHeld says why.
+// A queued run waits, rather than failing on its first turn, while the account
+// it runs on cannot be used (accountHold); queueHeld says why nothing starts.
 let queueHeld = null;
 let pumping = false;
 // Runs the queue or a person started, by run name, until they end: one that
@@ -997,6 +1018,7 @@ function loadStarted() {
   }
 }
 function forgetStart(name) {
+  if (!startedFrom.has(name)) return;
   const file = path.join(RUNS, name, STARTED_FROM), { id } = startedFrom.get(name);
   startedFrom.delete(name);
   if (queue.some((q) => q.id === id)) fs.rmSync(file, { force: true });
@@ -1029,8 +1051,9 @@ function reclaim(entry, waited, began, dir) {
   const key = `${entry.repo}#${entry.pr}`;
   // The dashboard died before the run's process began.
   if (!began) return backInLine(entry, 'never began');
-  // Or the run died before it claimed anything (companion.json comes right after), and nobody stopped it.
-  if (!['waiting.json', 'context/companion.json', 'cleanup.json'].some((f) => fs.existsSync(path.join(dir, f)))) return backInLine(entry, 'ended before it had its place');
+  // Or the run died before it had its place and could begin (qa-run says so in
+  // qa-run.json). Whatever else it wrote, and whoever cleaned up after it.
+  if (!waited && runMeta(dir)?.claimed === false) return backInLine(entry, 'ended before it had its place');
   if (waited?.beside) {
     requeueBeside(queue, entry); saveQueue();
     console.error(`queue: ${key} is back in the line: ${waited.reasons?.[0]}`);
@@ -1130,12 +1153,6 @@ async function holdBack(q) {
   if (q.notReady.asked) stackScan();
   return found.why;
 }
-// The usage limit that holds the whole line, or null.
-function limitHold() {
-  const cfg = getConfig(), engine = runEngine(cfg.model) ?? 'codex';
-  const r = preflightOn(cfg) && usageLimit(RUNS, engine, cfg.connections?.[engine] ?? conn.DEFAULT_MODES?.[engine]);
-  return r ? limitText(ENGINES[engine].label, r) : null;
-}
 
 async function pump() {
   if (pumping) return;
@@ -1161,7 +1178,7 @@ async function pump() {
   // The checks see to each entry on its own; without them, one waiting for its stack holds the line.
   if (checks) for (const q of queue) delete q.stackWait;
   if (again.length) saveQueue();
-  if (nextIndex(queue, queueState()) < 0) return;
+  if (nextIndex(queue, { ...queueState(), hold: null }) < 0) return;
   const marked = queue.some((q) => q.stackWait);
   const holding = stackHold(queue, stackOf);
   if (marked) saveQueue();
@@ -1172,28 +1189,11 @@ async function pump() {
   }
   pumping = true;
   try {
-    const cfg = getConfig();
-    const all = await conn.statusAll(cfg.connections);
-    lastReady = new Set(all.filter((c) => c.ready).map((c) => c.engine));
-    const engine = runEngine(cfg.model) ?? 'codex';
-    const st = all.find((c) => c.engine === engine);
-    if (st && !st.ready) {
-      const why = `${ENGINES[engine].label} is not connected: ${st.problem || 'sign in under Settings'}`;
-      if (queueHeld !== why) console.error(`queue held: ${why}`);
-      queueHeld = why;
-      return;
-    }
-    // Its plan's usage limit is reached: hold until it ends, instead of starting runs that cannot test.
-    const limit = limitHold();
-    if (limit) {
-      if (queueHeld !== limit) console.error(`queue held: ${limit}`);
-      queueHeld = limit;
-      return;
-    }
-    // Signed in, but the service turned the sign-in away in a run: hold until it changes.
-    const refused = refusal(RUNS, engine, cfg.connections?.[engine] ?? conn.DEFAULT_MODES?.[engine]);
-    if (refused) {
-      const why = `${ENGINES[engine].label} refused Miu's sign-in at ${new Date(refused.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} (${refused.message}). Sign in again under Settings`;
+    seeReady(await conn.statusAll(getConfig().connections));
+    // Every entry that could start waits for its account: the first one says why.
+    const st = queueState(), first = nextIndex(queue, st) < 0 && queue.find((q) => holdReason(q, st) === 'account');
+    if (first) {
+      const { why } = st.hold(first);
       if (queueHeld !== why) console.error(`queue held: ${why}`);
       queueHeld = why;
       return;
@@ -1219,7 +1219,7 @@ async function pump() {
     const { stackWait, keys, ...rest } = next;
     return rememberStart(name, { ...rest, ...(keys ? { keys } : {}) }) && saveQueue();
   } });
-  if (r.unsaved) { queue.unshift(next); return; }
+  if (r.unsaved || r.busy) { queue.unshift(next); return; }
   if (r.error) { saveQueue(); console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`); }
 }
 
@@ -1459,6 +1459,8 @@ function verdicts() {
 // written context/pr.json yet counts by the repo and PR in its qa-run.json.
 const stackDemand = () => stackKeys(queue, liveRuns().flatMap(runKeys));
 let stackBusy = false;
+// One stack that cannot be asked for is its own pull request's: the others are still seen to.
+const alone = (key, f) => { try { f(); } catch (e) { console.error(`stack of ${key}: ${e.message}`); } };
 async function stackScan() {
   if (!stacksOn() || stackBusy) return;
   stackBusy = true;
@@ -1473,12 +1475,12 @@ async function stackScan() {
       if (!p || !role) continue;
       let pair = {};
       try { pair = await partnersOf(p.repo, p.number); } catch (e) { console.error('stack pair lookup:', e.message); continue; }
-      stacks.want(p.repo, p.number, role, p, pair);
+      alone(key, () => stacks.want(p.repo, p.number, role, p, pair));
     }
     // Hub PRs tested on stacks compare with the provider's base stack, kept while that is on.
-    if (roles().hub && profileOf(roles().hub.repo)?.stack?.kind === 'full') stacks.wantBase();
+    if (roles().hub && profileOf(roles().hub.repo)?.stack?.kind === 'full') alone('dev', () => stacks.wantBase());
     const v = verdicts();
-    for (const s of stacks.list()) stacks.observe(s.key, { head: open?.get(s.key), verdictAt: v.get(s.key)?.at, verdictHead: v.get(s.key)?.sha });
+    for (const s of stacks.list()) alone(s.key, () => stacks.observe(s.key, { head: open?.get(s.key), verdictAt: v.get(s.key)?.at, verdictHead: v.get(s.key)?.sha }));
     // What a person queued keeps its stack too, not only the live run. Read
     // again just before each removal: a person can queue or start one while
     // the scan waits on Sandbox.
@@ -1591,13 +1593,12 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, l
   if (!repos().includes(repo)) return { error: 'Unknown repo' };
   if (!Number.isInteger(pr) || pr < 1) return { error: 'The PR number must be a whole number' };
   if (!isModel(model)) return { error: 'Unknown model' };
-  const engine = runEngine(model);
+  const on = runsOn(model, getConfig().connections, lastReady), { engine, mode } = on;
   if (!engine) return { error: 'No AI engine is connected under AI connections' };
-  const mode = getConfig().connections[engine];
   if (mode === 'off') return { error: `${ENGINES[engine].label} is turned off under AI connections` };
   // Only the queue starts a test beside another one (pump, which checked it against beside).
   const busy = liveRuns({ waiting: beside.length > 0 }).find((x) => !beside.includes(x));
-  if (busy) return { error: `Run ${busy} is still going. ${beside.length ? 'It started meanwhile' : 'Queue this one instead'}.` };
+  if (busy) return { busy, error: `Run ${busy} is still going. ${beside.length ? 'It started meanwhile' : 'Queue this one instead'}.` };
   const name = `${repo.split('/')[1]}-${pr}-${model.replace('claude-', '')}-${new Date().toISOString().slice(5, 19).replace(/[-:T]/g, '')}`;
   const dir = path.join(RUNS, name);
   // keep(name): puts the request in the run's folder (rememberStart) and takes it
@@ -1610,7 +1611,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, l
     return { error: 'The request could not be saved, so nothing started. See the log', unsaved: true };
   }
   const out = fs.openSync(path.join(dir, 'qa-run.out'), 'a');
-  const args = [path.join(ROOT, 'bin/qa-run'), '--repo', repo, '--pr', String(pr), '--model', model === 'auto' ? `auto:${engine}` : model, '--auth', mode, '--run-dir', dir];
+  const args = [path.join(ROOT, 'bin/qa-run'), '--repo', repo, '--pr', String(pr), '--model', on.model, '--auth', mode, '--run-dir', dir];
   const effort = getConfig().effort;
   if (effort && effort !== 'default') args.push('--effort', effort);
   if (dryRun) args.push('--dry-run');
@@ -1675,10 +1676,11 @@ function startFix({ run, by = null }) {
   const cfg = getConfig();
   // Its own model under Fixes, or the testing one; Auto takes the engine's strongest.
   const want = cfg.fix.model && cfg.fix.model !== 'same' ? cfg.fix.model : cfg.model;
-  const engine = runEngine(want);
+  const { engine } = runsOn(want, cfg.connections, lastReady);
   if (!engine) return { error: 'No AI engine is connected under AI & agents' };
   if (cfg.connections[engine] === 'off') return { error: `${ENGINES[engine].label} is turned off under AI & agents` };
-  if (queueHeld && engine === runEngine(cfg.model)) return { error: queueHeld };
+  const limit = preflightOn(cfg) && limitOn(RUNS, runsOn(want, cfg.connections, lastReady));
+  if (limit) return { error: limit.why };
   if (lastReady && !lastReady.has(engine)) return { error: `${ENGINES[engine].label} is not connected: sign in under Settings, AI & agents` };
   if (refusal(RUNS, engine, cfg.connections[engine])) return { error: `${ENGINES[engine].label} refused Miu's sign-in; sign in again under Settings, AI & agents` };
   const model = want === 'auto' ? MODELS.find((m) => m.engine === engine)?.id : want;
@@ -1786,6 +1788,7 @@ function stopRun(name) {
     console.error(`stop ${name}: process ${m.pid} is not surely this run, so it was not ended`);
     return { error: `Not stopped: process ${m.pid} is not surely this run any more` };
   }
+  forgetStart(name); // a person ended it: it does not go back in the line
   try { process.kill(-m.pid, 'SIGTERM'); } catch { try { process.kill(m.pid, 'SIGTERM'); } catch { /* gone */ } }
   cleanupRun(dir, 'stopped from the dashboard', { stopped: true });
   return { ok: true };
@@ -2608,8 +2611,8 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/start') {
         const pr = Number(data.pr);
         const launch = { model: data.model, dryRun: data.dryRun !== false };
-        // At the plan's usage limit it queues. So it does behind a run that keeps its turn for its test stack, with its own model and dry run.
-        const holding = limitHold() ?? (!preflightOn(getConfig()) && !liveRun() && stackHold(queue, stackOf));
+        // At its plan's usage limit it queues. So it does behind a run that keeps its turn for its test stack, with its own model and dry run.
+        const holding = (preflightOn(getConfig()) && limitOn(RUNS, runsOn(data.model, getConfig().connections, lastReady))?.why) || (!preflightOn(getConfig()) && !liveRun() && stackHold(queue, stackOf));
         if (holding) {
           if (!repos().includes(data.repo) || !Number.isInteger(pr) || pr < 1) return json({ error: 'Unknown pull request' });
           if (!isModel(data.model)) return json({ error: 'Unknown model' });

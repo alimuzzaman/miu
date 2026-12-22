@@ -1,6 +1,7 @@
 // GitHub for a spawned dashboard (node --import): pull request heads come from
 // $FAKE_GITHUB/heads.json (a list: one per read, the last one stays), and every write is kept in $FAKE_GITHUB/writes.jsonl.
 // $FAKE_GITHUB/refuse and $FAKE_GITHUB/hang hold a path whose writes fail, or wait.
+// $FAKE_GITHUB/hang-read: the same for reads of a path.
 // $FAKE_GITHUB/during.json ({ key, read, from, to }) moves a folder while that read of a head is under way.
 // $FAKE_GITHUB/labels.json ({ "o/r#1": [names] }): pull requests a real qa-run can read (each changes docs/x.md), and their labels.
 // $FAKE_GITHUB/die.json ({ file, after }): the process is killed when it is about to write a file of that name (once it has written after), or with { label: true } right after its first label change.
@@ -50,7 +51,8 @@ globalThis.fetch = async (url, opts = {}) => {
     fs.writeFileSync(path.join(dir, 'labels.json'), JSON.stringify(labels));
     if (json('die.json')?.label) { fs.rmSync(path.join(dir, 'die.json')); process.kill(process.pid, 'SIGKILL'); }
   }
-  while (method === 'POST' && fs.existsSync(path.join(dir, 'hang')) && fs.readFileSync(path.join(dir, 'hang'), 'utf8') === u.pathname) await new Promise((r) => setTimeout(r, 100));
+  const hang = path.join(dir, method === 'GET' ? 'hang-read' : 'hang');
+  while (['GET', 'POST'].includes(method) && fs.existsSync(hang) && fs.readFileSync(hang, 'utf8') === u.pathname) await new Promise((r) => setTimeout(r, 100));
   if (method === 'GET') {
     if (labels && u.pathname.endsWith('/files')) return Response.json([json('files.json')].map((f) => (Array.isArray(f) ? f : f?.[u.pathname.slice(7, -6).replace('/pulls/', '#')]) ?? ['docs/x.md'])[0].map((filename) => ({ filename, additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+x' })));
     if (labels && pr && /diff/.test(opts.headers?.Accept)) return new Response('diff --git a/docs/x.md b/docs/x.md\n');

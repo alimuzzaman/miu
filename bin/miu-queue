@@ -66,13 +66,13 @@ if (asJson) { console.log(JSON.stringify(reply, null, 2)); process.exit(reply.ok
 if (!reply.ok) { console.error(reply.error); process.exit(1); }
 
 const r = reply.result;
-const WAITS = { paused: 'paused', held: 'held', manual: 'waits for a person (manual mode)', notready: 'not ready', stuck: 'not ready, needs a person: start it to try again' };
+const WAITS = { paused: 'paused', held: 'held', manual: 'waits for a person (manual mode)', notready: 'not ready', account: 'its AI account cannot be used now', stuck: 'not ready, needs a person: start it to try again' };
 if (r && r.mode) {
   console.log(`Mode: ${r.mode}${r.paused ? `, PAUSED${r.pausedBy ? ` by ${r.pausedBy}` : ''}${r.pausedAt ? ` at ${r.pausedAt}` : ''}` : ''}`);
   console.log(`Running: ${r.live ?? 'nothing'}${r.parallel > 1 ? ` (up to ${r.parallel} at once)` : ''}`);
   if (r.held) console.log(`On hold: ${r.held}`);
   console.log(`Queue: ${r.queue.length ? '' : 'empty'}`);
-  r.queue.forEach((q, i) => console.log(`  ${i + 1}. ${q.key}  ${q.waits ? WAITS[q.waits] : 'next to start'}  (${q.by}: ${q.why ?? ''})${q.notReady ? `\n     ${q.notReady.why} (tried ${q.notReady.tries})` : ''}`));
+  r.queue.forEach((q, i) => console.log(`  ${i + 1}. ${q.key}  ${q.waits ? WAITS[q.waits] : 'next to start'}  (${q.by}: ${q.why ?? ''})${q.notReady ? `\n     ${q.notReady.why}${q.notReady.tries ? ` (tried ${q.notReady.tries})` : ''}` : ''}`));
   console.log(`CI: ${r.ci.running} running, ${r.ci.queued} queued, up to ${r.ci.parallel} at once`);
   if (r.started) console.log(`Started: ${r.started.join(', ')}${r.paused ? ' (the queue is paused: they start when it resumes)' : ''}`);
 } else if (r && r.posted) {

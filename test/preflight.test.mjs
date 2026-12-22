@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-pre-'));
-const { PAUSES, checked, clearLimits, limitEnds, limitIn, mayAsk, preflightOn, pushed, recordLimit, requeueNotReady, stackWhy, usageLimit, waitMark } = await import('../lib/preflight.mjs');
+const { PAUSES, checked, clearLimits, limitEnds, limitIn, limitOn, mayAsk, preflightOn, pushed, recordLimit, requeueNotReady, runsOn, stackWhy, usageLimit, waitMark } = await import('../lib/preflight.mjs');
 const { holdReason, nextIndex, pick, stackKeys, takeNext } = await import('../lib/queuectl.mjs');
 const MIN = 60 * 1000, HOUR = 60 * MIN;
 const found = { why: 'w', heads: { 'o/hub#1': 'a', 'o/free#2': 'b' } };
@@ -45,6 +45,8 @@ test('what Miu queued by itself asks for two stacks at a time, and one waiting f
   line[0].notReady.person = true;
   assert.ok(mayAsk(line, line[2]), 'one that needs a person makes room');
   assert.deepEqual([...stackKeys(line)], ['o/hub#2']);
+  line[1].notReady.person = true; line[1].by = 'person';
+  assert.deepEqual([...stackKeys(line)], [], 'a person\'s own entry too');
 });
 
 test('a run that found out itself goes back first, and its tries go on', () => {
@@ -52,7 +54,7 @@ test('a run that found out itself goes back first, and its tries go on', () => {
   assert.equal(requeueNotReady(line, entry, found, 0).notReady.tries, 5);
   assert.deepEqual(line.map((q) => q.pr), [1, 5]);
   assert.equal(requeueNotReady(line, entry, null).notReady, undefined);
-  assert.equal(line.length, 2);
+  assert.deepEqual(line.map((q) => q.pr), [5, 1], 'at the usage limit: to the back');
 });
 
 test('a check that throws or hangs says ready, and is logged', async () => {
@@ -108,6 +110,25 @@ test('the usage limit: found in the CLI\'s own errors, held until it ends, the s
   assert.ok(usageLimit(runs, 'codex', 'plan', at + 30 * 24 * HOUR), 'then a person');
   clearLimits(runs);
   assert.equal(usageLimit(runs, 'codex', 'plan', at), null);
+});
+
+test('a request runs on its own model\'s account, for the dashboard and for its run alike, and only that account\'s limit holds it', () => {
+  const both = { claude: 'plan', codex: 'api' };
+  assert.deepEqual(runsOn('gpt-6-luna', both), { engine: 'codex', mode: 'api', model: 'gpt-6-luna' });
+  assert.deepEqual(runsOn('claude-opus-5-5', {}), { engine: 'claude', mode: 'plan', model: 'claude-opus-5-5' });
+  // Auto: the first that is on and signed in; its run is told which.
+  for (const [on, ready, engine] of [[both, null, 'claude'], [both, new Set(['codex']), 'codex'], [{ claude: 'off', codex: 'plan' }, null, 'codex'], [both, new Set(), null], [{ claude: 'off', codex: 'off' }, null, null]]) assert.equal(runsOn('auto', on, ready).engine, engine);
+  for (const m of ['auto', 'gpt-6-luna', 'claude-opus-5-5']) { const a = runsOn(m, both, new Set(['codex'])); assert.equal(runsOn(a.model).engine, a.engine, m); }
+
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-pre-runs-'));
+  recordLimit(runs, 'claude', 'plan', 'usage limit');
+  assert.match(limitOn(runs, runsOn('claude-opus-5-5')).why, /usage limit is reached/);
+  assert.ok(limitOn(runs, runsOn('claude-opus-5-5')).until > Date.now());
+  assert.equal(limitOn(runs, runsOn('gpt-6-luna')), null);
+  assert.equal(limitOn(runs, runsOn('claude-opus-5-5', { claude: 'api' })), null, 'another account');
+  const line = [{ pr: 1 }, { pr: 2, launch: { model: 'gpt-6-luna' } }], hold = (q) => limitOn(runs, runsOn(q.launch?.model ?? 'claude-opus-5-5'));
+  assert.deepEqual(line.map((q) => holdReason(q, { ...st, hold })), ['account', null]);
+  assert.equal(nextIndex(line, { ...st, hold }), 1);
 });
 
 test('a line saved before the checks starts and waits as it did', () => {
