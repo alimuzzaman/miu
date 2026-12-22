@@ -1,0 +1,12 @@
+[
+  {"run": "1110 1203101652", "issues": ["blocker", "blocker-business", "major", "major", "major-ci", "blocker-business"], "claims": {"pass": 14, "fail": 4, "pass+blocked": 11, "pass+fail": 2, "blocked+pass": 1}},
+  {"run": "1110 1203192601", "issues": ["blocker-business", "blocker-business", "major"], "claims": {"pass": 22, "fail": 2, "blocked": 11, "pass+blocked": 1}},
+  {"run": "1110 1205041046", "issues": ["blocker-business"], "claims": {"pass": 35, "fail": 2}},
+  {"run": "1294 1219133204", "issues": ["blocker-business", "major-business"], "claims": {"pass": 18, "fail": 1}},
+  {"run": "916 1115124348", "issues": ["blocker", "major", "major-business"], "claims": {"fail": 2, "pass": 15}},
+  {"run": "813 1216152357", "issues": ["blocker", "major-business", "major-business", "major-business"], "claims": {"pass": 37, "fail": 5, "untestable": 1, "blocked": 2}},
+  {"run": "818 1213065034", "issues": ["major-ci", "major-business"], "claims": {"fail": 3, "pass": 34, "blocked": 6}},
+  {"run": "826 1209134146", "issues": ["blocker", "blocker-business", "major"], "claims": {"pass": 14, "fail": 2, "untestable": 1, "skipped": 1}},
+  {"run": "311 1119002148", "issues": ["blocker-business"], "claims": {"pass": 15, "fail": 2}},
+  {"run": "564 1218120147", "issues": ["major-ci", "major-business"], "claims": {"pass": 4, "fail": 1, "untestable": 1}}
+]
