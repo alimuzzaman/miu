@@ -10,7 +10,9 @@
 #   qa-evidence note  <label> <file>              attach an existing file
 #   qa-evidence list                              print the ledger
 #
-# Each call prints the evidence id (ev-001, ...) on the last line of stdout.
+# Each call prints the evidence id (ev-001, ...) on the last line of stdout, once
+# the file and its ledger row are both saved. No id means nothing to cite: the
+# call says why and exits non-zero.
 set -uo pipefail
 
 EVIDENCE_DIR="${QA_EVIDENCE_DIR:-${QA_RUN_DIR:-$PWD/qa-run}/evidence}"
@@ -19,11 +21,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$EVIDENCE_DIR"
 touch "$LEDGER"
 
-next_id() {
-  local n
-  n=$(wc -l < "$LEDGER" | tr -d ' ')
-  printf 'ev-%03d' $((n + 1))
-}
+next_id() { node "$HERE/../lib/evidenceid.mjs" "$EVIDENCE_DIR"; }
 
 record() { # id kind label file exit extra_json
   node -e '
@@ -61,7 +59,7 @@ publish() { # publish <name>...: redact the staged files, then move each into ev
     echo "qa-evidence: could not redact the capture, so it is not kept; take it again" >&2
     exit 5
   fi
-  for f in "$@"; do mv -f "$STAGE/$f" "$EVIDENCE_DIR/$f"; done
+  for f in "$@"; do mv -f "$STAGE/$f" "$EVIDENCE_DIR/$f" || exit 5; done
 }
 
 cmd="${1:-}"; shift || true
@@ -69,7 +67,7 @@ case "$cmd" in
   run)
     label="$1"; shift
     [[ "${1:-}" == "--" ]] && shift
-    id=$(next_id); file="$id.log"
+    id=$(next_id) || exit 1; file="$id.log"
     {
       printf '$ %s\n' "$*"
       "$@" 2>&1
@@ -83,12 +81,11 @@ case "$cmd" in
       head -n 25 "$EVIDENCE_DIR/$file"; echo "... ($((lines - 65)) lines cut; the full output is in evidence/$file) ..."; tail -n 40 "$EVIDENCE_DIR/$file"
     else cat "$EVIDENCE_DIR/$file"; fi
     code=$(tail -n1 "$EVIDENCE_DIR/$file" | sed -E 's/\[exit ([0-9]+)\]/\1/')
-    record "$id" cmd "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({cmd: process.argv.slice(1).join(" ")}))' "$@")"
-    echo "$id"
+    record "$id" cmd "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({cmd: process.argv.slice(1).join(" ")}))' "$@")" && echo "$id"
     ;;
   http)
     label="$1"; shift
-    id=$(next_id); file="$id.http"
+    id=$(next_id) || exit 1; file="$id.http"
     curl -sS -D - --max-time 60 "$@" -o "$STAGE/$id.body" > "$STAGE/$file" 2>&1
     code=$?
     touch "$STAGE/$id.body"
@@ -96,8 +93,7 @@ case "$cmd" in
     publish "$file" "$id.body"
     status=$(head -n1 "$EVIDENCE_DIR/$file" | awk '{print $2}')
     cat "$EVIDENCE_DIR/$file"
-    record "$id" http "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({status: process.argv[1] || null, args: process.argv.slice(2).join(" ")}))' "$status" "$@")"
-    echo "$id"
+    record "$id" http "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({status: process.argv[1] || null, args: process.argv.slice(2).join(" ")}))' "$status" "$@")" && echo "$id"
     ;;
   shot)
     # Positional: label url [WxH] [login-url]; then any number of
@@ -108,31 +104,28 @@ case "$cmd" in
     done
     label="${pos[0]}"; url="${pos[1]}"; size="${pos[2]:-1280x800}"; auth="${pos[3]:-}"
     marks_json=$(node -e 'console.log(JSON.stringify(process.argv.slice(1).map((m) => { const i = m.indexOf("|"); return i < 0 ? { selector: m, note: "" } : { selector: m.slice(0, i).trim(), note: m.slice(i + 1).trim() }; })))' "${marks[@]+"${marks[@]}"}")
-    id=$(next_id); file="$id.png"
+    id=$(next_id) || exit 1; file="$id.png"
     QA_MARKS="$marks_json" node "$HERE/../lib/shot.mjs" "$url" "$EVIDENCE_DIR/$file" "$size" "$auth" > "$STAGE/$id.console.json"
     code=$?
     publish "$id.console.json"
     cat "$EVIDENCE_DIR/$id.console.json"
-    record "$id" shot "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({url: process.argv[1], size: process.argv[2], console: process.argv[3], marks: JSON.parse(process.argv[4])}))' "$url" "$size" "$id.console.json" "$marks_json")"
-    echo "$id"
+    record "$id" shot "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({url: process.argv[1], size: process.argv[2], console: process.argv[3], marks: JSON.parse(process.argv[4])}))' "$url" "$size" "$id.console.json" "$marks_json")" && echo "$id"
     ;;
   clip)
     label="$1"; steps="$2"; size="${3:-1280x800}"; auth="${4:-}"
-    id=$(next_id); file="$id.gif"
+    id=$(next_id) || exit 1; file="$id.gif"
     node "$HERE/../lib/clip.mjs" "$steps" "$EVIDENCE_DIR/$file" "$size" "$auth" > "$STAGE/$id.console.json"
     code=$?
     publish "$id.console.json"
     cat "$EVIDENCE_DIR/$id.console.json"
-    record "$id" clip "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({steps: require("path").basename(process.argv[1]), size: process.argv[2], console: process.argv[3]}))' "$steps" "$size" "$id.console.json")"
-    echo "$id"
+    record "$id" clip "$label" "$file" "$code" "$(node -e 'console.log(JSON.stringify({steps: require("path").basename(process.argv[1]), size: process.argv[2], console: process.argv[3]}))' "$steps" "$size" "$id.console.json")" && echo "$id"
     ;;
   note)
     label="$1"; src="$2"
-    id=$(next_id); ext="${src##*.}"; file="$id.$ext"
+    id=$(next_id) || exit 1; ext="${src##*.}"; file="$id.$ext"
     cp "$src" "$STAGE/$file" || exit 1
     publish "$file"
-    record "$id" file "$label" "$file" "" "{}"
-    echo "$id"
+    record "$id" file "$label" "$file" "" "{}" && echo "$id"
     ;;
   list)
     cat "$LEDGER"

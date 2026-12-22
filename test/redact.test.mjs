@@ -73,7 +73,7 @@ test('a synthetic cookie in a request, a response, a command and a note is in no
     fs.writeFileSync(note, JSON.stringify({ cookies: [{ name: `wordpress_${HASH}`, value: VALUE }] }));
     assert.equal((await sh(['note', 'state', note], env)).code, 0);
   } finally { server.close(); }
-  const files = fs.readdirSync(path.join(dir, 'evidence')).filter((f) => f !== '.staging');
+  const files = fs.readdirSync(path.join(dir, 'evidence')).filter((f) => !f.startsWith('.'));
   assert.deepEqual(fs.readdirSync(path.join(dir, 'evidence', '.staging')), [], 'nothing left in staging');
   assert.ok(files.includes('index.jsonl') && files.some((f) => f.endsWith('.http')) && files.some((f) => f.endsWith('.body')));
   for (const f of files) {
@@ -93,6 +93,6 @@ test('a capture that cannot be redacted is not kept: no evidence file, no ledger
   assert.equal(r.code, 5, r.out);
   assert.match(r.out, /could not redact the capture/);
   assert.doesNotMatch(r.out, new RegExp(SIG));
-  assert.deepEqual(fs.readdirSync(path.join(dir, 'evidence')).filter((f) => f !== '.staging').filter((f) => f !== 'index.jsonl'), []);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'evidence')).filter((f) => !f.startsWith('.')).filter((f) => f !== 'index.jsonl'), []);
   assert.equal(fs.readFileSync(path.join(dir, 'evidence', 'index.jsonl'), 'utf8'), '');
 });
