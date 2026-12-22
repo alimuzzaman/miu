@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { nextResult, unfinishedChecks } from '../lib/nextresult.mjs';
+import { nextResult, openChecks } from '../lib/nextresult.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const EV = ['ev-001', 'ev-002'];
@@ -46,6 +46,8 @@ test('the table: OK, OK with open problems, NOT OK', () => {
     blocker: { issues: ['blocker', 'major'], claims: ['fail'], checks: slow },
     ci: { issues: ['major-ci'] },
     nothing: { claims: ['blocked'] },
+    suite: { checks: '- PHP tests: FAILED (exit 1), passes on dev, so this PR introduced it\n\n- JavaScript tests: FAILED (exit 1), dev timed out after 1800s. No comparison.\n' },
+    devToo: { checks: '- PHP tests: FAILED (exit 1), also fails on dev, so it is not from this PR\n' },
   });
   assert.deepEqual(Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v.headline])), {
     clean: 'OK.',
@@ -56,6 +58,8 @@ test('the table: OK, OK with open problems, NOT OK', () => {
     blocker: 'NOT OK: 1 new blocker, 1 new major problem, 1 failed claim, PHP tests did not finish.',
     ci: 'NOT OK: 1 new blocker.',
     nothing: 'NO RESULT. 1 of 1 claim not tested.',
+    suite: 'OK with open problems: PHP tests failed (passes on dev), JavaScript tests failed (dev did not finish).',
+    devToo: 'OK with open problems: PHP tests failed (dev fails too, not shown to be the same failure).',
   });
 });
 
@@ -74,12 +78,29 @@ test('the runs whose NOT OK was right stay NOT OK', () => {
   for (const [run, x] of Object.entries(r)) assert.equal(x.result, 'not_ok', `${run}: ${x.headline}`);
 });
 
-test('a check that never gave an answer for the PR is unfinished; a failed or skipped one is not', () => {
-  assert.deepEqual(unfinishedChecks([
+test('a check is open when it gave no answer or failed, unless dev is shown to fail the same way, which no record shows yet', () => {
+  assert.deepEqual(openChecks([
     '# Fast checks on the PR head', '', '- A: timed out after 1800s. No result.', '', '- B: running', '- C: waiting',
     '- D: FAILED (exit 1), also fails on dev, so it is not from this PR', '', '```', 'The process "phpunit" exceeded the timeout of 300 seconds.', '```',
-    '- E: FAILED (exit 1), dev timed out after 1800s. No comparison.', '- F: not run (diff does not touch it)', '- G: passed'].join('\n')), ['A', 'B', 'C', 'D']);
-  assert.deepEqual(unfinishedChecks(null), []);
+    '- E: FAILED (exit 1), dev timed out after 1800s. No comparison.', '- F: not run (diff does not touch it)', '- G: passed',
+    '- H: FAILED (exit 2), also fails on dev, so it is not from this PR', '- I: FAILED (exit 2), passes on dev, so this PR introduced it',
+    '- J: FAILED (exit 2), could not be compared with dev (the dev checkout failed)', '- K: FAILED (exit 2)'].join('\n')),
+  ['A did not finish', 'B did not finish', 'C did not finish', 'D did not finish', 'E failed (dev did not finish)', 'H failed (dev fails too, not shown to be the same failure)', 'I failed (passes on dev)', 'J failed (not compared with dev)', 'K failed (not compared with dev)']);
+  assert.deepEqual(openChecks(null), []);
+});
+
+test('--must-stay: the report names each run on the list, and fails when one is missing or no longer NOT OK', () => {
+  const root = folder({ 'shop-12-model-0101000000-l2': { issues: ['blocker'] }, 'shop-13-model-0102000000': {} });
+  const file = path.join(root, '..', `${path.basename(root)}.json`);
+  const check = (...runs) => {
+    fs.writeFileSync(file, JSON.stringify(runs.map((run) => ({ run }))));
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'bin/qa-replay'), root, '--must-stay', file], { encoding: 'utf8' });
+    return [r.status, r.stdout.match(/Must stay NOT OK: .*/)?.[0]];
+  };
+  assert.deepEqual(check('12 0101000000'), [0, 'Must stay NOT OK: 1 of 1 do.']);
+  assert.deepEqual(check('12 0101000000', '13 0102000000'), [1, 'Must stay NOT OK: 1 of 2 do.']);
+  assert.deepEqual(check('99 0101000000'), [1, 'Must stay NOT OK: 0 of 1 do.']);
+  fs.rmSync(file);
 });
 
 test('it writes nothing in the runs, and says which it could not read', () => {

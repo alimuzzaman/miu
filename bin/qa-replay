@@ -1,18 +1,23 @@
 #!/usr/bin/env node
-// qa-replay <runs-folder> [--json]
+// qa-replay <runs-folder> [--json] [--must-stay <list.json>]
 //
 // Reads finished runs and prints, per run, the result it reported beside the
 // one lib/nextresult.mjs gives now. It only counts again: no agent, no site, no
 // network, and it writes nothing. Run it as the account that owns the runs: a
 // run's waivers.json counts only for its owner (lib/waivers.mjs).
+//
+// --must-stay names runs whose NOT OK was right, as [{ "run": "<PR> <time>" }]
+// (test/fixtures/must-stay-not-ok.json): the report says what each one is now,
+// and the exit code is 1 when one is missing or no longer NOT OK.
 import fs from 'node:fs';
 import path from 'node:path';
 import { validate, computeVerdict, loadLedger, forMember, blocks } from '../lib/report.mjs';
 import { loadRunWaivers, memberMatcher } from '../lib/waivers.mjs';
-import { nextResult, unfinishedChecks, RESULTS } from '../lib/nextresult.mjs';
+import { nextResult, openChecks, RESULTS } from '../lib/nextresult.mjs';
 
 const [root, ...flags] = process.argv.slice(2);
-if (!root || !fs.existsSync(root)) { console.error('usage: qa-replay <runs-folder> [--json]'); process.exit(2); }
+const listFile = flags.includes('--must-stay') ? flags[flags.indexOf('--must-stay') + 1] ?? '' : null;
+if (!root || !fs.existsSync(root) || (listFile !== null && !fs.existsSync(listFile))) { console.error('usage: qa-replay <runs-folder> [--json] [--must-stay <list.json>]'); process.exit(2); }
 const text = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
 const json = (f) => { try { return JSON.parse(text(f)); } catch { return null; } };
 
@@ -33,11 +38,19 @@ for (const run of fs.readdirSync(root).sort()) {
       ...own.issues.filter((i) => blocks(i) || (i.severity === 'major' && !i.unconfirmed && !i.waived && !i.already_on_dev)).map((i) => short(i.title)),
       ...own.criteria.filter((c) => !c.waived_with && !c.already_on_dev_with && Object.values(c.results).some((v) => v.status === 'fail')).map((c) => `claim fails: ${short(c.claim)}`),
     ];
-    rows.push({ run, open, old: old.verdict, today: computeVerdict(own), ...nextResult(own, { unfinished: unfinishedChecks(text(path.join(dir, 'context/fast-checks.md'))) }) });
+    rows.push({ run, open, old: old.verdict, today: computeVerdict(own), ...nextResult(own, { checks: openChecks(text(path.join(dir, 'context/fast-checks.md'))) }) });
   } catch (e) { skipped.push(`${run} (${e.message})`); }
 }
 
-if (flags.includes('--json')) console.log(JSON.stringify({ rows, skipped }, null, 1));
+// A run's folder is <repo>-<PR>-<model>-<time>, with a lane or a label at times.
+const must = (listFile === null ? [] : JSON.parse(fs.readFileSync(listFile, 'utf8'))).map(({ run }) => {
+  const [pr, time] = run.split(' ');
+  const found = rows.filter((r) => r.run.includes(`-${pr}-`) && r.run.includes(`-${time}`));
+  return { want: run, run: found[0]?.run ?? null, result: found[0]?.result ?? null, ok: found.length === 1 && found[0].result === 'not_ok' };
+});
+if (must.some((m) => !m.ok)) process.exitCode = 1;
+
+if (flags.includes('--json')) console.log(JSON.stringify({ rows, skipped, must }, null, 1));
 else {
   const OLD = { ...RESULTS, partial: 'PARTIALLY OK' };
   const name = (v) => OLD[v] ?? v;
@@ -46,6 +59,10 @@ else {
   console.log(`${rows.length} finished runs.\n\n| Reported | ${news.map((v) => `now ${name(v)}`).join(' | ')} | Total |\n|---|${'---|'.repeat(news.length + 1)}`);
   for (const o of olds) console.log(`| ${name(o)} | ${news.map((v) => rows.filter((r) => r.old === o && r.result === v).length).join(' | ')} | ${rows.filter((r) => r.old === o).length} |`);
   console.log(`| Total | ${news.map((v) => rows.filter((r) => r.result === v).length).join(' | ')} | ${rows.length} |`);
+  if (must.length) {
+    console.log(`\nMust stay NOT OK: ${must.filter((m) => m.ok).length} of ${must.length} do.\n\n| Run | Now | |\n|---|---|---|`);
+    for (const m of must) console.log(`| ${m.run ?? m.want} | ${m.result ? name(m.result) : 'not found'} | ${m.ok ? 'as it must' : '**WRONG**'} |`);
+  }
   console.log('\n| Run | Reported | Today\'s rules | New headline | Open problems |\n|---|---|---|---|---|');
   for (const r of rows) console.log(`| ${r.run} | ${name(r.old)} | ${name(r.today)} | ${cell(r.headline)} | ${cell(r.open.join('; '))} |`);
   if (skipped.length) console.log(`\nNot replayed: ${skipped.join(', ')}.`);
