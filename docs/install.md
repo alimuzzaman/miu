@@ -252,7 +252,10 @@ before it starts a test, and again once the test has claimed its place
 
 A request leaves the line for good once its run has its place and these checks
 have passed (`claimed` in the run's `qa-run.json`). A run that dies before that
-puts it back, three starts at most; one a person stopped does not.
+puts it back; one a person stopped does not. After three such starts the request
+stays in the line and needs a person, with the last error beside it. It asks for
+no stack and the others go on. Starting or releasing it tries again, three times
+more, and so does a new push.
 
 A check that fails or takes over 20 seconds is logged and the test starts.
 **Settings → Check that a test can finish before it starts** turns the checks
