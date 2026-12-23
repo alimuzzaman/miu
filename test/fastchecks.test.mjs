@@ -65,3 +65,15 @@ test('a command counts until its process group is empty, and what is left is kil
   assert.equal(ended, true);
   assert.equal(alive(), false);
 });
+
+test('new failures are run again after dev, and the text says how many did not come back', async () => {
+  const go = async (dev, once) => {
+    const fast = createFastChecks({ checks: [{ label: 'Tests' }], write: () => {}, log: () => {} });
+    await fast.runAll({ prDir: 'pr', devDir: () => 'dev', run: async (_, dir) => (dir === 'pr' ? { status: 1, out: 'x' } : { status: dev, out: '' }), again: async () => once });
+    return fast.lines.get('Tests').split('\n')[0];
+  };
+  assert.equal(await go(0, null), '- Tests: FAILED (exit 1), passes on dev, so this PR introduced it');
+  assert.equal(await go(0, { gone: 0, left: 2 }), '- Tests: FAILED (exit 1), passes on dev, so this PR introduced it');
+  assert.equal(await go(0, { gone: 2, left: 0 }), '- Tests: FAILED (exit 1), passes on dev. Run again twice, 2 of the 2 failures dev does not have passed both times: not from this PR unless you can show it');
+  assert.match(await go(1, { gone: 1, left: 1 }), /^- Tests: FAILED \(exit 1\), also fails on dev, .* 1 of the 2 failures/);
+});

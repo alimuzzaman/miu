@@ -332,3 +332,14 @@ test('a run that found its place taken goes back first in line, and to the back 
   requeueBeside(line, q);
   assert.deepEqual(line.map((x) => x.pr), [5, 1]);
 });
+
+test('what the rules leave out waits for a person when they decide for every request', () => {
+  const skips = (q) => q.pr === 2, st = { mode: 'auto', paused: false };
+  for (const by of ['auto', 'github']) {
+    assert.equal(holdReason({ repo: 'a/b', pr: 2, by }, { ...st, skips }), 'rule', by);
+    assert.equal(holdReason({ repo: 'a/b', pr: 1, by }, { ...st, skips }), null, by);
+    assert.equal(holdReason({ repo: 'a/b', pr: 2, by }, st), null, by);
+  }
+  assert.equal(holdReason({ repo: 'a/b', pr: 2, by: 'person' }, { ...st, skips }), null);
+  assert.equal(nextIndex([{ repo: 'a/b', pr: 2, by: 'github' }, { repo: 'a/b', pr: 1, by: 'auto' }], { ...st, skips }), 1);
+});

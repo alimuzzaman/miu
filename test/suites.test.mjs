@@ -4,8 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { suiteRecord, suiteOutput, compareSuite, plainError } from '../lib/suites.mjs';
-import { nextResult, openChecks, alsoOnDev, besideOld } from '../lib/nextresult.mjs';
+import { suiteRecord, suiteOutput, compareSuite, plainError, filesToRepeat, goneAgain } from '../lib/suites.mjs';
+import { nextResult, openChecks, alsoOnDev, failedOnce, besideOld } from '../lib/nextresult.mjs';
 import { computeVerdict } from '../lib/report.mjs';
 import { markWaived, issueId, savedText } from '../lib/waivers.mjs';
 
@@ -192,4 +192,41 @@ test('a waiver counts only for the finding it was given for, not for one with it
   const rule = { kind: 'business', severity: 'blocker', rule: 'Never touch other plugins.', title: 'It edits a file', evidence: ['ev-001', 'ev-002'] };
   assert.deepEqual(run({ kind: 'business', rule: 'Never touch other plugins.', title: 'Said in other words', severity: 'blocker' }, rule), ['ok', 'ok', 0]);
   assert.deepEqual(run({ kind: 'business', rule: 'Another rule.', title: 'It edits a file', severity: 'blocker' }, rule), ['ok', 'not_ok', 1]);
+});
+
+// Vitest's own words for a run: the failed tests, then how many files ran.
+const vitest = (failed, passed = 1) => {
+  const files = new Set(failed.map(([name]) => name.split(' > ')[0])).size;
+  const rule = '⎯'.repeat(10);
+  return `${failed.length ? `${rule} Failed Tests ${failed.length} ${rule}\n\n${failed.map(([name, error], k) => ` FAIL  ${name}\n${error}\n${rule}[${k + 1}/${failed.length}]${rule}\n`).join('\n')}\n` : ''} Test Files  ${files ? `${files} failed${passed ? ' | ' : ''}` : ''}${passed ? `${passed} passed` : ''} (${files + passed})\n      Tests  ${failed.length ? `${failed.length} failed | ` : ''}9 passed (${failed.length + 9})\n   Start at  10:00:00\n   Duration  1.00s\n`;
+};
+const slow = ['src/a.test.ts > limits > keeps its limit', 'Error: Test timed out in 5000ms.'], cut = ['src/b.test.ts > reads it all', 'TypeError: fetch failed'];
+const runs = (...outs) => outs.map((out) => ({ status: / FAIL {2}/.test(out) ? 1 : 0, out }));
+
+test('a new failure that passes twice when its file runs again is said and not counted; one that comes back once is', () => {
+  const suite = { pr: rec(vitest([slow, cut])), dev: { commit: 'bbb', finished: true, exit: 0, failed: [] } };
+  const files = filesToRepeat(suite);
+  assert.deepEqual(files, ['src/a.test.ts', 'src/b.test.ts']);
+  const text = (gone) => { const suites = { Tests: { ...suite, gone } }; return nextResult(passed, { checks: openChecks('- Tests: FAILED (exit 1), passes on dev\n', suites), onDev: alsoOnDev(suites), once: failedOnce(suites) }).headline; };
+  assert.equal(text(goneAgain(suite, files, runs(vitest([], 2), vitest([], 2)))), 'OK. 2 tests failed once and passed when run again.');
+  assert.equal(text(goneAgain(suite, files, runs(vitest([], 2), vitest([cut])))), 'OK with open problems: Tests: 1 new failure (src/b.test.ts > reads it all). 1 test failed once and passed when run again.');
+  assert.equal(text([]), 'OK with open problems: Tests: 2 new failures (src/a.test.ts > limits > keeps its limit, src/b.test.ts > reads it all).');
+});
+
+test('a run again proves nothing unless it finished and ran every file', () => {
+  const suite = { pr: rec(vitest([slow, cut])), dev: { commit: 'bbb', finished: true, exit: 0, failed: [] } }, files = filesToRepeat(suite), good = vitest([], 2);
+  for (const second of [{ status: 0, out: vitest([], 1) }, { status: 0, out: '' }, { status: 1, out: 'No test files found, exiting with code 1' }, { status: 124, out: good, timeoutSeconds: 300 }, { notRun: 'the run is ending' }]) {
+    assert.deepEqual(goneAgain(suite, files, [{ status: 0, out: good }, second]), [], JSON.stringify(second));
+  }
+  assert.deepEqual(goneAgain(suite, files, []), []);
+});
+
+test('only a few new Vitest failures are run again: not PHPUnit, not one dev has, not a name that is no plain file', () => {
+  const dev = { commit: 'bbb', finished: true, exit: 1, failed: rec(vitest([cut]), 'dev').failed };
+  assert.deepEqual(filesToRepeat({ pr: rec(vitest([slow, cut])), dev }), ['src/a.test.ts']);
+  assert.equal(filesToRepeat({ pr: rec(vitest([cut])), dev }), null);
+  assert.equal(filesToRepeat({ pr: rec(php(['A::one', 'broken'])), dev: { ...dev, failed: [] } }), null);
+  const none = { commit: 'bbb', finished: true, exit: 0, failed: [] };
+  for (const name of ["src/a';id;'.test.ts > x", '../a.test.ts > x', '-c.test.ts > x', '/etc/a.test.ts > x', 'src/a.ts > x']) assert.equal(filesToRepeat({ pr: rec(vitest([[name, 'broken']])), dev: none }), null, name);
+  assert.equal(filesToRepeat({ pr: rec(vitest(Array.from({ length: 21 }, (_, k) => [`src/a.test.ts > t${k}`, 'broken']))), dev: none }), null);
 });

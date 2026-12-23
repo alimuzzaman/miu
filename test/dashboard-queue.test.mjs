@@ -91,6 +91,19 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     assert.equal(a.mode, 'auto');
     assert.match((await (await api('/api/queue/control', { mode: 'sometimes' })).json()).error, /auto or manual/);
   } finally { await stop(dash); }
+
+  // With the rules deciding for every request, what GitHub asked for waits, and says why; a person's pick does not.
+  fs.writeFileSync(path.join(runs, '.queue.json'), JSON.stringify([{ repo: 'acme/x', pr: 1, by: 'github', why: '/miu from sam', at: 1 }, { repo: 'acme/x', pr: 2, by: 'person', held: true, why: 'x', at: 1 }]));
+  dash = await startDashboard();
+  try {
+    assert.equal((await (await api('/api/queue/control', { paused: true })).json()).paused, true);
+    const c = await (await api('/api/config', { rulesForAll: true, rules: [{ field: 'author', op: 'is', value: 'sam', action: 'test' }], ruleDefault: 'skip' })).json();
+    assert.equal(c.rulesForAll, true);
+    await api('/api/queue/control', { paused: false });
+    const s = await cli('status');
+    assert.match(s.out, /1\. acme\/x#1 {2}left out by the rules in Settings/);
+    assert.match(s.out, /2\. acme\/x#2 {2}held/);
+  } finally { await stop(dash); }
 });
 
 test('the CLI says so when no dashboard answers', { timeout: 30000 }, () => {

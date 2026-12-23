@@ -443,7 +443,7 @@ const CONFIG_FILE = path.join(RUNS, '.config.json');
 // PR whose head moves past it (a new PR or a new push) is tested on its own;
 // the backlog that was already open is tested only when someone asks.
 // connections: how each engine is reached, plan | api | off (lib/connections.mjs).
-const DEFAULTS = { autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, preflight: true, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
+const DEFAULTS = { autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, preflight: true, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', rulesForAll: false, fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
 const getConfig = () => { const c = { ...DEFAULTS, ...(readJson(CONFIG_FILE) ?? {}) }; c.connections = { ...conn.DEFAULT_MODES, ...c.connections }; c.fix = { ...DEFAULTS.fix, ...c.fix }; c.labels = labelNames(c.labels); return c; };
 // The label names by role (Settings → GitHub and notices), in this process and
 // in the GitHub signal reader. A run gets them with --labels.
@@ -487,7 +487,7 @@ async function setConfig(patch) {
     if (heads && !next.autoTest) next.baseline = heads;
     next.autoTest = patch.autoTest;
   }
-  for (const k of ['post', 'slack', 'commands', 'testConflicts', 'preflight']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
+  for (const k of ['post', 'slack', 'commands', 'testConflicts', 'preflight', 'rulesForAll']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
   // Turn one repo on or off; only repos with a test profile can be on.
   if (gh.validRepo(patch.repo) && typeof patch.on === 'boolean' && profiled().has(patch.repo)) {
     const cur = new Set(Array.isArray(next.repos) ? next.repos : [...profiled().keys()]);
@@ -630,7 +630,13 @@ function saveQueue() {
 const queueState = () => {
   const c = getConfig(), seen = new Map();
   const hold = (q) => { const m = q.launch?.model ?? c.model; if (!seen.has(m)) seen.set(m, accountHold(m, c)); return seen.get(m); };
-  return { mode: modeOf(c), paused: !!c.paused, hold };
+  return { mode: modeOf(c), paused: !!c.paused, hold, skips: c.rulesForAll ? (q) => leftOut(q, c) : null };
+};
+// Whether the rules leave an entry's pull request out. One not listed yet (the
+// dashboard just started) waits until it is.
+const leftOut = (q, c) => {
+  const p = prCache.list.find((x) => x.repo === q.repo && x.number === q.pr);
+  return !p || prRules.decide(c.rules ?? [], c.ruleDefault ?? 'test', p).action === 'skip';
 };
 // An entry as it is shown: why it waits, and until when.
 const waitsOf = (q, st = queueState()) => {
@@ -859,7 +865,8 @@ async function postPicked(target, { force, by }) {
 }
 setInterval(() => { try { ciScan(); } catch (e) { console.error('ci:', e.message); } }, 10 * 1000);
 // Why automatic testing leaves a PR alone, or null: a draft, qa:skip, or the
-// rules in Settings (lib/prrules.mjs). The Test button and /miu ignore this.
+// rules in Settings (lib/prrules.mjs). The Test button ignores this; /miu and
+// the request labels too, unless the rules decide for all (queueState's skips).
 const skipReason = (p) => {
   if (p.isDraft) return 'Draft';
   if (p.labels.includes(L().skip)) return `Labelled ${L().skip}`;
@@ -973,7 +980,9 @@ async function enqueuePair(repo, pr, why, by = 'auto', label = null) {
   let keys = [];
   try { keys = Object.values(await partnersOf(repo, pr)).map((x) => `${x.repo}#${x.number}`); } catch (e) { console.error('pair lookup:', e.message); }
   const liveKeys = liveRuns().flatMap(runKeys);
-  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k) || liveKeys.includes(k))) return { ok: true, queued: false, pairedWith: keys };
+  // One the rules leave out does not start, so it does not stand for this one.
+  const st = queueState();
+  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k && holdReason(q, st) !== 'rule') || liveKeys.includes(k))) return { ok: true, queued: false, pairedWith: keys };
   return enqueue(repo, pr, why, { by, label });
 }
 
@@ -1181,7 +1190,7 @@ async function pump() {
   const checks = preflightOn(getConfig());
   // A push starts the count again. With the checks off nothing waits for them, and one that waits for a person asks for no stack.
   // One whose starts all died waits for a person or a push, whatever the setting.
-  const again = queue.filter((q) => q.notReady && (pushed(q.notReady, headNow) || (!q.notReady.died && (!checks || ['manual', 'held'].includes(holdReason(q, queueState()))))));
+  const again = queue.filter((q) => q.notReady && (pushed(q.notReady, headNow) || (!q.notReady.died && (!checks || ['manual', 'held', 'rule'].includes(holdReason(q, queueState()))))));
   for (const q of queue) { const key = `${q.repo}#${q.pr}`; if (q.notReady?.died && !q.notReady.heads[key] && headNow(key)) { q.notReady.heads[key] = headNow(key); saveQueue(); } }
   for (const q of again) delete q.notReady;
   // The checks see to each entry on its own; without them, one waiting for its stack holds the line.
@@ -2050,15 +2059,16 @@ async function scanCommands() {
       enqueue(repo, pr, `/miu from ${c.user.login}`, { full, note: note ? `${c.user.login}: ${note}` : '', by: 'github', asked: true });
       await gh.rest('POST', `repos/${repo}/issues/comments/${c.id}/reactions`, { body: { content: 'eyes' } }).catch(() => {});
       console.log(`queued ${repo}#${pr} from /miu by ${c.user.login}${full ? ' (full)' : ''}`);
-      // Manual mode: say it waits for a person, once per trigger (lib/cmdreply.mjs).
+      // Manual mode, or left out by the rules: say it waits for a person, once per trigger (lib/cmdreply.mjs).
       // Recorded before the post, so nothing ever posts it twice.
       const entry = queue.find((x) => x.repo === repo && x.pr === pr);
       const onDisk = readJson(CMD_FILE)?.replied ?? [];
-      if (needsReply({ entry, mode: queueState().mode, replied: [...st.replied, ...onDisk], commentId: c.id })) {
+      const waitsFor = needsReply({ entry, mode: queueState().mode, skips: queueState().skips, replied: [...st.replied, ...onDisk], commentId: c.id });
+      if (waitsFor) {
         st.replied = [...new Set([...onDisk, ...st.replied, c.id])].slice(-5000);
         // done already holds this comment and since is still the scan's start: a crash after the post neither replies nor queues again.
         fs.writeFileSync(CMD_FILE, JSON.stringify({ ...st, replied: st.replied }, null, 2));
-        const body = waitsReply({ publicUrl: authCfg().publicUrl, marker: project().marker, commentId: c.id, paused: queueState().paused });
+        const body = waitsReply({ publicUrl: authCfg().publicUrl, marker: project().marker, commentId: c.id, why: waitsFor, paused: queueState().paused });
         await gh.rest('POST', `repos/${repo}/issues/${pr}/comments`, { body: { body } })
           .then(() => console.log(`replied on ${repo}#${pr}: waits for a manual start`))
           .catch((e) => console.error(`reply on ${repo}#${pr}:`, e.message));
