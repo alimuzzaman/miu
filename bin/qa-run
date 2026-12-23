@@ -20,7 +20,7 @@ import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { checked, limitIn, limitOn, preflightOn, recordLimit, runsOn, stackWhy } from '../lib/preflight.mjs';
 import { besideOld, besideLine, publishesNew, asVerdict, proven, resultsDir, within } from '../lib/nextresult.mjs';
-import { suiteOutput, suiteRecord, compareSuite, filesToRepeat, goneAgain } from '../lib/suites.mjs';
+import { suiteOutput, suiteRecord, compareSuite, filesToRepeat, passedAgain, goneAgain } from '../lib/suites.mjs';
 import { redact, literalsFrom } from '../lib/redact.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, pairBlockers } from '../lib/report.mjs';
@@ -768,11 +768,17 @@ async function runAgain(c) {
   const suite = { pr: recordOf('pr', mine.r, mine.dir), dev: recordOf('dev', theirs.r, theirs.dir) };
   const files = filesToRepeat(suite);
   if (!files) return null;
-  const cmd = c.repeat.replace('{files}', () => files.map((f) => `'${f}'`).join(' ')), runs = [];
-  for (let k = 0; k < 2; k++) runs.push(await runCmd({ ...c, cmd, timeout_seconds: 300 }, mine.dir));
-  const gone = within(10000, () => goneAgain(suite, files, runs, { dir: mine.dir, clean: cleaner() }));
-  if (gone.length) goneOf[c.label] = [...gone];
-  return { gone: gone.length, left: new Set(compareSuite(suite).fresh.map((t) => t.name)).size - gone.length };
+  // Vitest names a file from the folder it runs in, and its report by the whole path.
+  const root = path.join(mine.dir, /^cd ([\w./-]+) && /.exec(c.repeat)?.[1] ?? '');
+  const cmd = c.repeat.replace('{files}', () => files.map((f) => `'${f}'`).join(' ')), passed = [];
+  // Each is read at once, so that two long outputs are never held together.
+  for (let k = 0; k < 2; k++) {
+    const r = await runCmd({ ...c, cmd, timeout_seconds: 300, max_out: 4e6 }, mine.dir);
+    passed.push(within(10000, () => passedAgain(r, { dir: root, clean: cleaner() })));
+  }
+  const gone = [...goneAgain(suite, passed)];
+  if (gone.length) goneOf[c.label] = gone;
+  return { gone, left: new Set(compareSuite(suite).fresh.map((t) => t.name)).size - gone.length };
 }
 async function runFastChecks() {
   fast.flush(false);

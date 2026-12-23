@@ -41,7 +41,7 @@ import * as waive from '../lib/waivers.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost, requeueBeside, MAX_PARALLEL, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, leftOut, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost, requeueBeside, MAX_PARALLEL, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
 import { sweepFastChecks } from '../lib/fastchecks.mjs';
@@ -630,14 +630,22 @@ function saveQueue() {
 const queueState = () => {
   const c = getConfig(), seen = new Map();
   const hold = (q) => { const m = q.launch?.model ?? c.model; if (!seen.has(m)) seen.set(m, accountHold(m, c)); return seen.get(m); };
-  return { mode: modeOf(c), paused: !!c.paused, hold, skips: c.rulesForAll ? (q) => leftOut(q, c) : null };
+  return { mode: modeOf(c), paused: !!c.paused, hold, skips: c.rulesForAll ? ruledOut : null };
 };
-// Whether the rules leave an entry's pull request out. One not listed yet (the
-// dashboard just started) waits until it is.
-const leftOut = (q, c) => {
+// Whether automatic testing leaves an entry's pull request alone (skipReason).
+// One not listed yet (the dashboard just started) waits until it is.
+const ruledOut = (q) => {
   const p = prCache.list.find((x) => x.repo === q.repo && x.number === q.pr);
-  return !p || prRules.decide(c.rules ?? [], c.ruleDefault ?? 'test', p).action === 'skip';
+  return !p || !!skipReason(p);
 };
+// The same just before it starts, on what GitHub says now: its author's name
+// stays, its title and labels may not. Why it cannot start, or null.
+async function ruledOutNow(q) {
+  if (q.by === 'person' || !getConfig().rulesForAll) return null;
+  const old = () => !!prCache.error || Date.now() - prCache.at > 60 * 1000;
+  if (old()) await refreshPrs();
+  return old() ? 'its pull request could not be read' : ruledOut(q) ? 'the rules leave it out' : null;
+}
 // An entry as it is shown: why it waits, and until when.
 const waitsOf = (q, st = queueState()) => {
   const waits = holdReason(q, st), h = waits === 'account' ? st.hold(q) : null;
@@ -908,7 +916,8 @@ function prView() {
       const lastSignal = signalsBy.sort((x, y) => Date.parse(x.at) - Date.parse(y.at)).at(-1) ?? null;
       const needsRetestLabel = p.labels.includes(L().retest) && !(lastSignal && !lastSignal.stale && lastSignal.kind === 'label');
       let state = 'untested', why = null;
-      if (skipReason(p)) state = 'skipped';
+      const lined = getConfig().rulesForAll && queue.some((q) => q.repo === p.repo && q.pr === p.number);
+      if (skipReason(p) && !lined) state = 'skipped';
       // A paired run is one test: the PR whose run it is shows it running; the
       // pair's other PRs say whose test they are in.
       else if (atHead?.state === 'running' && atHead.via) { state = 'in_pair'; why = (atHead.pairOthers ?? []).find((o) => o.key === atHead.via)?.label ?? atHead.via; }
@@ -981,8 +990,8 @@ async function enqueuePair(repo, pr, why, by = 'auto', label = null) {
   try { keys = Object.values(await partnersOf(repo, pr)).map((x) => `${x.repo}#${x.number}`); } catch (e) { console.error('pair lookup:', e.message); }
   const liveKeys = liveRuns().flatMap(runKeys);
   // One the rules leave out does not start, so it does not stand for this one.
-  const st = queueState();
-  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k && holdReason(q, st) !== 'rule') || liveKeys.includes(k))) return { ok: true, queued: false, pairedWith: keys };
+  const { skips } = queueState();
+  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k && !leftOut(q, skips)) || liveKeys.includes(k))) return { ok: true, queued: false, pairedWith: keys };
   return enqueue(repo, pr, why, { by, label });
 }
 
@@ -1198,7 +1207,8 @@ async function pump() {
   if (again.length) saveQueue();
   if (nextIndex(queue, { ...queueState(), hold: null }) < 0) return;
   const marked = queue.some((q) => q.stackWait);
-  const holding = stackHold(queue, stackOf);
+  const { skips } = queueState();
+  const holding = stackHold(queue.filter((q) => !leftOut(q, skips)), stackOf);
   if (marked) saveQueue();
   if (holding) {
     if (queueHeld !== holding) console.error(`queue held: ${holding}`);
@@ -1223,7 +1233,7 @@ async function pump() {
   let next = null;
   pumping = true;
   try {
-    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), waits: holdBack, log: (m) => console.error(m) });
+    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: async (q) => await ruledOutNow(q) ?? besideLive(q, lives), waits: holdBack, log: (m) => console.error(m) });
     next = took.next;
     // With a next one, only once its run folder keeps the entry (below).
     if (took.dropped.length && !next) saveQueue();

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modeOf, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS, parallelOf, freeLane, besideReason, requeueBeside } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, leftOut, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS, parallelOf, freeLane, besideReason, requeueBeside } from '../lib/queuectl.mjs';
 
 const auto = { mode: 'auto', paused: false };
 const manual = { mode: 'manual', paused: false };
@@ -341,5 +341,7 @@ test('what the rules leave out waits for a person when they decide for every req
     assert.equal(holdReason({ repo: 'a/b', pr: 2, by }, st), null, by);
   }
   assert.equal(holdReason({ repo: 'a/b', pr: 2, by: 'person' }, { ...st, skips }), null);
+  assert.equal(holdReason({ repo: 'a/b', pr: 2 }, { ...st, skips }), 'rule', 'an old entry that does not say who queued it');
+  assert.equal(leftOut({ repo: 'a/b', pr: 2, by: 'github', held: true }, skips), true, 'also when something else holds it');
   assert.equal(nextIndex([{ repo: 'a/b', pr: 2, by: 'github' }, { repo: 'a/b', pr: 1, by: 'auto' }], { ...st, skips }), 1);
 });

@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { suiteRecord, suiteOutput, compareSuite, plainError, filesToRepeat, goneAgain } from '../lib/suites.mjs';
+import { suiteRecord, suiteOutput, compareSuite, plainError, filesToRepeat, passedAgain, goneAgain } from '../lib/suites.mjs';
 import { nextResult, openChecks, alsoOnDev, failedOnce, besideOld } from '../lib/nextresult.mjs';
 import { computeVerdict } from '../lib/report.mjs';
 import { markWaived, issueId, savedText } from '../lib/waivers.mjs';
@@ -201,24 +201,45 @@ const vitest = (failed, passed = 1) => {
   return `${failed.length ? `${rule} Failed Tests ${failed.length} ${rule}\n\n${failed.map(([name, error], k) => ` FAIL  ${name}\n${error}\n${rule}[${k + 1}/${failed.length}]${rule}\n`).join('\n')}\n` : ''} Test Files  ${files ? `${files} failed${passed ? ' | ' : ''}` : ''}${passed ? `${passed} passed` : ''} (${files + passed})\n      Tests  ${failed.length ? `${failed.length} failed | ` : ''}9 passed (${failed.length + 9})\n   Start at  10:00:00\n   Duration  1.00s\n`;
 };
 const slow = ['src/a.test.ts > limits > keeps its limit', 'Error: Test timed out in 5000ms.'], cut = ['src/b.test.ts > reads it all', 'TypeError: fetch failed'];
-const runs = (...outs) => outs.map((out) => ({ status: / FAIL {2}/.test(out) ? 1 : 0, out }));
+const none = { commit: 'bbb', finished: true, exit: 0, failed: [] };
+// Vitest's JSON report of a run again: { 'src/a.test.ts': { 'limits > keeps its limit': 'passed' } }.
+const report = (files, dir = PR) => JSON.stringify({ numTotalTestSuites: 1, success: true, testResults: Object.entries(files).map(([file, tests]) => ({
+  name: `${dir}/${file}`, status: Object.values(tests).includes('failed') ? 'failed' : 'passed',
+  assertionResults: Object.entries(tests).map(([name, status]) => ({ ancestorTitles: name.split(' > ').slice(0, -1), title: name.split(' > ').at(-1), status })),
+})) });
+const read = (out, r = {}) => passedAgain({ status: 0, out, ...r }, { dir: PR });
+const A = { 'limits > keeps its limit': 'passed', 'limits > other': 'passed' }, B = { 'reads it all': 'passed' };
 
-test('a new failure that passes twice when its file runs again is said and not counted; one that comes back once is', () => {
-  const suite = { pr: rec(vitest([slow, cut])), dev: { commit: 'bbb', finished: true, exit: 0, failed: [] } };
-  const files = filesToRepeat(suite);
-  assert.deepEqual(files, ['src/a.test.ts', 'src/b.test.ts']);
+test('a new failure that passes in both runs again is said and not counted; one that comes back once is', () => {
+  const suite = { pr: rec(vitest([slow, cut])), dev: none };
+  assert.deepEqual(filesToRepeat(suite), ['src/a.test.ts', 'src/b.test.ts']);
   const text = (gone) => { const suites = { Tests: { ...suite, gone } }; return nextResult(passed, { checks: openChecks('- Tests: FAILED (exit 1), passes on dev\n', suites), onDev: alsoOnDev(suites), once: failedOnce(suites) }).headline; };
-  assert.equal(text(goneAgain(suite, files, runs(vitest([], 2), vitest([], 2)))), 'OK. 2 tests failed once and passed when run again.');
-  assert.equal(text(goneAgain(suite, files, runs(vitest([], 2), vitest([cut])))), 'OK with open problems: Tests: 1 new failure (src/b.test.ts > reads it all). 1 test failed once and passed when run again.');
+  const good = read(report({ 'src/a.test.ts': A, 'src/b.test.ts': B }));
+  assert.equal(text(goneAgain(suite, [good, good])), 'OK. 2 tests failed once and passed when run again.');
+  const back = read(report({ 'src/a.test.ts': A, 'src/b.test.ts': { 'reads it all': 'failed' } }), { status: 1 });
+  assert.equal(text(goneAgain(suite, [good, back])), 'OK with open problems: Tests: 1 new failure (src/b.test.ts > reads it all). 1 test failed once and passed when run again.');
   assert.equal(text([]), 'OK with open problems: Tests: 2 new failures (src/a.test.ts > limits > keeps its limit, src/b.test.ts > reads it all).');
 });
 
-test('a run again proves nothing unless it finished and ran every file', () => {
-  const suite = { pr: rec(vitest([slow, cut])), dev: { commit: 'bbb', finished: true, exit: 0, failed: [] } }, files = filesToRepeat(suite), good = vitest([], 2);
-  for (const second of [{ status: 0, out: vitest([], 1) }, { status: 0, out: '' }, { status: 1, out: 'No test files found, exiting with code 1' }, { status: 124, out: good, timeoutSeconds: 300 }, { notRun: 'the run is ending' }]) {
-    assert.deepEqual(goneAgain(suite, files, [{ status: 0, out: good }, second]), [], JSON.stringify(second));
-  }
-  assert.deepEqual(goneAgain(suite, files, []), []);
+test('a run again clears only a test its report shows passing: not one skipped, missing or in another file, not half a report', () => {
+  const suite = { pr: rec(vitest([slow, cut])), dev: none }, all = { 'src/a.test.ts': A, 'src/b.test.ts': B }, good = read(report(all));
+  const left = (second) => goneAgain(suite, [good, second]);
+  assert.equal(left(good).length, 2);
+  assert.deepEqual(left(read(report({ ...all, 'src/a.test.ts': { ...A, 'limits > keeps its limit': 'skipped' } }))), ['src/b.test.ts > reads it all']);
+  assert.deepEqual(left(read(report({ 'src/b.test.ts': B, 'other/src/a.test.ts': A }))), ['src/b.test.ts > reads it all']);
+  const nothing = ['', ' Test Files  2 passed (2)\n', report(all).slice(0, -20), `${report(all)}\n${report(all)}`, report(all, '/elsewhere')];
+  for (const out of nothing) assert.deepEqual(left(read(out)), [], out.slice(0, 40));
+  for (const r of [{ status: 124, timeoutSeconds: 300 }, { status: 137 }, { cut: true }, { notRun: 'the run is ending' }]) assert.deepEqual(left(read(report(all), r)), [], JSON.stringify(r));
+  assert.deepEqual(goneAgain(suite, []), []);
+});
+
+test('two tests of one name must both pass, and a file that failed as a whole is back when its tests run', () => {
+  const twice = JSON.parse(report({ 'src/b.test.ts': B }));
+  twice.testResults[0].assertionResults.push({ ancestorTitles: [], title: 'reads it all', status: 'failed' });
+  twice.testResults[0].status = 'failed';
+  assert.equal(read(JSON.stringify(twice), { status: 1 }).size, 0);
+  assert.ok(read(report({ 'src/b.test.ts': B })).has('src/b.test.ts [ src/b.test.ts ]'));
+  assert.equal(read(report({ 'src/b.test.ts': { 'reads it all': 'skipped' } })).size, 0);
 });
 
 test('only a few new Vitest failures are run again: not PHPUnit, not one dev has, not a name that is no plain file', () => {
@@ -226,7 +247,7 @@ test('only a few new Vitest failures are run again: not PHPUnit, not one dev has
   assert.deepEqual(filesToRepeat({ pr: rec(vitest([slow, cut])), dev }), ['src/a.test.ts']);
   assert.equal(filesToRepeat({ pr: rec(vitest([cut])), dev }), null);
   assert.equal(filesToRepeat({ pr: rec(php(['A::one', 'broken'])), dev: { ...dev, failed: [] } }), null);
-  const none = { commit: 'bbb', finished: true, exit: 0, failed: [] };
-  for (const name of ["src/a';id;'.test.ts > x", '../a.test.ts > x', '-c.test.ts > x', '/etc/a.test.ts > x', 'src/a.ts > x']) assert.equal(filesToRepeat({ pr: rec(vitest([[name, 'broken']])), dev: none }), null, name);
+  assert.deepEqual(filesToRepeat({ pr: rec(vitest([['src/a.test.ts > validates the range 1..5', 'broken']])), dev: none }), ['src/a.test.ts']);
+  for (const name of ["src/a';id;'.test.ts > x", '../a.test.ts > x', 'src/../a.test.ts > x', '-c.test.ts > x', '/etc/a.test.ts > x', 'src/a.ts > x']) assert.equal(filesToRepeat({ pr: rec(vitest([[name, 'broken']])), dev: none }), null, name);
   assert.equal(filesToRepeat({ pr: rec(vitest(Array.from({ length: 21 }, (_, k) => [`src/a.test.ts > t${k}`, 'broken']))), dev: none }), null);
 });
