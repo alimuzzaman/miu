@@ -229,6 +229,8 @@ test('a run again clears only a test its report shows passing: not one skipped, 
   // A file asked for that is not in the report: the run did not do what was asked, so it clears nothing.
   assert.deepEqual(left(read(report({ 'src/b.test.ts': B, 'other/src/a.test.ts': A }))), []);
   assert.deepEqual(left(read(report({ 'src/b.test.ts': B }))), []);
+  assert.deepEqual(left(read(report({ 'src/a.test.ts': { 'limits > other': 'skipped' }, 'src/b.test.ts': B }))), []);
+  assert.deepEqual(left(read(report({ 'src/a.test.ts': {}, 'src/b.test.ts': B }))), []);
   // Every test passed and the run still failed: an error outside any test.
   assert.deepEqual(left(read(report(all), { status: 1 })), []);
   const nothing = ['', ' Test Files  2 passed (2)\n', report(all).slice(0, -20), `${report(all)}\n${report(all)}`, report(all, '/elsewhere')];

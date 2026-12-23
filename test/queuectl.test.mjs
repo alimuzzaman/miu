@@ -99,6 +99,15 @@ test('the rules decide on what GitHub says last, and an entry it cannot read kee
   assert.deepEqual(order, ['waits 1', 'reread 1', 'waits 2', 'reread 2', 'waits 3', 'reread 3']);
 });
 
+test('what the last read says ends an entry too: its label came off, or its PR closed', async () => {
+  const label = 'Needs Testing', open = { state: 'OPEN', labels: [label] };
+  const line = [{ repo: 'a/b', pr: 1, by: 'github', label }, { repo: 'a/b', pr: 2, by: 'github', why: '/miu from x' }, { repo: 'a/b', pr: 3, by: 'github', label }];
+  const now = { 1: { state: 'OPEN', labels: [] }, 2: { state: 'CLOSED', labels: [] }, 3: open };
+  const took = await takeNext(line, st, { readPr: async () => open, asks, reread: async (q) => now[q.pr] });
+  assert.equal(took.next.pr, 3);
+  assert.deepEqual(took.dropped.map((d) => [d.pr, d.dropWhy]), [[1, 'label removed while queued'], [2, 'closed while queued']]);
+});
+
 test('a person\'s pick, a /miu comment and Miu\'s own scan are not checked against labels', async () => {
   let reads = 0;
   const readPr = async () => { reads += 1; return { state: 'OPEN', labels: [] }; };

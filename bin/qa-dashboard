@@ -28,7 +28,7 @@ import * as cloud from '../lib/cloudinary.mjs';
 import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
-import { checked, clearLimits, limitOn, lastError, mayAsk, preflightOn, pushed, requeueNotReady, runsOn, stackWhy, waitMark } from '../lib/preflight.mjs';
+import { adminHold, checked, clearLimits, limitOn, lastError, mayAsk, preflightOn, pushed, requeueNotReady, runsOn, stackWhy, waitMark } from '../lib/preflight.mjs';
 import * as users from '../lib/users.mjs';
 import { cloudinaryUrl, headMoved, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
@@ -528,6 +528,11 @@ async function setConfig(patch) {
   fs.mkdirSync(RUNS, { recursive: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2));
   if (patch.labels !== undefined) useLabels(next.labels);
+  // The rules also decide who is tested together, so what an entry waited for may not be needed now.
+  if (['rules', 'ruleDefault', 'rulesForAll'].some((k) => patch[k] !== undefined)) {
+    for (const q of queue) if (!q.notReady?.died) delete q.notReady;
+    saveQueue();
+  }
   return next;
 }
 
@@ -641,10 +646,11 @@ const ruledOut = (q) => {
 // The same just before it starts, on what GitHub says now: its author stays,
 // its title, branch and labels may not. It throws when that cannot be read.
 async function rereadPr(q) {
-  if (q.by === 'person' || !getConfig().rulesForAll) return;
-  const { title, headRefName, isDraft, labels } = await gh.prBasic(q.repo, q.pr);
+  if (q.by === 'person' || !getConfig().rulesForAll) return null;
+  const now = await gh.prBasic(q.repo, q.pr), { title, headRefName, isDraft, labels } = now;
   const p = prCache.list.find((x) => x.repo === q.repo && x.number === q.pr);
   if (p) Object.assign(p, { title, headRefName, isDraft }, labels && { labels });
+  return now;
 }
 // An entry as it is shown: why it waits, and until when.
 const waitsOf = (q, st = queueState()) => {
@@ -676,7 +682,7 @@ async function setQueueState({ mode, paused, parallel }, by) {
 const queueStatus = () => {
   const st = queueState(), c = getConfig();
   return {
-    ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRuns().join(', ') || null, parallel: parallelOf(c), held: queueHeld,
+    ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRuns().join(', ') || null, parallel: parallelOf(c), adminHold: adminHold(), held: adminHold() ?? queueHeld,
     queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, why: q.why, full: !!q.full, ...waitsOf(q, st) })),
     ci: { running: ci.running(), queued: ci.queued(), parallel: ciParallel() },
   };
@@ -895,7 +901,7 @@ function prView() {
     // How many open PRs each rule matches now, for the Settings page.
     ruleHits: (getConfig().rules ?? []).map((r) => list.filter((p) => prRules.matches(r, p)).length),
     labelRoles: LABEL_ROLES,
-    error, fetchedAt: at, config: (({ baseline, ...c }) => c)(getConfig()), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld, control: queueStatus(), disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
+    error, fetchedAt: at, config: (({ baseline, ...c }) => c)(getConfig()), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld: adminHold() ?? queueHeld, control: queueStatus(), disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
     prs: list.map((p) => {
       const all = runs.get(`${p.repo}#${p.number}`) ?? [];
       const atHead = all.find((r) => r.sha === p.headRefOid);
@@ -1193,6 +1199,7 @@ async function pump() {
     queueHeld = why;
     return;
   }
+  if (adminHold()) return;
   const lives = liveRuns({ waiting: true });
   const full = () => lives.length >= parallelOf(getConfig());
   if (full() || lives.includes(UNNAMED)) return;
@@ -1236,7 +1243,7 @@ async function pump() {
   let next = null;
   pumping = true;
   try {
-    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), waits: holdBack, reread: rereadPr, log: (m) => console.error(m) });
+    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => !!adminHold() || full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), waits: holdBack, reread: rereadPr, log: (m) => console.error(m) });
     next = took.next;
     // With a next one, only once its run folder keeps the entry (below).
     if (took.dropped.length && !next) saveQueue();
@@ -1700,6 +1707,8 @@ function startFix({ run, by = null }) {
   const runDir = path.join(RUNS, run);
   const v = readJson(path.join(runDir, 'verdict.json'));
   if (!v || runAlive(runDir)) return { error: 'That run has not finished' };
+  const hold = adminHold();
+  if (hold) return { error: `Nothing starts now: ${hold}` };
   if (!fixLib.FIXABLE_VERDICTS.includes(v.verdict)) return { error: 'That run found nothing to fix' };
   const busy = liveFix();
   if (busy) return { error: `Miu is fixing ${busy.repo.split('/')[1]} #${busy.pr}. One fix at a time.` };
@@ -2643,8 +2652,8 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/start') {
         const pr = Number(data.pr);
         const launch = { model: data.model, dryRun: data.dryRun !== false };
-        // At its plan's usage limit it queues. So it does behind a run that keeps its turn for its test stack, with its own model and dry run.
-        const holding = (preflightOn(getConfig()) && limitOn(RUNS, runsOn(data.model, getConfig().connections, lastReady))?.why) || (!preflightOn(getConfig()) && !liveRun() && lineHold());
+        // At its plan's usage limit, or while an administrator holds Miu, it queues. So it does behind a run that keeps its turn for its test stack, with its own model and dry run.
+        const holding = adminHold() || (preflightOn(getConfig()) && limitOn(RUNS, runsOn(data.model, getConfig().connections, lastReady))?.why) || (!preflightOn(getConfig()) && !liveRun() && lineHold());
         if (holding) {
           if (!repos().includes(data.repo) || !Number.isInteger(pr) || pr < 1) return json({ error: 'Unknown pull request' });
           if (!isModel(data.model)) return json({ error: 'Unknown model' });

@@ -30,6 +30,7 @@ import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connectio
 import { AGENT_USER, shareRunDir, agentBasePath } from '../lib/agentuser.mjs';
 import { readInstruction } from '../lib/instructions.mjs';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
+import { adminHold } from '../lib/preflight.mjs';
 import { fixToolRule } from '../lib/rules.mjs';
 import { findings, findingsMd, checkChange, commitMessage, outcome, branchProblem, checkProbe } from '../lib/fix.mjs';
 import { fetchRef, checkoutSlot, ensureDeps, CACHE, redact } from '../lib/worktrees.mjs';
@@ -78,6 +79,8 @@ async function finish(state, extra = {}) {
 }
 
 // ---------------------------------------------------------------- 1. check
+const hold = adminHold();
+if (hold) await finish('failed', { reason: `nothing starts now: ${hold}` });
 const now = await gh.getPr(repo, pr);
 // Without pushing, a fix of an older commit harms nothing (a try-out).
 if (now.headRefOid !== sha && !flag('--no-push')) await finish('moved', { reason: `the pull request moved to ${now.headRefOid.slice(0, 7)} after the test, so the findings may not apply` });

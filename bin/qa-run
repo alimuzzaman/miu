@@ -18,7 +18,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
-import { checked, limitIn, limitOn, preflightOn, recordLimit, runsOn, stackWhy } from '../lib/preflight.mjs';
+import { adminHold, checked, limitIn, limitOn, preflightOn, recordLimit, runsOn, stackWhy } from '../lib/preflight.mjs';
 import { besideOld, besideLine, publishesNew, asVerdict, proven, resultsDir, within } from '../lib/nextresult.mjs';
 import { suiteOutput, suiteRecord, compareSuite, filesToRepeat, passedAgain, goneAgain } from '../lib/suites.mjs';
 import { redact, literalsFrom } from '../lib/redact.mjs';
@@ -166,6 +166,13 @@ let held;
 // Not while a check still works: then the claim stays, as after a crash.
 const letGo = () => { if (!commandsLeft()) held.release(); };
 {
+  // One started from a terminal; the dashboard starts none while it is held.
+  const hold = adminHold();
+  if (hold) {
+    fs.writeFileSync(path.join(runDir, 'waiting.json'), JSON.stringify({ at: new Date().toISOString(), reasons: [hold], beside: 'hold' }, null, 2));
+    log(`waiting: ${hold}`);
+    process.exit(0);
+  }
   const usesHub = (selfRole === 'hub' || !!partners.hub) && profileOf(roles().hub?.repo)?.stack?.kind === 'full';
   held = claim(path.join(LANE ? path.resolve(CACHE, '../..') : CACHE, 'claims'), path.basename(runDir),
     [`lane:${LANE}`, `pr:${selfKey}`, ...pairList.map((p) => `pr:${keyOf(p)}`), ...(usesHub ? ['hub'] : []), ...(pairRead ? [] : [EVERYTHING])],

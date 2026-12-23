@@ -324,3 +324,15 @@ the xSpeed Cache Pro verification subject, the WPDeveloper sender, the
 configured recipient, and one fresh code naming the exact site URL in the
 body. Miu passes the code to the helper on stdin and records status only.
 The QA site's network guard still applies.
+
+## Hold Miu while you work on the server
+
+```sh
+echo "RexEnv is being updated" | sudo tee /var/lib/miu-hold   # nothing starts
+sudo rm /var/lib/miu-hold                                     # Miu goes on
+```
+
+While the file is there, no test or fix starts: not from the line, not by a
+person, not from a terminal. What runs goes on. `miu-queue status` and the
+dashboard show its first line. The queue's own pause is a person's and stays as
+it is.

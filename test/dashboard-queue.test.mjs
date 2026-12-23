@@ -15,7 +15,8 @@ const profilesDir = path.join(tmp, 'profiles');
 fs.mkdirSync(profilesDir);
 fs.writeFileSync(path.join(profilesDir, 'project.json'), JSON.stringify({ owner: 'acme' }));
 const port = 40000 + Math.floor(Math.random() * 20000);
-const env = { ...process.env, HOME: tmp, MIU_PROFILES: profilesDir, MIU_AUTH: '', MIU_HOST: '127.0.0.1', MIU_SANDBOX_USER: '', MIU_SANDBOX_WORKER: '' };
+const holdFile = path.join(tmp, 'hold');
+const env = { ...process.env, MIU_HOLD_FILE: holdFile, HOME: tmp, MIU_PROFILES: profilesDir, MIU_AUTH: '', MIU_HOST: '127.0.0.1', MIU_SANDBOX_USER: '', MIU_SANDBOX_WORKER: '' };
 
 function startDashboard() {
   const child = spawn(process.execPath, [path.join(ROOT, 'bin/qa-dashboard'), '--port', String(port), '--runs', runs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -103,6 +104,17 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     const s = await cli('status');
     assert.match(s.out, /1\. acme\/x#1 {2}left out by the rules in Settings/);
     assert.match(s.out, /2\. acme\/x#2 {2}held/);
+
+    // An administrator's hold: even a person's start waits, and the queue's own switches stay as they are.
+    fs.writeFileSync(holdFile, 'RexEnv is being updated\nmore');
+    fs.writeFileSync(path.join(profilesDir, 'x.json'), JSON.stringify({ repo: 'acme/x', role: 'x', kind: 'node' }));
+    const held = await cli('status');
+    assert.match(held.out, /On hold: RexEnv is being updated$/m);
+    assert.match(held.out, /^Mode: auto$/m);
+    const r = await (await api('/api/start', { repo: 'acme/x', pr: 9, model: 'gpt-6-luna' })).json();
+    assert.deepEqual([r.queued, r.waits], [true, 'RexEnv is being updated']);
+    fs.rmSync(holdFile);
+    assert.equal((await (await api('/api/queue')).json()).adminHold, null);
   } finally { await stop(dash); }
 });
 
