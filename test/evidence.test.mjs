@@ -159,7 +159,7 @@ test('shot and clip open a site with the QA certificate and refuse any other bad
     const s = https.createServer(c, (_, res) => res.end('<h1>hello</h1>')); s.listen(0, '127.0.0.1', () => r(s));
   })));
   const port = (s) => s.address().port;
-  const steps = (name, url) => { const f = path.join(dir, `${name}.mjs`); fs.writeFileSync(f, `export default async ({ page }) => { await page.goto('${url}'); };`); return f; };
+  const steps = (name, url) => { const f = path.join(dir, `${name}.mjs`); fs.writeFileSync(f, `export default async ({ page }) => { console.log('a line of its own'); await page.goto('${url}'); };`); return f; };
   const app = withAuthority(dir, qa.ca);
   // What the agent might set to have a stranger trusted: nothing listens to it.
   const env = { QA_CA_FILE: other.ca };
