@@ -87,6 +87,18 @@ test('a closed PR\'s label entry goes; an unreadable PR starts as before', async
   assert.match(logs[0], /unread \(GitHub 502\); starting it/);
 });
 
+test('the rules decide on what GitHub says last, and an entry it cannot read keeps its place while the next starts', async () => {
+  const titles = { 1: 'ready', 2: 'ready', 3: 'ready' }, order = [];
+  const line = [1, 2, 3].map((pr) => ({ repo: 'a/b', pr, by: 'github', why: '/miu from x' }));
+  const took = await takeNext(line, () => ({ ...st(), skips: (q) => titles[q.pr] !== 'ready' }), {
+    readPr: async () => null, asks, waits: async (q) => { order.push(`waits ${q.pr}`); return null; },
+    reread: async (q) => { order.push(`reread ${q.pr}`); if (q.pr === 1) titles[1] = 'WIP'; if (q.pr === 2) throw new Error('GitHub 502'); },
+  });
+  assert.equal(took.next.pr, 3);
+  assert.deepEqual(line.map((q) => q.pr), [1, 2], 'both keep their places');
+  assert.deepEqual(order, ['waits 1', 'reread 1', 'waits 2', 'reread 2', 'waits 3', 'reread 3']);
+});
+
 test('a person\'s pick, a /miu comment and Miu\'s own scan are not checked against labels', async () => {
   let reads = 0;
   const readPr = async () => { reads += 1; return { state: 'OPEN', labels: [] }; };

@@ -16,7 +16,7 @@ import { loadProvider, dropSessions, NO_LICENSE, NO_STACKS } from '../lib/provid
 import { withRex } from '../lib/rexmcp.mjs';
 import { postRun } from '../lib/postrun.mjs';
 import { qaSignals, prHistory, setLabelNames as setSignalLabels } from '../lib/prsignals.mjs';
-import { partnersOf, roleOf } from '../lib/pairs.mjs';
+import { partnersOf as openPartners, roleOf } from '../lib/pairs.mjs';
 import { project, profiles, roles, profileOf } from '../lib/project.mjs';
 import { addProfile, saveProfile, profileText } from '../lib/newprofile.mjs';
 import { MODELS, ENGINES, EFFORTS, engineOf } from '../lib/engines.mjs';
@@ -638,13 +638,13 @@ const ruledOut = (q) => {
   const p = prCache.list.find((x) => x.repo === q.repo && x.number === q.pr);
   return !p || !!skipReason(p);
 };
-// The same just before it starts, on what GitHub says now: its author's name
-// stays, its title and labels may not. Why it cannot start, or null.
-async function ruledOutNow(q) {
-  if (q.by === 'person' || !getConfig().rulesForAll) return null;
-  const old = () => !!prCache.error || Date.now() - prCache.at > 60 * 1000;
-  if (old()) await refreshPrs();
-  return old() ? 'its pull request could not be read' : ruledOut(q) ? 'the rules leave it out' : null;
+// The same just before it starts, on what GitHub says now: its author stays,
+// its title, branch and labels may not. It throws when that cannot be read.
+async function rereadPr(q) {
+  if (q.by === 'person' || !getConfig().rulesForAll) return;
+  const { title, headRefName, isDraft, labels } = await gh.prBasic(q.repo, q.pr);
+  const p = prCache.list.find((x) => x.repo === q.repo && x.number === q.pr);
+  if (p) Object.assign(p, { title, headRefName, isDraft }, labels && { labels });
 }
 // An entry as it is shown: why it waits, and until when.
 const waitsOf = (q, st = queueState()) => {
@@ -985,6 +985,7 @@ function enqueue(repo, pr, why, { full = false, note = '', force = false, by = '
 
 // Queue a PR unless another PR of its pair is already queued or running: one
 // paired run tests them all.
+const partnersOf = (repo, pr) => openPartners(repo, pr, { leaves: prRules.leaves(getConfig()) });
 async function enqueuePair(repo, pr, why, by = 'auto', label = null) {
   let keys = [];
   try { keys = Object.values(await partnersOf(repo, pr)).map((x) => `${x.repo}#${x.number}`); } catch (e) { console.error('pair lookup:', e.message); }
@@ -1179,6 +1180,9 @@ async function holdBack(q) {
   return found.why;
 }
 
+// Why the line keeps its turn for a test stack, or null; not for one the rules leave out.
+const lineHold = () => { const { skips } = queueState(); return stackHold(queue.filter((q) => !leftOut(q, skips)), stackOf); };
+
 async function pump() {
   if (pumping) return;
   settleClaims();
@@ -1207,8 +1211,7 @@ async function pump() {
   if (again.length) saveQueue();
   if (nextIndex(queue, { ...queueState(), hold: null }) < 0) return;
   const marked = queue.some((q) => q.stackWait);
-  const { skips } = queueState();
-  const holding = stackHold(queue.filter((q) => !leftOut(q, skips)), stackOf);
+  const holding = lineHold();
   if (marked) saveQueue();
   if (holding) {
     if (queueHeld !== holding) console.error(`queue held: ${holding}`);
@@ -1233,7 +1236,7 @@ async function pump() {
   let next = null;
   pumping = true;
   try {
-    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: async (q) => await ruledOutNow(q) ?? besideLive(q, lives), waits: holdBack, log: (m) => console.error(m) });
+    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), waits: holdBack, reread: rereadPr, log: (m) => console.error(m) });
     next = took.next;
     // With a next one, only once its run folder keeps the entry (below).
     if (took.dropped.length && !next) saveQueue();
@@ -2641,7 +2644,7 @@ const server = http.createServer((req, res) => {
         const pr = Number(data.pr);
         const launch = { model: data.model, dryRun: data.dryRun !== false };
         // At its plan's usage limit it queues. So it does behind a run that keeps its turn for its test stack, with its own model and dry run.
-        const holding = (preflightOn(getConfig()) && limitOn(RUNS, runsOn(data.model, getConfig().connections, lastReady))?.why) || (!preflightOn(getConfig()) && !liveRun() && stackHold(queue, stackOf));
+        const holding = (preflightOn(getConfig()) && limitOn(RUNS, runsOn(data.model, getConfig().connections, lastReady))?.why) || (!preflightOn(getConfig()) && !liveRun() && lineHold());
         if (holding) {
           if (!repos().includes(data.repo) || !Number.isInteger(pr) || pr < 1) return json({ error: 'Unknown pull request' });
           if (!isModel(data.model)) return json({ error: 'Unknown model' });

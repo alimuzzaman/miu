@@ -40,6 +40,7 @@ import { notify } from '../lib/slack.mjs';
 import * as gh from '../lib/github.mjs';
 import { askToResolve, askToClose } from '../lib/conflict.mjs';
 import { findPartners, roleOf, keyOf } from '../lib/pairs.mjs';
+import { leaves } from '../lib/prrules.mjs';
 import { loadProvider, dropSessions, NO_LICENSE } from '../lib/providers.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
@@ -136,8 +137,13 @@ for (const ref of issueRefs) {
 // of it, the dev side runs dev everywhere, and each PR gets the report.
 const selfRole = roleOf(repo);
 const selfKey = `${repo}#${pr}`;
+let settings = {};
+try { settings = JSON.parse(fs.readFileSync(path.join(path.dirname(runDir), '.config.json'), 'utf8')); } catch { /* no dashboard */ }
 let partners = {}, pairRead = true;
-try { partners = await findPartners(repo, prData); } catch (e) { pairRead = false; infra.push({ what: `Could not look for related PRs in the other repos: ${e.message.split('\n')[0]}`, blocking: false }); }
+try {
+  partners = await findPartners(repo, prData, { leaves: leaves(settings) });
+  for (const p of Object.values(await findPartners(repo, prData))) if (!Object.values(partners).some((x) => keyOf(x) === keyOf(p))) infra.push({ what: `${p.label} #${p.number} (${p.how}) was not tested with this one: the rules in Settings leave it out. A "Test together" list in this PR brings it along`, blocking: false });
+} catch (e) { pairRead = false; infra.push({ what: `Could not look for related PRs in the other repos: ${e.message.split('\n')[0]}`, blocking: false }); }
 const pairList = Object.values(partners);
 const partnerData = {};
 if (pairList.length) {
@@ -301,8 +307,6 @@ const mode = areas.docs_only ? 'light' : 'full';
 // started it; once more now that the claim is ours. Nothing is changed or posted
 // yet. The stacks only for a run the dashboard started (--recheck-stack): it
 // tries again, and a run started by hand waits for its stack itself.
-let settings = {};
-try { settings = JSON.parse(fs.readFileSync(path.join(path.dirname(runDir), '.config.json'), 'utf8')); } catch { /* no dashboard */ }
 if (preflightOn(settings) && !flag('--skip-agent')) {
   // The account the dashboard started it with; its own when started by hand.
   const limit = await checked('the usage limit', async () => limitOn(path.dirname(runDir), { ...runsOn(model), mode: opt('--auth', 'plan') }), { log });
@@ -774,11 +778,12 @@ async function runAgain(c) {
   // Each is read at once, so that two long outputs are never held together.
   for (let k = 0; k < 2; k++) {
     const r = await runCmd({ ...c, cmd, timeout_seconds: 300, max_out: 4e6 }, mine.dir);
-    passed.push(within(10000, () => passedAgain(r, { dir: root, clean: cleaner() })));
+    passed.push(within(10000, () => passedAgain(r, { dir: root, files, clean: cleaner() })));
   }
-  const gone = [...goneAgain(suite, passed)];
+  const gone = goneAgain(suite, passed);
   if (gone.length) goneOf[c.label] = gone;
-  return { gone, left: new Set(compareSuite(suite).fresh.map((t) => t.name)).size - gone.length };
+  const { once, fresh } = compareSuite({ ...suite, gone });
+  return { gone: once.map((t) => t.name), left: fresh.length };
 }
 async function runFastChecks() {
   fast.flush(false);
@@ -1130,7 +1135,7 @@ let memberResults = partsOf();
 function countSuites() {
   const suites = {}, clean = cleaner();
   for (const { label, side, r, dir } of suiteRuns) {
-    try { (suites[label] ??= goneOf[label] ? { gone: goneOf[label].map(clean) } : {})[side] = recordOf(side, r, dir, clean); }
+    try { (suites[label] ??= goneOf[label] ? { gone: goneOf[label] } : {})[side] = recordOf(side, r, dir, clean); }
     catch (e) { log(`check ${label}: its failed tests are not recorded: ${e.message}`); }
   }
   return suites;

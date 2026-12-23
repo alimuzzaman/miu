@@ -7,10 +7,10 @@ const roles = {
 };
 const repos = {
   [roles.free.repo]: [
-    { number: 896, head: { ref: 'shared' } },
+    { number: 896, head: { ref: 'shared' }, author: { login: 'kim' } },
     { number: 897, head: { ref: 'explicit' } },
   ],
-  [roles.pro.repo]: [{ number: 366, head: { ref: 'shared' } }],
+  [roles.pro.repo]: [{ number: 366, head: { ref: 'shared' }, author: { login: 'sam' } }],
 };
 mock.module('../lib/project.mjs', { namedExports: { roles: () => roles } });
 mock.module('../lib/github.mjs', {
@@ -20,6 +20,7 @@ mock.module('../lib/github.mjs', {
   },
 });
 const { findPartners, testTogether } = await import('../lib/pairs.mjs');
+const { leaves } = await import('../lib/prrules.mjs');
 const hub = { number: 711, headRefName: 'shared' };
 
 test('a body without a "Test together" heading keeps the old pairing', () => {
@@ -57,4 +58,14 @@ test('a PR without an explicit list still pairs by matching branch', async () =>
   const partners = await findPartners(roles.hub.repo, { ...hub, body: '' });
   assert.equal(partners.free.number, 896);
   assert.equal(partners.pro.number, 366);
+});
+
+test('a PR the rules leave out comes along only from a "Test together" list, or when they leave this one out too', async () => {
+  const cfg = { rulesForAll: true, ruleDefault: 'skip', rules: [{ field: 'author', op: 'is', value: 'sam', action: 'test' }] };
+  const pair = async (cfg, author, body = '') => Object.keys(await findPartners(roles.hub.repo, { ...hub, author: { login: author }, body }, { leaves: leaves(cfg) }));
+  assert.deepEqual(await pair(cfg, 'sam'), ['pro'], 'the same branch');
+  assert.deepEqual(await pair(cfg, 'sam', 'Goes with Free #896 and Pro #366'), ['pro'], 'named in the body');
+  assert.deepEqual(await pair(cfg, 'sam', '## Test together\nFree #896'), ['free']);
+  assert.deepEqual(await pair(cfg, 'kim'), ['free', 'pro'], 'a person started it');
+  assert.deepEqual(await pair({ ...cfg, rulesForAll: false }, 'sam'), ['free', 'pro']);
 });
