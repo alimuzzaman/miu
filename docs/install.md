@@ -333,6 +333,7 @@ sudo rm /var/lib/miu-hold                                     # Miu goes on
 ```
 
 While the file is there, no test or fix starts: not from the line, not by a
-person, not from a terminal. What runs goes on. `miu-queue status` and the
+person, not from a terminal. The dashboard deletes no RexEnv site either. What
+runs goes on. `miu-queue status` and the
 dashboard show its first line. The queue's own pause is a person's and stays as
 it is.

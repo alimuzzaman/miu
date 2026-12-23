@@ -1974,6 +1974,8 @@ async function deleteScratch(claimed, pr, name, note) {
   const cache = laneCache(CACHE, claimed?.names.find((n) => n.startsWith('lane:'))?.slice(5) ?? '');
   const bare = path.join(cache, 'repos');
   const copies = fs.existsSync(bare) ? fs.readdirSync(bare).filter((f) => f.endsWith('.git')).map((f) => path.join(bare, f)) : [];
+  // An administrator may be copying or changing RexEnv: after that.
+  while (adminHold()) await new Promise((r) => setTimeout(r, 5000));
   await withRex(async (rex) => {
     const listed = await rex.call('list_sites');
     for (const { id, domain } of Array.isArray(listed) ? listed : (listed.sites ?? [])) {
