@@ -4,7 +4,7 @@ import { autoPick, lowerEffort } from '../lib/autopick.mjs';
 
 test('a small pull request gets the fast model and low effort', () => {
   assert.deepEqual(autoPick({ engine: 'codex', depth: 'quick', areas: {} }), { model: 'gpt-6.1-sol', effort: 'low', why: 'quick pull request' });
-  assert.equal(autoPick({ engine: 'claude', depth: 'quick' }).model, 'claude-sonnet-5-5');
+  assert.equal(autoPick({ engine: 'claude', depth: 'quick' }).model, 'claude-sonnet-5-6');
 });
 
 test('a large pull request gets the strongest model, and security raises the effort', () => {

@@ -716,7 +716,7 @@ const I = {
   refresh: '<svg class="ico" viewBox="0 0 24 24" style="width:15px;height:15px"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>',
 };
 const shortModel = (m) => (m || '').split(' ')[0].replace(/^claude-/, '').replace(/-(\d)-(\d)$/, ' $1.$2').replace(/-(\d)$/, ' $1').replace(/^./, (c) => c.toUpperCase());
-// A model's name from the model list (GPT-6.1 Sol, Opus 5.5), or a short form of its id.
+// A model's name from the model list (GPT-6.1 Sol, Opus 5.6), or a short form of its id.
 const models = (m) => (m || '').split(' → ').map((x) => ui.models.find((o) => o.id === x)?.label ?? shortModel(x)).join(' then ');
 const fmtN = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n ?? 0);
 const fmtMin = (ms) => { const m = Math.round((ms || 0) / 60000); return m < 1 ? 'under a minute' : m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
