@@ -43,7 +43,10 @@ def main():
                     url = m.group(1).decode()
                     say({'url': url})
             if sent:
-                t = TOKEN.search(ANSI.sub(b'', buf).replace(b'\r', b'').replace(b'\n', b''))
+                # The screen is wide enough for the token on one line, so nothing is joined:
+                # the CLI draws the spaces of the next line ("Store this token securely") as
+                # cursor moves, and joining lines glued that text onto the token.
+                t = TOKEN.search(ANSI.sub(b' ', buf))
                 if t:
                     say({'token': t.group(1).decode()})
                     proc.terminate(); return 0
