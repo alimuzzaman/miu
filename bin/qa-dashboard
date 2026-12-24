@@ -17,7 +17,8 @@ import { qaSignals, prHistory, setLabelNames as setSignalLabels } from '../lib/p
 import { partnersOf, roleOf } from '../lib/pairs.mjs';
 import { project, profiles, roles, profileOf } from '../lib/project.mjs';
 import { addProfile, saveProfile, profileText } from '../lib/newprofile.mjs';
-import { MODELS, ENGINES, EFFORTS, engineOf } from '../lib/engines.mjs';
+import { MODELS, ENGINES, EFFORTS, engineOf, resolveModel, reloadModels } from '../lib/engines.mjs';
+import { refreshCatalog, parseModel } from '../lib/models.mjs';
 import * as conn from '../lib/connections.mjs';
 import { rmAny } from '../lib/agentuser.mjs';
 import { listInstructions, saveInstruction } from '../lib/instructions.mjs';
@@ -417,7 +418,7 @@ function detail(name) {
     activity: activity(dir),
     usage: usage(dir),
     // The models this run could switch to: its own engine's.
-    models: MODELS.filter((m) => m.engine === engineOf(lines(path.join(dir, 'models.jsonl')).at(-1)?.model)),
+    models: MODELS.filter((m) => !m.of && m.engine === engineOf(lines(path.join(dir, 'models.jsonl')).at(-1)?.model)),
   };
 }
 
@@ -442,8 +443,15 @@ useLabels(readJson(CONFIG_FILE)?.labels);
 // "Auto": the model and effort are picked per pull request after triage
 // (lib/autopick.mjs), on the engine that is connected (Claude first).
 const AUTO = { id: 'auto', engine: 'auto', label: 'Auto', note: 'Picked per pull request: the fast model for a small one, the strongest for a large or risky one.' };
-const isModel = (id) => id === 'auto' || MODELS.some((m) => m.id === id);
-const offered = () => { const on = getConfig().connections; return [AUTO, ...MODELS.filter((m) => on[m.engine] !== 'off')]; };
+// A pinned model that newer ones pushed off the list still runs.
+const isModel = (id) => id === 'auto' || MODELS.some((m) => m.id === id) || !!parseModel(String(id));
+const offered = () => {
+  const c = getConfig();
+  const list = [AUTO, ...MODELS.filter((m) => c.connections[m.engine] !== 'off')];
+  // Keep a chosen model visible in the menus after newer ones pushed it off.
+  for (const id of [c.model, c.fix.model]) if (id !== 'same' && !list.some((m) => m.id === id)) list.push({ id, engine: engineOf(id), label: id, note: 'An older model.' });
+  return list;
+};
 let lastReady = null; // engines last seen connected, from conn.statusAll
 function autoEngine() {
   const on = getConfig().connections;
@@ -454,6 +462,20 @@ const runEngine = (model) => (model === 'auto' ? autoEngine() : engineOf(model))
 const refreshReady = () => conn.statusAll(getConfig().connections).then((all) => { lastReady = new Set(all.filter((c) => c.ready).map((c) => c.engine)); }).catch(() => {});
 setTimeout(refreshReady, 3000);
 setInterval(refreshReady, 5 * 60 * 1000);
+// Each engine's current models (lib/models.mjs), so a new release is offered,
+// and used where "latest" is chosen, without a change to Miu.
+const refreshModels = async () => {
+  const on = getConfig().connections;
+  reloadModels(await refreshCatalog({
+    engines: Object.keys(ENGINES).filter((e) => on[e] !== 'off'),
+    list: (e) => conn.listModels(e, on[e]),
+    check: (id) => conn.test('claude', on.claude, id),
+    log: (m) => console.log(m),
+  }));
+};
+const tryModels = () => refreshModels().catch((e) => console.error('models:', e.message));
+setTimeout(tryModels, 5000);
+setInterval(tryModels, 6 * 3600 * 1000);
 const snapshotHeads = async () => Object.fromEntries((await refreshPrs()).list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
 async function setConfig(patch) {
   const next = { ...getConfig() };
@@ -474,7 +496,7 @@ async function setConfig(patch) {
     const f = { ...next.fix };
     if (typeof patch.fix.on === 'boolean') f.on = patch.fix.on;
     // The model a fix runs on: the testing model ("same"), or one of its own.
-    if (patch.fix.model === 'same' || MODELS.some((m) => m.id === patch.fix.model)) f.model = patch.fix.model;
+    if (patch.fix.model === 'same' || (patch.fix.model !== 'auto' && isModel(patch.fix.model))) f.model = patch.fix.model;
     if (patch.fix.effort === 'same' || EFFORTS.some((x) => x.id === patch.fix.effort && x.id !== 'auto')) f.effort = patch.fix.effort;
     if (Array.isArray(patch.fix.authors)) {
       const logins = patch.fix.authors.map((a) => String(a).trim().replace(/^@/, '')).filter(Boolean);
@@ -993,6 +1015,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack }) {
   if (!repos().includes(repo)) return { error: 'Unknown repo' };
   if (!Number.isInteger(pr) || pr < 1) return { error: 'The PR number must be a whole number' };
   if (!isModel(model)) return { error: 'Unknown model' };
+  model = resolveModel(model);
   const engine = runEngine(model);
   if (!engine) return { error: 'No AI engine is connected under AI connections' };
   const mode = getConfig().connections[engine];
@@ -1074,7 +1097,7 @@ function startFix({ run, by = null }) {
   if (queueHeld && engine === runEngine(cfg.model)) return { error: queueHeld };
   if (lastReady && !lastReady.has(engine)) return { error: `${ENGINES[engine].label} is not connected: sign in under Settings, AI & agents` };
   if (refusal(RUNS, engine, cfg.connections[engine])) return { error: `${ENGINES[engine].label} refused Miu's sign-in; sign in again under Settings, AI & agents` };
-  const model = want === 'auto' ? MODELS.find((m) => m.engine === engine)?.id : want;
+  const model = resolveModel(want === 'auto' ? MODELS.find((m) => m.engine === engine)?.id : want);
   const meta = readJson(path.join(runDir, 'context/pr.json'));
   const name = `${meta.url.split('/')[4]}-${meta.number}-${String(meta.headRefOid).slice(0, 7)}-${new Date().toISOString().slice(5, 19).replace(/[-:T]/g, '')}`;
   const dir = path.join(FIXES, name);
@@ -1148,9 +1171,10 @@ async function fixScan() {
 }
 setInterval(() => fixScan().catch((e) => console.error('fix scan:', e.message)), 60 * 1000);
 
-function switchModel(name, model) {
+function switchModel(name, want) {
+  const model = resolveModel(want);
   const dir = path.join(RUNS, name);
-  if (!MODELS.some((m) => m.id === model)) return { error: 'Unknown model' };
+  if (model === 'auto' || !isModel(model)) return { error: 'Unknown model' };
   if (!isLive(dir)) return { error: 'That run is not going' };
   const now = lines(path.join(dir, 'models.jsonl')).at(-1)?.model;
   if (!ENGINES[engineOf(now)]?.switchable || engineOf(now) !== engineOf(model)) return { error: `A ${ENGINES[engineOf(now)].label} run cannot change to ${model}` };
