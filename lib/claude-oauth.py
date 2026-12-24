@@ -58,7 +58,11 @@ def main():
                 say({'error': 'That does not look like the code from the Claude page.'})
                 continue
             buf = b''
-            os.write(master, code.encode() + b'\r')
+            # Enter goes separately: sent with a long code, the CLI takes it all
+            # as one paste and never submits it.
+            os.write(master, code.encode())
+            time.sleep(1)
+            os.write(master, b'\r')
             sent = True
         if proc.poll() is not None and not select.select([master], [], [], 0.2)[0]:
             break
