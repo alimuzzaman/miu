@@ -22,12 +22,12 @@ import { refreshCatalog, parseModel } from '../lib/models.mjs';
 import * as conn from '../lib/connections.mjs';
 import { rmAny } from '../lib/agentuser.mjs';
 import { listInstructions, saveInstruction } from '../lib/instructions.mjs';
-import * as cloud from '../lib/cloudinary.mjs';
+import { uploadToken, isAttachment, fetchImage } from '../lib/attachments.mjs';
 import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
 import * as users from '../lib/users.mjs';
-import { cloudinaryUrl, setLabelNames as setPublishLabels, reportRef, readReport, writeReport } from '../lib/publish.mjs';
+import { setLabelNames as setPublishLabels, reportRef, readReport, writeReport } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
 import * as gh from '../lib/github.mjs';
 import * as fixLib from '../lib/fix.mjs';
@@ -384,6 +384,10 @@ function buildSummary(dir) {
   };
 }
 
+// The page loads a screenshot from this server (/evidence/) while the file is
+// here or GitHub has it: a browser cannot open a private repo's attachment.
+const shotUrl = (dir, file, url) => (!url || isAttachment(url) || fs.existsSync(path.join(dir, 'evidence', file)) ? null : url);
+
 function detail(name) {
   const dir = path.join(RUNS, name);
   if (!fs.existsSync(dir)) return null;
@@ -413,7 +417,7 @@ function detail(name) {
     reviews: readJson(path.join(dir, 'reviews.json')) ?? {},
     retest: (({ round, sha, changed_files, changed_by_file } = {}) => (round ? { round, sha, changed_files, changed_by_file } : null))(readJson(path.join(dir, 'context/retest.json')) ?? undefined),
     posted: readJson(path.join(dir, 'posted.json')),
-    shots: screenshots(new Map(ledger.map((e) => [e.id, e])), dir).map((s) => ({ ...s, cloud: cloud[s.file] ?? null, marks: (ledger.find((e) => e.id === s.id)?.marks ?? []).filter((m) => m.note) })),
+    shots: screenshots(new Map(ledger.map((e) => [e.id, e])), dir).map((s) => ({ ...s, cloud: shotUrl(dir, s.file, cloud[s.file]), marks: (ledger.find((e) => e.id === s.id)?.marks ?? []).filter((m) => m.note) })),
     evidence: ledger.filter((e) => !/\.(png|jpe?g|webp|gif)$/i.test(e.file ?? '')),
     activity: activity(dir),
     usage: usage(dir),
@@ -878,30 +882,7 @@ function depDirs(dir) {
 }
 const TRANSCRIPT_DAYS = Number(process.env.MIU_TRANSCRIPT_DAYS || 30);
 const SHOT_DAYS = Number(process.env.MIU_SHOT_DAYS || 7);
-// Cloudinary keeps a closed pull request's screenshots for CLOSED_DAYS, then
-// they go: its comment loses the images, which matters little once closed.
 const CLOSED_DAYS = Number(process.env.MIU_CLOSED_SHOT_DAYS || 30);
-let shotsUsageCache = null;
-async function shotsUsage() {
-  if (shotsUsageCache && Date.now() - shotsUsageCache.at < 10 * 60 * 1000) return shotsUsageCache.value;
-  const value = await cloud.usage().catch((e) => ({ error: e.message }));
-  shotsUsageCache = { at: Date.now(), value };
-  return value;
-}
-// <folder>/<repo>-<pr>-...: the longer repo name first ("plugin-pro" starts with "plugin").
-const esRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const shotId = () => new RegExp(`^${esRe(project().cloudinary_folder)}/(${profiles().map((p) => esRe(p.repo.split('/')[1])).sort((a, b) => b.length - a.length).join('|') || '(?!)'})-(\\d+)-`);
-async function cleanCloudinary() {
-  if (!cloudinaryUrl() || !prCache.list.length) return;
-  const open = new Set(prCache.list.map((p) => `${p.repo.split('/')[1]}-${p.number}`));
-  const old = (await cloud.listShots()).filter((s) => {
-    const m = s.public_id.match(shotId());
-    return m && !open.has(`${m[1]}-${m[2]}`) && Date.now() - Date.parse(s.created_at) > CLOSED_DAYS * 86400000;
-  });
-  if (old.length) console.log(`cloudinary: removed ${await cloud.deleteShots(old.map((s) => s.public_id))} screenshots of pull requests closed over ${CLOSED_DAYS} days ago`);
-}
-setTimeout(() => cleanCloudinary().catch((e) => console.error('cloudinary clean-up:', e.message)), 5 * 60 * 1000);
-setInterval(() => cleanCloudinary().catch((e) => console.error('cloudinary clean-up:', e.message)), 24 * 3600 * 1000);
 // Only a recent crash, and only the newest run of its PR: putting back the
 // labels of an older run would undo what a later run or a person set since.
 function sweepCrashed() {
@@ -976,12 +957,12 @@ function pruneRuns() {
       }
     }
     for (const p of depDirs(dir)) { freed += size(p); rmAny(p); }
-    // A screenshot already on Cloudinary leaves this disk after SHOT_DAYS;
-    // /evidence/ then redirects to the uploaded copy.
+    // A screenshot already on GitHub leaves this disk after SHOT_DAYS;
+    // /evidence/ then serves the uploaded copy.
     const up = readJson(path.join(dir, 'screenshots.json')) ?? {};
     for (const [file, url] of Object.entries(up)) {
       const p = path.join(dir, 'evidence', file);
-      try { if (typeof url === 'string' && url.startsWith('https://') && Date.now() - fs.statSync(p).mtimeMs > SHOT_DAYS * 86400000) { freed += fs.statSync(p).size; fs.rmSync(p); } } catch { /* already gone */ }
+      try { if (isAttachment(url) && Date.now() - fs.statSync(p).mtimeMs > SHOT_DAYS * 86400000) { freed += fs.statSync(p).size; fs.rmSync(p); } } catch { /* already gone */ }
     }
     // Everything else in evidence/ (clips, probe output, a dry run's shots)
     // goes once nothing reads it: an older run of a PR after SHOT_DAYS, the
@@ -1703,7 +1684,7 @@ const server = http.createServer((req, res) => {
     if (url.pathname === '/api/instructions') return json(listInstructions(RUNS));
     if (url.pathname === '/api/github-user') return json(ghuser.loginState());
     if (url.pathname === '/api/suggest') { ruleSuggestions().then(json, (e) => json({ error: e.message })); return; }
-    if (url.pathname === '/api/screenshots') { shotsUsage().then(json, (e) => json({ error: e.message })); return; }
+    if (url.pathname === '/api/screenshots') { json({ ready: !!uploadToken() }); return; }
     if (url.pathname === '/api/connections') {
       // A sign-in the service refused in a run shows as not connected, whatever the CLI says.
       const modes = getConfig().connections ?? {};
@@ -1736,6 +1717,14 @@ const server = http.createServer((req, res) => {
       // A screenshot pruned from this disk is served from where it was uploaded.
       if (!fs.existsSync(local)) {
         const up = readJson(path.join(RUNS, runName, 'screenshots.json'))?.[file] ?? readJson(path.join(RUNS, runName, 'screenshots.carried.json'))?.[file];
+        if (isAttachment(up)) {
+          return void fetchImage(up).catch(() => null).then((img) => {
+            if (!img) { res.writeHead(404); return res.end(); }
+            res.writeHead(200, { 'Content-Type': img.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
+            res.end(img.body);
+          });
+        }
+        // Reports from before 2026-12-25.
         if (typeof up === 'string' && /^https:\/\/res\.cloudinary\.com\//.test(up)) { res.writeHead(302, { Location: up, 'Cache-Control': 'max-age=86400' }); return res.end(); }
       }
       return sendFile(res, local);

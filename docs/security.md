@@ -24,7 +24,7 @@ Rules the code keeps:
   query; GraphQL uses variables.
 - Network errors, 5xx answers and the secondary rate limit are retried with a
   back-off; anything else fails at once.
-- The QA agent gets no GitHub, Cloudinary, agent-notes or Slack token.
+- The QA agent gets no GitHub, agent-notes or Slack token.
 - A comment can be edited only by whoever wrote it: editing one posted before
   the App was installed uses the fallback account (`fallback: true`).
 
@@ -97,7 +97,9 @@ Each Miu has its own accounts ([lib/users.mjs](../lib/users.mjs)), kept in
   https.
 - The dashboard page has a Content-Security-Policy with a per-request script
   nonce: no inline handlers, no framing, scripts only from this page and
-  cdnjs, images only from this server, Cloudinary and GitHub.
+  cdnjs, images only from this server, GitHub and Cloudinary (reports from
+  before 2026-12-25). Screenshots are uploaded to GitHub with a person's own
+  token (`lib/attachments.mjs`): the endpoint refuses App tokens.
 - Writes (POST) need the `X-QA-Dashboard: 1` header, which a cross-site form
   cannot send, and an `Origin` of this server; with sign-in on, the Origin is
   required and must be `MIU_PUBLIC_URL`.

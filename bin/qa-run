@@ -19,7 +19,8 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, openCells, VERDICT_RULES } from '../lib/report.mjs';
-import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, LABELS, setLabelNames, noteLocalImages } from '../lib/publish.mjs';
+import { resolveImages, publishFullReport, previousRuns, setStatus, getLabels, setLabels, startLabels, postMember, LABELS, setLabelNames, noteLocalImages } from '../lib/publish.mjs';
+import { uploadImage, uploadToken, isAttachment, NO_TOKEN } from '../lib/attachments.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { engineOf, ENGINES, resolveModel } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
@@ -194,7 +195,8 @@ if (!flag('--full')) {
       const id = row.id.replace(/^ev-/, 'ev-p');
       const file = `p-${row.file}`;
       try { fs.copyFileSync(path.join(prev.dir, 'evidence', row.file), path.join(ev, file)); } catch { continue; }
-      if (oldShots[row.file]) carriedShots[file] = oldShots[row.file];
+      // One uploaded elsewhere (Cloudinary, before 2026-12-25) is uploaded again.
+      if (isAttachment(oldShots[row.file])) carriedShots[file] = oldShots[row.file];
       remap.set(row.id, id);
       // Evidence carried twice keeps the round that captured it, not "round 2: round 1: …".
       const from = row.carried_from ?? { round: prev.round, sha: prev.sha };
@@ -958,20 +960,19 @@ const memberResults = members.map((m) => {
   return { ...m, results: sub, verdict: computeVerdict(sub) };
 });
 const own = memberResults[0];
-await resolveImages(results, runDir, ledger, `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`, { upload: !dryRun });
-// Screenshots: public URLs when Cloudinary is set (needed for the PR comment),
+await resolveImages(results, runDir, ledger, repo, { upload: !dryRun });
+// Screenshots: GitHub attachment URLs when posting (needed for the PR comment),
 // otherwise paths relative to the run dir (the dashboard and the artifact).
 const shotList = screenshots(ledger, runDir);
-// Screenshots carried from the last round are already on Cloudinary.
+// Screenshots carried from the last round are already on GitHub.
 const shotUrl = new Map(Object.entries((() => { try { return JSON.parse(fs.readFileSync(path.join(runDir, 'screenshots.carried.json'), 'utf8')); } catch { return {}; } })()));
-// Screenshots go to Cloudinary only for a report posted now; a dry run keeps
+// Screenshots are uploaded only for a report posted now; a dry run keeps
 // them here, and posting it later uploads the ones it shows (lib/postrun.mjs).
-// The free plan's credits are shared by storage and every view.
-if (!dryRun && shotList.length && !cloudinaryUrl()) infra.push({ what: 'No CLOUDINARY_URL found, so screenshots stay local and do not show on GitHub', blocking: false });
-if (!dryRun && cloudinaryUrl()) {
+if (!dryRun && shotList.length && !uploadToken()) infra.push({ what: `Screenshots stay local and do not show on GitHub: ${NO_TOKEN}`, blocking: false });
+if (!dryRun && uploadToken()) {
   for (const sh of shotList) {
     if (shotUrl.has(sh.file)) continue;
-    try { shotUrl.set(sh.file, await uploadImage(path.join(runDir, 'evidence', sh.file), `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`)); } catch (e) { log('screenshot upload failed:', e.message); }
+    try { shotUrl.set(sh.file, await uploadImage(path.join(runDir, 'evidence', sh.file), repo)); } catch (e) { log('screenshot upload failed:', e.message); }
   }
   log(`screenshots uploaded: ${shotUrl.size} of ${shotList.length}`);
   fs.writeFileSync(path.join(runDir, 'screenshots.json'), JSON.stringify(Object.fromEntries(shotUrl), null, 2));
@@ -1009,8 +1010,8 @@ if (!dryRun) await withAppToken(async (asApp) => {
   // nothing to judge (no criteria of its own or shared) gets its labels back.
   const posted = [];
   for (const m of memberResults) {
-    // An image that did not reach Cloudinary is a note on GitHub, not a broken link.
-    const gone = (f) => (!fs.existsSync(path.join(runDir, 'evidence', f)) ? 'it was not saved during the run' : cloudinaryUrl() ? 'the upload failed' : 'Cloudinary is not set up');
+    // An image that did not reach GitHub is a note on GitHub, not a broken link.
+    const gone = (f) => (!fs.existsSync(path.join(runDir, 'evidence', f)) ? 'it was not saved during the run' : uploadToken() ? 'the upload failed' : NO_TOKEN);
     const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: labelsBefore[m.key] ?? [], log });
     if (r.failed) process.exitCode = 1;
     if (r.stale) log(`${m.key}: head moved to ${r.now.slice(0, 7)} during the run`);

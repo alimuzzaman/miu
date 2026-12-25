@@ -1072,15 +1072,13 @@ document.addEventListener('click', async (e) => {
   for (let k = 0; k < 120; k++) { await new Promise((res) => setTimeout(res, 5000)); const s = await loadGh(); if (!s?.pending) break; }
 });
 
-// Where report screenshots go, and how much of the Cloudinary plan is used.
+// Where report screenshots go, and whether Miu can put them there.
 function shotsRow() {
   const u = ui.shots;
-  let line;
-  if (u === undefined) line = 'Checking Cloudinary…';
-  else if (!u || u.error) line = u?.error && /not set up/.test(u.error) ? 'Cloudinary is not set up, so posted reports show no screenshots.' : 'Could not read Cloudinary usage' + (u?.error ? ': ' + u.error : '') + '.';
-  else line = 'Cloudinary: ' + (u.used ?? '?') + ' of ' + (u.limit ?? '?') + ' credits used this month (' + Math.round(u.percent ?? 0) + '%). Uploaded only for posted reports, stored small (WebP). A copy leaves this machine after 7 days; a closed pull request\'s screenshots leave Cloudinary after 30.';
-  const warn = u && !u.error && (u.percent ?? 0) >= 80;
-  return '<div class="srow"><span class="st"><b>Screenshots</b><small' + (warn ? ' class="warnline"' : '') + '>' + esc(line) + '</small></span></div>';
+  const line = u === undefined ? 'Checking…'
+    : u?.ready ? 'Uploaded to GitHub with the report, so only people who can read the repo see them. A copy leaves this machine after 7 days.'
+    : 'Posted reports show no screenshots: GitHub takes images only with a person\'s own token, not the App\'s. Save a personal GitHub token here.';
+  return '<div class="srow"><span class="st"><b>Screenshots</b><small' + (u && !u.ready ? ' class="warnline"' : '') + '>' + esc(line) + '</small></span></div>';
 }
 
 // Where pasted tokens and keys are kept, from the server's own answer.
