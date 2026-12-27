@@ -99,3 +99,12 @@ test('a person\'s later result label marks Miu\'s own result label as replaced',
   const own = qaFrom(node([ev('Ready for Human Testing', 'miu-qa', '2026-11-01T06:00:00Z'), ev('Tested & Reported Bugs', 'miu-qa', '2026-11-01T07:00:00Z')]));
   assert.deepEqual(own.supersededMiu, []);
 });
+
+test('an approval that arrives during worker startup survives automatic label updates', () => {
+  setLabelNames({ humanOk: ['Approved'] });
+  try {
+    assert.ok(!startLabels(true).remove.includes('Approved'));
+    assert.ok(startLabels(false).remove.includes('Approved'));
+    assert.ok(startLabels(true).remove.includes('Miu Tested & Reported Issue'));
+  } finally { setLabelNames({}); }
+});

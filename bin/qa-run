@@ -56,6 +56,7 @@ import { LANE, qasiteShim } from '../lib/lane.mjs';
 import { claim, untilText, EVERYTHING } from '../lib/claims.mjs';
 import { BOOT, startOf } from '../lib/procs.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
+import { approved } from '../lib/queuectl.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -67,6 +68,7 @@ const pr = Number(opt('--pr', process.env.QA_PR));
 if (!repo || !pr) { console.error('usage: qa-run --repo OWNER/NAME --pr N [--dry-run | --no-labels --github-app SLUG]'); process.exit(2); }
 const dryRun = flag('--dry-run');
 const manual = flag('--manual-queue-start');
+const automaticRun = flag('--auto-scan');
 const noLabels = flag('--no-labels');
 const appSlug = opt('--github-app');
 if ((noLabels && (dryRun || manual || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(appSlug ?? ''))) ||
@@ -457,13 +459,18 @@ if (!dryRun && !manual && !noLabels) await withAppToken(async (asApp) => {
   for (const m of writable) {
     try { labelsBefore[m.key] = await getLabels(m.repo, m.pr); } catch (e) { log(`labels of ${m.key} not read:`, e.message.split('\n')[0]); }
   }
+  // QA may have approved the head while this worker gathered its context.
+  if (automaticRun && (!labelsBefore[selfKey] || approved(labelsBefore[selfKey], LABELS.humanOk))) {
+    log('automatic test stopped: human approval present or labels unavailable');
+    process.exit(0);
+  }
   // Before the first change: whatever ends this run, they can be put back.
   // The first entry keeps the old shape the dashboard's stop button reads.
   saveFile(path.join(runDir, 'labels-before.json'), JSON.stringify({ repo, pr, labels: labelsBefore[selfKey] ?? [], members: writable.filter((m) => labelsBefore[m.key]).map((m) => ({ repo: m.repo, pr: m.pr, labels: labelsBefore[m.key] })) }));
   for (const m of writable) {
     try { await setStatus({ repo: m.repo, sha: m.sha, verdict: 'pending', url: runUrl }); } catch (e) { log(`status not set on ${m.key}:`, e.message.split('\n')[0]); }
     if (labelsBefore[m.key]) try {
-      const now = await setLabels(m.repo, m.pr, startLabels());
+      const now = await setLabels(m.repo, m.pr, startLabels(automaticRun));
       log(`labels ${m.key}: ${now.join(', ') || 'none'}`);
     } catch (e) { log(`labels not changed on ${m.key}:`, e.message.split('\n')[0]); }
   }
