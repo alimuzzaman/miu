@@ -360,7 +360,7 @@ function buildSummary(dir) {
   // The same checks the report applies, so the dashboard never shows a pass
   // the report downgraded.
   let r = raw;
-  try { r = validate(raw, loadLedger(dir), dir).results; } catch { /* show it as written */ }
+  try { r = validate(raw, loadLedger(dir), dir, { uploaded: true }).results; } catch { /* show it as written */ }
   const cells = (c) => Object.values(c.results ?? {});
   const passed = (c) => cells(c).some((x) => x.status === 'pass') && cells(c).every((x) => ['pass', 'not_run', 'skipped', 'untestable'].includes(x.status));
   const setAside = (c) => cells(c).some((x) => x.status === 'untestable') && cells(c).every((x) => ['untestable', 'skipped'].includes(x.status));
@@ -882,6 +882,8 @@ function depDirs(dir) {
 }
 const TRANSCRIPT_DAYS = Number(process.env.MIU_TRANSCRIPT_DAYS || 30);
 const SHOT_DAYS = Number(process.env.MIU_SHOT_DAYS || 7);
+// A screenshot that is on GitHub too needs its local copy only briefly.
+const UPLOADED_SHOT_DAYS = Number(process.env.MIU_UPLOADED_SHOT_DAYS || 1);
 const CLOSED_DAYS = Number(process.env.MIU_CLOSED_SHOT_DAYS || 30);
 // Only a recent crash, and only the newest run of its PR: putting back the
 // labels of an older run would undo what a later run or a person set since.
@@ -931,9 +933,20 @@ const BIG_FILE = 5 * 1024 * 1024;
 // Hub teardown after a stop runs detached and reads hub/ from the run folder.
 const PRUNE_AFTER_MS = 60 * 60 * 1000;
 
+// A Codex run removes its own sign-in folder when it ends (lib/codex.mjs); one
+// that was killed leaves it, over 100 MB each. No run lasts a day.
+function staleCodexHomes() {
+  const base = process.env.MIU_AGENT_CODEX_DIR;
+  if (!base) return [];
+  let names = []; try { names = fs.readdirSync(base); } catch { return []; }
+  return names.filter((n) => /^codex-\w{6}$/.test(n)).map((n) => path.join(base, n))
+    .filter((p) => { try { const s = fs.lstatSync(p); return s.isDirectory() && Date.now() - s.mtimeMs > 86400000; } catch { return false; } });
+}
+
 function pruneRuns() {
   let freed = 0;
   const size = (p) => { try { return Number(spawnSync('du', ['-sk', p], { encoding: 'utf8' }).stdout.split('\t')[0]) * 1024 || 0; } catch { return 0; } };
+  for (const p of staleCodexHomes()) { freed += size(p); rmAny(p); }
   const runs = listRuns();
   // A re-test copies the evidence of the newest finished run of its PR.
   const newest = new Map();
@@ -957,12 +970,12 @@ function pruneRuns() {
       }
     }
     for (const p of depDirs(dir)) { freed += size(p); rmAny(p); }
-    // A screenshot already on GitHub leaves this disk after SHOT_DAYS;
+    // A screenshot already on GitHub leaves this disk after UPLOADED_SHOT_DAYS;
     // /evidence/ then serves the uploaded copy.
     const up = readJson(path.join(dir, 'screenshots.json')) ?? {};
     for (const [file, url] of Object.entries(up)) {
       const p = path.join(dir, 'evidence', file);
-      try { if (isAttachment(url) && Date.now() - fs.statSync(p).mtimeMs > SHOT_DAYS * 86400000) { freed += fs.statSync(p).size; fs.rmSync(p); } } catch { /* already gone */ }
+      try { if (isAttachment(url) && Date.now() - fs.statSync(p).mtimeMs > UPLOADED_SHOT_DAYS * 86400000) { freed += fs.statSync(p).size; fs.rmSync(p); } } catch { /* already gone */ }
     }
     // Everything else in evidence/ (clips, probe output, a dry run's shots)
     // goes once nothing reads it: an older run of a PR after SHOT_DAYS, the

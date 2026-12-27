@@ -253,3 +253,14 @@ test('a rule that changes nothing adds no line', () => {
   const { results, verdict } = judge(base(crit, [], { verdict_rule: { steer: 's1', allow: 'non_blocker', by: 'akash', text: 'x' } }));
   assert.doesNotMatch(renderComment(results, verdict, { problems: [] }), /instruction/);
 });
+
+test('a screenshot that is only on GitHub still proves a finished run, not one being judged', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-'));
+  fs.mkdirSync(path.join(dir, 'evidence'));
+  fs.writeFileSync(path.join(dir, 'evidence/index.jsonl'), ['a', 'b'].map((n) => JSON.stringify({ id: `ev-${n}`, file: `ev-${n}.png`, label: n })).join('\n') + '\n');
+  fs.writeFileSync(path.join(dir, 'screenshots.json'), JSON.stringify({ 'ev-a.png': 'https://github.com/user-attachments/assets/23457b38-f08a-4f4f-b2a4-7c10254b93cf' }));
+  const raw = { criteria: [], issues: [{ id: 'I1', severity: 'minor', title: 't', evidence: ['ev-a', 'ev-b'] }] };
+  const ids = (opts) => validate(raw, loadLedger(dir), dir, opts).results.issues[0].evidence;
+  assert.deepEqual(ids({ uploaded: true }), ['ev-a']);
+  assert.deepEqual(ids(), []);
+});

@@ -20,7 +20,7 @@ import net from 'node:net';
 import { recordRefusal, refusalIn } from '../lib/authrefused.mjs';
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, openCells, VERDICT_RULES } from '../lib/report.mjs';
 import { resolveImages, publishFullReport, previousRuns, setStatus, getLabels, setLabels, startLabels, postMember, LABELS, setLabelNames, noteLocalImages } from '../lib/publish.mjs';
-import { uploadImage, uploadToken, isAttachment, NO_TOKEN } from '../lib/attachments.mjs';
+import { uploadImage, uploadToken, isAttachment, fetchImage, NO_TOKEN } from '../lib/attachments.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { engineOf, ENGINES, resolveModel } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
@@ -190,11 +190,22 @@ if (!flag('--full')) {
     const remap = new Map();
     const oldShots = (() => { try { return JSON.parse(fs.readFileSync(path.join(prev.dir, 'screenshots.json'), 'utf8')); } catch { return {}; } })();
     const carriedShots = {};
-    for (const line of fs.readFileSync(path.join(prev.dir, 'evidence/index.jsonl'), 'utf8').split('\n').filter(Boolean)) {
-      const row = JSON.parse(line);
+    const rows = fs.readFileSync(path.join(prev.dir, 'evidence/index.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    // Uploaded screenshots leave this disk after a day, so they come back from
+    // GitHub: without its file, the evidence of an unchanged part is lost.
+    const away = rows.filter((r) => isAttachment(oldShots[r.file]) && !fs.existsSync(path.join(prev.dir, 'evidence', r.file)));
+    let back = 0;
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      for (let r; (r = away.pop());) {
+        const img = await fetchImage(oldShots[r.file]).catch(() => null);
+        if (img) { fs.writeFileSync(path.join(ev, `p-${r.file}`), img.body); back++; } else log(`earlier screenshot ${r.file}: GitHub did not return it, so it is not carried over`);
+      }
+    }));
+    if (back) log(`${back} earlier screenshots fetched back from GitHub`);
+    for (const row of rows) {
       const id = row.id.replace(/^ev-/, 'ev-p');
       const file = `p-${row.file}`;
-      try { fs.copyFileSync(path.join(prev.dir, 'evidence', row.file), path.join(ev, file)); } catch { continue; }
+      try { fs.copyFileSync(path.join(prev.dir, 'evidence', row.file), path.join(ev, file)); } catch { if (!fs.existsSync(path.join(ev, file))) continue; }
       // One uploaded elsewhere (Cloudinary, before 2026-12-25) is uploaded again.
       if (isAttachment(oldShots[row.file])) carriedShots[file] = oldShots[row.file];
       remap.set(row.id, id);

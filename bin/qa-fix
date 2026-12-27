@@ -83,7 +83,7 @@ if (now.headRefOid !== sha) log(`the pull request moved to ${now.headRefOid.slic
 const blocked = branchProblem(now, repo);
 if (blocked) await finish('refused', { reason: blocked });
 // A paired run's findings for this pull request: its own and the shared ones.
-const all = validate(readJson(path.join(runDir, 'results.json')) ?? { criteria: [], issues: [] }, loadLedger(runDir), runDir).results;
+const all = validate(readJson(path.join(runDir, 'results.json')) ?? { criteria: [], issues: [] }, loadLedger(runDir), runDir, { uploaded: true }).results;
 const own = repo.split('/')[1];
 const mine = forMember(all, `${repo}#${pr}`, (ref) => {
   const s = String(ref ?? '').toLowerCase();

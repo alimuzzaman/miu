@@ -1076,7 +1076,7 @@ document.addEventListener('click', async (e) => {
 function shotsRow() {
   const u = ui.shots;
   const line = u === undefined ? 'Checking…'
-    : u?.ready ? 'Uploaded to GitHub with the report, so only people who can read the repo see them. A copy leaves this machine after 7 days.'
+    : u?.ready ? 'Uploaded to GitHub with the report, so only people who can read the repo see them. The copy on this machine goes after a day.'
     : 'Posted reports show no screenshots: GitHub takes images only with a person\'s own token, not the App\'s. Save a personal GitHub token here.';
   return '<div class="srow"><span class="st"><b>Screenshots</b><small' + (u && !u.ready ? ' class="warnline"' : '') + '>' + esc(line) + '</small></span></div>';
 }
