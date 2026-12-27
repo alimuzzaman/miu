@@ -828,3 +828,18 @@ test('a limit on one account holds its own requests only: the others start, and 
     assert.deepEqual([q.waits, q.notReady.next, s.names().length, s.agents()], ['account', until2099, 1, []], s.log);
   } finally { await s.end(); }
 });
+
+test('an approval between the dashboard read and worker startup prevents an automatic retest', { timeout: 60000 }, async () => {
+  const s = server({ config: { autoTest: true, rulesForAll: false } });
+  try {
+    // The fake pull request has no labels. The worker's later label read sees the approval.
+    const labels = { 'acme/free#1': ['Tested & Ready For Merge'] };
+    put(path.join(s.tmp, 'labels.json'), labels);
+    put(path.join(s.runs, '.queue.json'), [{ repo: 'acme/free', pr: 1, why: 'new commits', by: 'auto', at: 1 }]);
+    await s.start();
+    await until(() => s.log, () => s.names().some((n) => s.note(n).includes('automatic test stopped')), 40);
+    assert.deepEqual(readJson(path.join(s.tmp, 'labels.json')), labels);
+    assert.equal(s.agents().length, 0);
+    assert.equal(read(path.join(s.tmp, 'writes.jsonl')), '');
+  } finally { await s.end(); }
+});

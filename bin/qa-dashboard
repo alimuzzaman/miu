@@ -41,7 +41,7 @@ import * as waive from '../lib/waivers.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { modeOf, holdReason, leftOut, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost, requeueBeside, MAX_PARALLEL, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
+import { approved, automatic, modeOf, holdReason, leftOut, nextIndex, pick, dismissal, labelDismissed, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, pickPost, requeueBeside, MAX_PARALLEL, parallelOf, freeLane, besideReason } from '../lib/queuectl.mjs';
 import { createCi, ciRunCommit, shipSiblings, parseWorkflows, runningGroups, prCiProblem, forkOf, workflowsAt, linkedPrs } from '../lib/ci.mjs';
 import { sweepCiComments } from '../lib/cicomment.mjs';
 import { sweepFastChecks } from '../lib/fastchecks.mjs';
@@ -646,7 +646,7 @@ const ruledOut = (q) => {
 // The same just before it starts, on what GitHub says now: its author stays,
 // its title, branch and labels may not. It throws when that cannot be read.
 async function rereadPr(q) {
-  if (q.by === 'person' || !getConfig().rulesForAll) return null;
+  if (q.by === 'person' || (!automatic(q) && !getConfig().rulesForAll)) return null;
   const now = await gh.prBasic(q.repo, q.pr), { title, headRefName, isDraft, labels } = now;
   const p = prCache.list.find((x) => x.repo === q.repo && x.number === q.pr);
   if (p) Object.assign(p, { title, headRefName, isDraft }, labels && { labels });
@@ -1243,7 +1243,7 @@ async function pump() {
   let next = null;
   pumping = true;
   try {
-    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], busy: () => !!adminHold() || full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), waits: holdBack, reread: rereadPr, log: (m) => console.error(m) });
+    const took = await takeNext(queue, queueState, { readPr: (repo, pr) => gh.prBasic(repo, pr), asks: [...L().request, L().retest], humanOk: L().humanOk, busy: () => !!adminHold() || full() || liveRuns({ waiting: true }).join() !== lives.join(), covered: coveredByPair, beside: (q) => besideLive(q, lives), waits: holdBack, reread: rereadPr, log: (m) => console.error(m) });
     next = took.next;
     // With a next one, only once its run folder keeps the entry (below).
     if (took.dropped.length && !next) saveQueue();
@@ -1253,7 +1253,7 @@ async function pump() {
   // A person's direct start keeps its own model and dry run (launch) when it
   // waited and starts again; others take Settings at the time they start.
   const launch = next.launch ?? { model: cfg.model, dryRun: !cfg.post, slack: cfg.post && cfg.slack };
-  const r = startRun({ repo: next.repo, pr: next.pr, ...launch, full: next.full, force: next.force, note: next.note, manual: manualStart(next), lane, beside: lives, keep: (name) => {
+  const r = startRun({ repo: next.repo, pr: next.pr, ...launch, full: next.full, force: next.force, note: next.note, automaticRun: automatic(next), manual: manualStart(next), lane, beside: lives, keep: (name) => {
     const { stackWait, keys, ...rest } = next;
     return rememberStart(name, { ...rest, ...(keys ? { keys } : {}) }) && saveQueue();
   } });
@@ -1432,7 +1432,7 @@ async function autoScan() {
         if (!recent && !busy) await enqueuePair(p.repo, p.number, `labelled ${asked}`, 'github', asked);
         continue;
       }
-      if (skipReason(p)) continue;
+      if (approved(p.labels, L().humanOk) || skipReason(p)) continue;
       if (cfg.baseline[`${p.repo}#${p.number}`] === p.headRefOid) continue;
       // A person is on it, or already tested this commit: do not test twice.
       const qa = signals.get(`${p.repo}#${p.number}`);
@@ -1627,7 +1627,7 @@ function pruneRuns() {
 setTimeout(() => { try { pruneRuns(); } catch (e) { console.error('prune:', e.message); } }, 20 * 1000);
 setInterval(() => { try { pruneRuns(); } catch (e) { console.error('prune:', e.message); } }, 6 * 3600 * 1000);
 
-function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, lane = '', beside = [], keep }) {
+function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, automaticRun = false, lane = '', beside = [], keep }) {
   if (!repos().includes(repo)) return { error: 'Unknown repo' };
   if (!Number.isInteger(pr) || pr < 1) return { error: 'The PR number must be a whole number' };
   if (!isModel(model)) return { error: 'Unknown model' };
@@ -1654,6 +1654,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, l
   if (effort && effort !== 'default') args.push('--effort', effort);
   if (dryRun) args.push('--dry-run');
   if (manual) args.push('--manual-queue-start');
+  if (automaticRun) args.push('--auto-scan');
   if (preflightOn(getConfig()) && stacksOn()) args.push('--recheck-stack');
   if (full) args.push('--full');
   if (force) args.push('--force');

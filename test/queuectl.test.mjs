@@ -366,3 +366,23 @@ test('what the rules leave out waits for a person when they decide for every req
   assert.equal(leftOut({ repo: 'a/b', pr: 2, by: 'github', held: true }, skips), true, 'also when something else holds it');
   assert.equal(nextIndex([{ repo: 'a/b', pr: 2, by: 'github' }, { repo: 'a/b', pr: 1, by: 'auto' }], { ...st, skips }), 1);
 });
+
+test('an automatic entry approved while waiting gives its turn to the next PR', async () => {
+  const line = [1307, 1239].map((pr) => ({ repo: 'a/b', pr, by: 'auto', why: 'new commits' }));
+  const humanOk = ['Tested & Ready For Merge'];
+  const took = await takeNext(line, st, { asks, humanOk, reread: async (q) => ({
+    state: 'OPEN', labels: q.pr === 1307 ? humanOk : [],
+  }) });
+  assert.equal(took.next.pr, 1239);
+  assert.deepEqual(took.dropped.map((q) => q.pr), [1307]);
+});
+
+test('an unread approval waits, a custom approval protects old queue entries, and a requested retest runs', async () => {
+  const line = [{ pr: 1, by: 'auto' }, { pr: 2 }, { pr: 3, by: 'github', label: 'Needs Re-Test' }];
+  const now = { state: 'OPEN', labels: [{ name: 'Approved' }, { name: 'Needs Re-Test' }] };
+  const took = await takeNext(line, st, { asks, humanOk: ['Approved'], readPr: async () => now,
+    reread: async (q) => q.pr === 1 ? { state: 'OPEN' } : now });
+  assert.equal(took.next.pr, 3);
+  assert.deepEqual(took.dropped.map((q) => q.pr), [2]);
+  assert.deepEqual(line.map((q) => q.pr), [1]);
+});
