@@ -2105,6 +2105,8 @@ function sanitize(html) {
   doc.querySelectorAll('*').forEach((n) => [...n.attributes].forEach((a) => {
     if (/^on/i.test(a.name) || (/^(href|src|xlink:href)$/i.test(a.name) && /^\s*javascript:/i.test(a.value))) n.removeAttribute(a.name);
   }));
+  // A private repo's image opens only inside GitHub, so Miu's server fetches it.
+  doc.querySelectorAll('img[src]').forEach((n) => { const m = n.getAttribute('src').match(/^https:\/\/github\.com\/user-attachments\/assets\/([0-9a-f-]{36})$/); if (m) n.setAttribute('src', '/attachment/' + m[1]); });
   doc.querySelectorAll('a[href]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener'; });
   return doc.body.firstChild.innerHTML;
 }

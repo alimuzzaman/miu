@@ -388,6 +388,13 @@ function buildSummary(dir) {
 // here or GitHub has it: a browser cannot open a private repo's attachment.
 const shotUrl = (dir, file, url) => (!url || isAttachment(url) || fs.existsSync(path.join(dir, 'evidence', file)) ? null : url);
 
+async function sendAttachment(res, url) {
+  const img = await fetchImage(url).catch(() => null);
+  if (!img) { res.writeHead(404); return res.end(); }
+  res.writeHead(200, { 'Content-Type': img.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
+  res.end(img.body);
+}
+
 function detail(name) {
   const dir = path.join(RUNS, name);
   if (!fs.existsSync(dir)) return null;
@@ -398,6 +405,11 @@ function detail(name) {
     : [];
   // Image paths in the reports are relative to the run dir.
   const rewire = (md) => md?.replace(/\]\(evidence\//g, `](/evidence/${encodeURIComponent(name)}/`) ?? null;
+  // The report shown here loads its uploaded images from /evidence/ too: a
+  // browser gets a 404 for a private repo's attachment, and Cloudinary's
+  // copies are gone. The comment keeps GitHub's URLs, because it is copied.
+  const fileOf = new Map(Object.entries({ ...(readJson(path.join(dir, 'screenshots.carried.json')) ?? {}), ...cloud }).filter(([f, u]) => shotUrl(dir, f, u) === null).map(([f, u]) => [u, f]));
+  const localImages = (md) => md?.replace(/\]\((https:\/\/[^)\s]+)\)/g, (all, u) => (fileOf.has(u) ? `](/evidence/${encodeURIComponent(name)}/${encodeURIComponent(fileOf.get(u))})` : all)) ?? null;
   return {
     name,
     fixes: listFixes().filter((f) => f.run === name),
@@ -412,7 +424,7 @@ function detail(name) {
     notes: read(path.join(dir, 'notes.md')),
     prompt: read(path.join(dir, 'prompt.md')),
     comment: rewire(read(path.join(dir, 'comment.md'))),
-    report: rewire(read(path.join(dir, 'report.md'))),
+    report: localImages(rewire(read(path.join(dir, 'report.md')))),
     summary: summary(dir),
     reviews: readJson(path.join(dir, 'reviews.json')) ?? {},
     retest: (({ round, sha, changed_files, changed_by_file } = {}) => (round ? { round, sha, changed_files, changed_by_file } : null))(readJson(path.join(dir, 'context/retest.json')) ?? undefined),
@@ -1664,7 +1676,7 @@ const server = http.createServer((req, res) => {
   if (cfg.required && !me && !PUBLIC_PATHS.test(url.pathname)) {
     const setup = /^\/(github-app(\/callback)?|api\/app-secret)$/.test(url.pathname) && isLocal(req) && !cfg.ready;
     if (!setup) {
-      if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/evidence/')) return users.hasUsers() ? loginPage(res, '', url.pathname + url.search) : setupPage(res);
+      if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !/^\/(evidence|attachment)\//.test(url.pathname)) return users.hasUsers() ? loginPage(res, '', url.pathname + url.search) : setupPage(res);
       res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end('{"error":"Sign in first"}');
     }
   }
@@ -1723,6 +1735,9 @@ const server = http.createServer((req, res) => {
     if (url.pathname === '/brand' || url.pathname === '/brand/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(fs.readFileSync(path.join(ROOT, 'assets/brand/preview.html'), 'utf8').replace('<meta charset="utf-8">', '<meta charset="utf-8"><base href="/brand/">')); }
     m = url.pathname.match(/^\/brand\/([\w.-]+\.(svg|png))$/);
     if (m) return sendFile(res, path.join(ROOT, 'assets/brand', m[1]));
+    // An image in a GitHub comment (the History tab), for people signed in here.
+    m = url.pathname.match(/^\/attachment\/([0-9a-f-]{36})$/);
+    if (m) return void sendAttachment(res, `https://github.com/user-attachments/assets/${m[1]}`);
     m = url.pathname.match(/^\/evidence\/([^/]+)\/([^/]+)$/);
     if (m && safeName(decodeURIComponent(m[1])) && safeName(decodeURIComponent(m[2]))) {
       const runName = decodeURIComponent(m[1]), file = decodeURIComponent(m[2]);
@@ -1731,11 +1746,7 @@ const server = http.createServer((req, res) => {
       if (!fs.existsSync(local)) {
         const up = readJson(path.join(RUNS, runName, 'screenshots.json'))?.[file] ?? readJson(path.join(RUNS, runName, 'screenshots.carried.json'))?.[file];
         if (isAttachment(up)) {
-          return void fetchImage(up).catch(() => null).then((img) => {
-            if (!img) { res.writeHead(404); return res.end(); }
-            res.writeHead(200, { 'Content-Type': img.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
-            res.end(img.body);
-          });
+          return void sendAttachment(res, up);
         }
         // Reports from before 2026-12-25.
         if (typeof up === 'string' && /^https:\/\/res\.cloudinary\.com\//.test(up)) { res.writeHead(302, { Location: up, 'Cache-Control': 'max-age=86400' }); return res.end(); }
