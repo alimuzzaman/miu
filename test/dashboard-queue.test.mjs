@@ -42,6 +42,7 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     let q = await (await api('/api/queue')).json();
     assert.equal(q.mode, 'auto');
     assert.equal(q.paused, false);
+    assert.deepEqual(q.counts, { eligible: 0, held: 0, excluded: 0, waiting: 0 });
 
     q = await (await api('/api/queue/control', { paused: true })).json();
     assert.equal(q.paused, true);
@@ -100,8 +101,13 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     assert.equal((await (await api('/api/queue/control', { paused: true })).json()).paused, true);
     const c = await (await api('/api/config', { rulesForAll: true, rules: [{ field: 'author', op: 'is', value: 'sam', action: 'test' }], ruleDefault: 'skip' })).json();
     assert.equal(c.rulesForAll, true);
+    const counts = { eligible: 0, held: 1, excluded: 1, waiting: 0 };
+    assert.deepEqual((await (await api('/api/queue')).json()).counts, counts, 'pause keeps held and excluded counts visible');
     await api('/api/queue/control', { paused: false });
+    assert.deepEqual((await (await api('/api/prs')).json()).control.counts, counts);
     const s = await cli('status');
+    assert.equal(s.code, 0, s.out);
+    assert.match(s.out, /^Queue: 0 eligible, 1 held, 1 excluded, 0 waiting$/m);
     assert.match(s.out, /1\. acme\/x#1 {2}left out by the rules in Settings/);
     assert.match(s.out, /2\. acme\/x#2 {2}held/);
 
@@ -113,6 +119,10 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     assert.match(held.out, /^Mode: auto$/m);
     const r = await (await api('/api/start', { repo: 'acme/x', pr: 9, model: 'gpt-6-luna' })).json();
     assert.deepEqual([r.queued, r.waits], [true, 'RexEnv is being updated']);
+    const heldCounts = await cli('status', '--json');
+    assert.equal(heldCounts.code, 0, heldCounts.out);
+    assert.deepEqual(JSON.parse(heldCounts.out).result.counts, { ...counts, waiting: 1 });
+    assert.match((await cli('status')).out, /acme\/x#9  waiting for the hold to end/);
     fs.rmSync(holdFile);
     assert.equal((await (await api('/api/queue')).json()).adminHold, null);
   } finally { await stop(dash); }

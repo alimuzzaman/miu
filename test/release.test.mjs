@@ -80,6 +80,18 @@ test('first deploy: the old folder becomes a release, its data moves out, and ev
   assert.equal(path.basename(fs.readlinkSync(s.app)), two);
 });
 
+test('the first deploy leaves a modified checkout in place', linux, () => {
+  const s = server();
+  s.commit('one');
+  git(s.root, 'clone', '-q', s.src, s.app);
+  fs.writeFileSync(path.join(s.app, 'lib/v.mjs'), 'export const version = "local";\n');
+  const r = s.run('deploy', s.commit('two'));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /Changed file: "lib\/v\.mjs"/);
+  assert.ok(!fs.lstatSync(s.app).isSymbolicLink());
+  assert.ok(!fs.existsSync(path.join(s.root, 'systemctl.log')));
+});
+
 test('a commit that does not link never becomes current', linux, () => {
   const s = server();
   const good = s.commit('good');
@@ -90,6 +102,76 @@ test('a commit that does not link never becomes current', linux, () => {
   assert.match(r.stderr, /missing|gone|export/i);
   assert.equal(path.basename(fs.readlinkSync(s.app)), good);
   assert.ok(!fs.existsSync(path.join(s.root, 'releases', bad)));
+});
+
+test('deploy preserves local changes in the current release and rollback can leave it', linux, () => {
+  const s = server();
+  const one = s.commit('one'), two = s.commit('two');
+  assert.equal(s.run('deploy', one).status, 0);
+  assert.equal(s.run('deploy', two).status, 0);
+  const version = path.join(s.app, 'lib/v.mjs');
+  const extra = path.join(s.app, 'lib/local.mjs');
+  fs.writeFileSync(version, 'export const version = "local";\n');
+  fs.writeFileSync(extra, 'export {};\n');
+  const three = s.commit('three');
+  const r = s.run('deploy', three);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /Changed file: "lib\/v\.mjs"/);
+  assert.match(r.stderr, /Unexpected path: "lib\/local\.mjs"/);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), two);
+  assert.equal(fs.readlinkSync(path.join(s.lib, 'sandbox-ci')), `versions/${two}/sandbox-ci`);
+  assert.equal(fs.readFileSync(version, 'utf8'), 'export const version = "local";\n');
+
+  const oldWorker = path.join(s.root, 'releases', one, 'bin/miu-sandbox-ci');
+  fs.chmodSync(oldWorker, 0o644);
+  const refused = s.run('rollback');
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /Changed executable permission: "bin\/miu-sandbox-ci"/);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), two);
+  fs.chmodSync(oldWorker, 0o755);
+  const rollback = s.run('rollback');
+  assert.equal(rollback.status, 0, rollback.stderr);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), one);
+});
+
+test('deploy refuses older and divergent commits while explicit rollback still works', linux, () => {
+  const s = server();
+  const one = s.commit('one'), two = s.commit('two');
+  assert.equal(s.run('deploy', one).status, 0);
+  assert.equal(s.run('deploy', two).status, 0);
+  const fork = git(s.src, 'commit-tree', `${one}^{tree}`, '-p', one, '-m', 'fork');
+  git(s.src, 'update-ref', 'refs/heads/divergent', fork);
+  for (const ref of [one, 'divergent']) {
+    const r = s.run('deploy', ref);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /does not descend from the current release/);
+    assert.equal(path.basename(fs.readlinkSync(s.app)), two);
+  }
+  assert.equal(s.run('rollback').status, 0);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), one);
+});
+
+test('a cached candidate with a replaced file is refused before handoff', linux, () => {
+  const s = server();
+  const one = s.commit('one');
+  assert.equal(s.run('deploy', one).status, 0);
+  fs.copyFileSync(RELEASE, path.join(s.src, 'bin/miu-release'));
+  fs.copyFileSync(RELEASE, path.join(s.lib, 'miu-release'));
+  fs.writeFileSync(path.join(s.src, 'lib/qacert.mjs'), 'export {};\n');
+  const two = s.commit('two');
+  s.env.MIU_CERTUTIL = path.join(s.bin, 'certutil');
+  const first = s.run('deploy', two);
+  assert.equal(first.status, 1, first.stderr);
+  assert.match(first.stderr, /apt-get install libnss3-tools/);
+  const changed = path.join(s.root, 'releases', two, 'bin/miu-release');
+  fs.rmSync(changed);
+  fs.symlinkSync('../../missing', changed);
+  script(s.env.MIU_CERTUTIL, 'exit 0');
+  const r = s.run('deploy', two);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /Changed file type: "bin\/miu-release"/);
+  assert.doesNotMatch(r.stderr, /goes on with the deploy/);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), one);
 });
 
 test('a release whose capture browser needs certutil does not go live without it', linux, () => {
@@ -285,4 +367,20 @@ test('the PR-stack helper: a release that has none of its own uses the stack pro
   r = s.run('deploy', two);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.readlinkSync(path.join(s.lib, 'pr-stack')), 'providers/acme/pr-stack', 'and forward again, the provider\'s');
+});
+
+test('a server error rolls back to a protected dashboard', linux, (t) => {
+  const s = server();
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  script(path.join(s.bin, 'sleep'), 'exit 0');
+  const first = s.commit('healthy');
+  script(path.join(s.bin, 'curl'), 'echo 401');
+  const good = s.run('deploy', first);
+  assert.equal(good.status, 0, good.stderr);
+  const bad = s.commit('bad dashboard');
+  script(path.join(s.bin, 'curl'), `if [[ $(basename "$(readlink "${s.app}")") == ${bad} ]]; then echo 500; else echo 401; fi`);
+  const failed = s.run('deploy', bad);
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /switching back/);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), first);
 });

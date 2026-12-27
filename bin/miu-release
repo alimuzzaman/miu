@@ -98,6 +98,90 @@ resolve() {
   git -C "$REPO" rev-parse --verify -q "refs/miu-release/want^{commit}" || die "$want is not a commit"
 }
 
+# Compare against a fresh Git archive, including paths added on the server.
+# Read only shipped files, and compare symlinks without following them.
+verify_tree() (
+  local dir=$1 sha=$2 layout=$3 expected
+  [ -d "$dir" ] && [ ! -L "$dir" ] || die "release folder is missing or is a symlink: $dir"
+  expected=$(mktemp -d "$RELEASES/.verify-XXXXXX")
+  trap 'rm -rf "$expected"' EXIT
+  git -C "$REPO" archive --format=tar "$sha" | tar -x -C "$expected" || die "cannot read the Git manifest for $sha"
+  if [ "$layout" != checkout ]; then
+    [ -f "$dir/.miu-release-ok" ] && [ ! -L "$dir/.miu-release-ok" ] || die "release $sha has no valid build marker in $dir"
+    local e
+    for e in "${SHARED[@]}"; do
+      [ -L "$dir/$e" ] && [ "$(readlink "$dir/$e")" = "$DATA/$e" ] || die "release $sha has a changed shared-data link: $dir/$e"
+    done
+  fi
+  if [ "$layout" = archive ]; then
+    [ -f "$dir/REVISION" ] && [ ! -L "$dir/REVISION" ] && cmp -s "$dir/REVISION" <(printf '%s\n' "$sha") || die "release $sha has a missing or changed REVISION in $dir"
+  fi
+  node --input-type=module - "$dir" "$expected" "$layout" "${SHARED[@]}" <<'JS' || die "release $sha differs from its Git manifest in $dir; save and review local changes before retrying"
+import fs from 'node:fs';
+import path from 'node:path';
+
+const [actual, expected, layout, ...shared] = process.argv.slice(2);
+const generated = new Set([...shared, 'node_modules']);
+if (layout !== 'archive') generated.add('.git');
+if (layout !== 'checkout') generated.add('.miu-release-ok');
+if (layout === 'archive') generated.add('REVISION');
+
+function drift(name, why) {
+  console.error(`${why}: ${JSON.stringify(name)}`);
+  process.exitCode = 1;
+}
+
+function compare(dir = '') {
+  const names = fs.readdirSync(path.join(expected, dir));
+  const extras = new Set(fs.readdirSync(path.join(actual, dir)));
+  for (const name of names) {
+    const rel = path.join(dir, name);
+    if (!extras.delete(name)) { drift(rel, 'Missing'); continue; }
+    const a = path.join(actual, rel), b = path.join(expected, rel);
+    const have = fs.lstatSync(a), want = fs.lstatSync(b);
+    if (want.isDirectory() && have.isDirectory()) compare(rel);
+    else if (want.isSymbolicLink() && have.isSymbolicLink()) {
+      if (!fs.readlinkSync(a, { encoding: 'buffer' }).equals(fs.readlinkSync(b, { encoding: 'buffer' }))) drift(rel, 'Changed symlink');
+    } else if (want.isFile() && have.isFile()) {
+      if ((have.mode & 0o111) !== (want.mode & 0o111)) drift(rel, 'Changed executable permission');
+      if (have.size !== want.size || !fs.readFileSync(a).equals(fs.readFileSync(b))) drift(rel, 'Changed file');
+    } else drift(rel, 'Changed file type');
+  }
+  for (const name of extras) {
+    if (dir || !generated.has(name)) drift(path.join(dir, name), 'Unexpected path');
+  }
+}
+compare();
+JS
+)
+
+release_commit() {
+  [[ $1 =~ ^([0-9a-f]{40})(-legacy-[0-9]{8}T[0-9]{6}Z)?$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+verify_release() {
+  local name=$1 sha=$2 dir=$RELEASES/$1 layout=archive
+  if [ ! -e "$dir/REVISION" ] && [ ! -L "$dir/REVISION" ] && [ -e "$dir/.git" ] && [ "$(git -C "$dir" rev-parse --verify HEAD 2>/dev/null || true)" = "$sha" ]; then layout=converted; fi
+  verify_tree "$dir" "$sha" "$layout"
+}
+
+verify_upgrade() {
+  local target=$1 name sha
+  if [ -L "$APP" ]; then
+    name=$(current)
+    sha=$(release_commit "$name") || die "cannot identify the current release $name; resolve its revision before deploying"
+    [ "$(readlink -f "$APP")" = "$(readlink -f "$RELEASES")/$name" ] || die "$APP does not point to the release folder $RELEASES/$name"
+    verify_release "$name" "$sha"
+  elif [ -d "$APP" ]; then
+    sha=$(git -C "$APP" rev-parse --verify HEAD 2>/dev/null) || die "cannot identify the revision of $APP; preserve the folder and recover its Git revision before deploying"
+    verify_tree "$APP" "$sha" checkout
+  else
+    return 0
+  fi
+  git -C "$REPO" merge-base --is-ancestor "$sha" "$target" || die "cannot deploy $target over $sha: the target does not descend from the current release. Use rollback to return to the previous release."
+}
+
 # Every module the dashboard, a run, a fix and the queue tool load, and every
 # name they import from each other, without running any of them: a commit
 # that would fail at its first import never becomes current.
@@ -136,7 +220,7 @@ JS
 build() {
   local sha=$1 dir=$RELEASES/$1 tmp
   if [ -f "$dir/.miu-release-ok" ]; then say "Release ${sha:0:7} is built already"; return; fi
-  [ ! -e "$dir" ] || rm -rf "$dir"
+  { [ ! -e "$dir" ] && [ ! -L "$dir" ]; } || die "$dir exists without a build marker; save and review it before retrying"
   rm -rf "$RELEASES"/.build-*
   tmp=$RELEASES/.build-$sha-$$
   BUILD_TMP=$tmp
@@ -341,7 +425,12 @@ UNIT
   else say "CI network: $CI_NET_UNIT failed (journalctl -u $CI_NET_UNIT); CI refuses jobs until it is up"; fi
 }
 
-answers() { [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$URL" || true)" != 000 ]; }
+answers() {
+  local code
+  code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$URL") || return 1
+  # A protected dashboard challenges an unauthenticated health check.
+  [[ $code == 200 || $code == 401 ]]
+}
 restart() {
   systemctl restart "$SERVICE"
   for _ in $(seq 1 30); do answers && systemctl is-active -q "$SERVICE" && return 0; sleep 1; done
@@ -408,7 +497,11 @@ case "$cmd" in
     for a in "$@"; do case "$a" in --no-restart) restart_it=0 ;; *) die "unknown option $a" ;; esac; done
     ensure_repo
     sha=$(resolve "$want")
+    verify_upgrade "$sha"
     build "$sha"
+    verify_tree "$RELEASES/$sha" "$sha" archive
+    # Building can take a while. Check what will be replaced before handing on.
+    verify_upgrade "$sha"
     # The rest of the deploy (the worker, the CI network, the units) is this
     # script's: a release that changes it installs its own copy as
     # $LIB/miu-release, and that copy does the rest, so a deploy never runs
@@ -435,8 +528,19 @@ case "$cmd" in
     ;;
   rollback)
     cur=$(current); [ -n "$cur" ] || die "$APP is not a release symlink"
-    prev=$(made_current | grep -vxF "$cur" | while read -r r; do [ -f "$RELEASES/$r/.miu-release-ok" ] && echo "$r"; done | tail -1)
+    prev=
+    while read -r r; do
+      if [ "$r" != "$cur" ] && [ -f "$RELEASES/$r/.miu-release-ok" ]; then prev=$r; break; fi
+    done < <(made_current | tac)
     [ -n "$prev" ] || die "no earlier release to go back to"
+    if sha=$(release_commit "$prev"); then
+      verify_release "$prev" "$sha"
+    elif [[ $prev =~ ^legacy-[0-9]{8}T[0-9]{6}Z$ ]]; then
+      [ ! -L "$RELEASES/$prev" ] || die "rollback release $prev is a symlink"
+      say "Rollback to $prev: no Git revision to verify"
+    else
+      die "cannot identify rollback release $prev"
+    fi
     go_to "$prev" 1
     echo "rolled back from $cur to $prev"
     ;;

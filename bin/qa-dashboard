@@ -680,10 +680,19 @@ async function setQueueState({ mode, paused, parallel }, by) {
   return queueStatus();
 }
 const queueStatus = () => {
-  const st = queueState(), c = getConfig();
+  const st = queueState(), c = getConfig(), admin = adminHold(), held = admin ?? queueHeld;
+  const counts = { eligible: 0, held: 0, excluded: 0, waiting: 0 };
+  const line = queue.map((q) => {
+    const status = waitsOf(q, st);
+    if (q.held) counts.held++;
+    else if (status.waits === 'rule' || leftOut(q, st.skips)) counts.excluded++;
+    else if (status.waits || held) counts.waiting++;
+    else counts.eligible++;
+    return { key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, why: q.why, full: !!q.full, ...status };
+  });
   return {
-    ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRuns().join(', ') || null, parallel: parallelOf(c), adminHold: adminHold(), held: adminHold() ?? queueHeld,
-    queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, why: q.why, full: !!q.full, ...waitsOf(q, st) })),
+    ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live: liveRuns().join(', ') || null, parallel: parallelOf(c), adminHold: admin, held,
+    queue: line, counts,
     ci: { running: ci.running(), queued: ci.queued(), parallel: ciParallel() },
   };
 };

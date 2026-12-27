@@ -27,8 +27,13 @@ Rules the code keeps:
 - The QA agent gets no GitHub, Cloudinary, agent-notes or Slack token.
 - On a server, a pull request's tests, builds and install scripts run as
   `miu-checks`, in a sandbox without Miu's data, home or secrets
-  ([install.md](install.md#how-a-pull-requests-own-code-is-kept-apart)). Its
-  plugin on the QA sites still runs as `miu`.
+  ([install.md](install.md#how-a-pull-requests-own-code-is-kept-apart)). By default its plugin runs as `miu` on the QA sites. On hosts with a
+  separate RexEnv account, install the root-owned `/usr/local/lib/miu/miu-isolate-php`
+  launcher for background WordPress jobs before starting the isolated daemon.
+  Once the daemon and launcher pass their checks, enable them with the
+  root-owned marker `/etc/miu/rex-isolated`. Jobs use noninteractive sudo and
+  fail if the launcher refuses. The host rig uses the system nginx. Only
+  the default lane and lanes 1 and 2 have mounts on this server.
 - **A CI run gets one GitHub token, and the pull request's code can read it.**
   [lib/sandboxci.mjs](../lib/sandboxci.mjs) has the App mint it per run
   (`ciRepoToken` in [lib/ghapp.mjs](../lib/ghapp.mjs)): `contents: read` only,

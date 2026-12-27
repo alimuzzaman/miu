@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeJobs, limitOf, COMMANDS } from '../lib/wpjob.mjs';
+import { phpCommand, makeJobs, limitOf, COMMANDS } from '../lib/wpjob.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-wpjob-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -105,4 +105,10 @@ test('a job whose runner is gone is over, not "running" forever', () => {
   assert.equal(j.status(s.id).state, 'running', 'its runner gets half a minute to write its pid');
   t += 31_000;
   assert.deepEqual([j.status(s.id).state, j.status(s.id).reason], ['stopped', 'its runner is gone (a restart)']);
+});
+
+test('isolated PHP always goes through the privileged launcher without a shell', () => {
+  const php = '/path with spaces/php';
+  assert.deepEqual(phpCommand(php, 60, true), ['/usr/bin/sudo', '-n', '--', '/usr/local/lib/miu/miu-isolate-php', '60', php]);
+  assert.deepEqual(phpCommand(php, 60, false), [php]);
 });

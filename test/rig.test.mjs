@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeRig, rigPort, checkFile, checkConf, reloadDone, RIG_BASE_PORT } from '../lib/rig.mjs';
+import { nginxBin, makeRig, rigPort, checkFile, checkConf, reloadDone, RIG_BASE_PORT } from '../lib/rig.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-rig-'));
 const SITES_DIR = path.join(tmp, 'Sites');
@@ -329,4 +329,8 @@ test('qasite php reaches the agent through the wrapper and the guard, as server 
   const guard = fs.readFileSync(new URL('../lib/mcp-guard.mjs', import.meta.url), 'utf8');
   assert.ok(guard.includes("qa_site_php: { sub: 'php', rig: true, arg: { name: 'version', enum: ['7.4', '8.3', '8.5'], optional: true }"), 'pr and dev, with an optional supported version');
   assert.match(install, /\|php:7\.4\|php:8\.3\|php:8\.5\|/, 'the shorthand reaches the PR site wrapper');
+});
+
+test('an isolated site cannot supply a host nginx binary', () => {
+  assert.equal(nginxBin(true), '/usr/sbin/nginx');
 });
