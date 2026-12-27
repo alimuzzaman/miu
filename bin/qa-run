@@ -24,6 +24,7 @@ import { suiteOutput, suiteRecord, compareSuite, filesToRepeat, passedAgain, gon
 import { redact, literalsFrom } from '../lib/redact.mjs';
 import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, pairBlockers } from '../lib/report.mjs';
+import { runReportUrl } from '../lib/run-report.mjs';
 import { resolveOpen } from '../lib/resolve.mjs';
 import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
 import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, markSettledPartners, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
@@ -1212,10 +1213,11 @@ if (publishNow) {
   try { note = await publishFullReport({ title: `QA ${repo}#${pr} round ${round}`, markdown: fullMd, slug: sameShaRun?.noteSlug }); } catch (e) { log('full report not published:', e.message); }
 }
 const reportUrl = note?.url ?? (runUrl ? `${runUrl} (artifact report.md)` : path.join(runDir, 'report.md'));
+const dashboardReportUrl = runReportUrl(process.env.MIU_PUBLIC_URL, process.env.MIU_RUNS || path.join(ROOT, 'runs'), runDir);
 // comment.md for this PR, comment-<repo>-<n>.md for the rest of the pair.
 for (const m of memberResults) {
   m.comment = m.key === selfKey ? 'comment.md' : `comment-${m.repo.split('/')[1]}-${m.pr}.md`;
-  m.body = scrub(renderComment(m.results, m.verdict, { reportUrl, runUrl, problems, shotUrls: shotList.map((x) => ({ label: x.label, url: imageUrl(x.file) })), next: m.next }), known);
+  m.body = scrub(renderComment(m.results, m.verdict, { reportUrl, dashboardReportUrl, runUrl, problems, shotUrls: shotList.map((x) => ({ label: x.label, url: imageUrl(x.file) })), next: m.next }), known);
   fs.writeFileSync(path.join(runDir, m.comment), m.body);
 }
 fs.writeFileSync(path.join(runDir, 'verdict.json'), JSON.stringify({

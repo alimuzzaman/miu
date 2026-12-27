@@ -164,6 +164,10 @@ Put Miu behind a reverse proxy that terminates TLS, set `MIU_PUBLIC_URL` to the
 https address, and add `<MIU_PUBLIC_URL>/auth/callback` as a callback URL in
 the App's settings.
 
+When `MIU_PUBLIC_URL` is set to the dashboard's HTTPS origin, a PR comment can
+link to its run in Miu. This works for runs in the dashboard's run directory
+and uses the dashboard's usual sign-in and access checks.
+
 ## Pull request test stacks
 
 Test stacks come from a stack provider (docs/providers.md). This section is the

@@ -174,6 +174,10 @@ test('a major issue is listed with the pass, it does not fail the PR', () => {
   const md = renderComment(results, verdict, { problems });
   assert.match(md, /Passed with 1 major finding, listed below/);
   assert.match(md, /\*\*breaks for guests\*\*/);
+  assert.doesNotMatch(md, /Open this run in Miu/);
+  const dashboardReportUrl = 'https://miu.example.test/#example-1';
+  const linked = renderComment(results, verdict, { problems, dashboardReportUrl });
+  assert.ok(linked.includes(`[Open this run in Miu](${dashboardReportUrl})`));
 });
 
 test('a failure seen once is not reported as a failure', () => {
