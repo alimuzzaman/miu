@@ -55,6 +55,7 @@ test('CLI reads PR metadata and posts as the App without requesting label data',
       return Response.json({ data: { repository: { pullRequest: graphPr } } });
     }
     if (endpoint.endsWith('/pulls/12/files')) return Response.json([]);
+    if (method === 'GET' && endpoint.endsWith('/pulls/12/reviews')) return Response.json([]);
     if (method === 'GET' && endpoint.endsWith('/issues/12/comments')) return Response.json([{
       id: 41, user: { login: 'person' }, body: `<!-- miu pr=12 -->\n<!-- miu-sha=${sha} -->`,
     }]);
@@ -112,6 +113,7 @@ test('a label-free pair posts each partner comment through the App and edits a s
       return Response.json({ data: { repository: { pullRequest: { headRefOid: member.sha } } } });
     }
     for (const m of members) {
+      if (method === 'GET' && endpoint === `/repos/${m.repo}/pulls/${m.pr}/reviews`) return Response.json([]);
       const comments = `/repos/${m.repo}/issues/${m.pr}/comments`;
       if (endpoint === comments && method === 'GET') {
         if (m.pr !== 13) return Response.json([]);

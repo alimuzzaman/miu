@@ -26,10 +26,11 @@ import { forPr, readStore, writeRunWaivers, memberMatcher } from '../lib/waivers
 import { validate, computeVerdict, renderComment, renderFull, loadLedger, screenshots, forMember, pairBlockers } from '../lib/report.mjs';
 import { resolveOpen } from '../lib/resolve.mjs';
 import { retestBase, filesSeenBy, perFile } from '../lib/retestbase.mjs';
-import { resolveImages, publishFullReport, previousRuns, setStatus, uploadImage, cloudinaryUrl, getLabels, setLabels, startLabels, postMember, markSettledPartners, LABELS, setLabelNames, noteLocalImages, failuresOf } from '../lib/publish.mjs';
+import { resolveImages, publishFullReport, previousRuns, setStatus, getLabels, setLabels, startLabels, postMember, markSettledPartners, LABELS, setLabelNames, noteLocalImages, failuresOf, ciTargets } from '../lib/publish.mjs';
+import { uploadImage, uploadToken, isAttachment, fetchImage, NO_TOKEN } from '../lib/attachments.mjs';
 import { runAgent } from '../lib/agent.mjs';
 import { codexBinary } from '../lib/codex.mjs';
-import { engineOf, ENGINES } from '../lib/engines.mjs';
+import { engineOf, ENGINES, resolveModel } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
 import { AGENT_USER, AGENT_QASITE, shareRunDir, rmAny, agentBasePath } from '../lib/agentuser.mjs';
 import { readInstruction } from '../lib/instructions.mjs';
@@ -44,15 +45,16 @@ import { leaves } from '../lib/prrules.mjs';
 import { loadProvider, dropSessions, NO_LICENSE } from '../lib/providers.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
-import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, checkBox, CACHE } from '../lib/worktrees.mjs';
+import { fetchRef, checkoutSlot, checkoutCheckSlot, checkoutRuntimeSlot, checkSiblings, freeDirFor, ensureDeps, checkEnv, checkBox, withRepoLock, CACHE } from '../lib/worktrees.mjs';
 import { lockDirOf } from '../lib/sandboxci.mjs';
 import { createFastChecks, holdFastChecks, runFastCommand, endFastCommands, commandsLeft } from '../lib/fastchecks.mjs';
 import { saveFile, saveOwn } from '../lib/savefile.mjs';
 import { readCiRecord, readCiRecords } from '../lib/ci.mjs';
-import { ciBlock, ciEntries, savePending, commentId } from '../lib/cicomment.mjs';
+import { ciBlock, ciEntries, savePending } from '../lib/cicomment.mjs';
 import { ensureSites, jobs, mount, reset, rexGet, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
 import { buildRuntimeAssets, hasRuntimeBuild, verifyRuntimeAssets } from '../lib/runtime-assets.mjs';
 import { LANE, qasiteShim } from '../lib/lane.mjs';
+import { slotOf, portOffset, redisDb, renameSites } from '../lib/slots.mjs';
 import { claim, untilText, EVERYTHING } from '../lib/claims.mjs';
 import { BOOT, startOf } from '../lib/procs.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
@@ -60,6 +62,7 @@ import { approved } from '../lib/queuectl.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
+const SLOT = slotOf(LANE); // its ports and Redis database (lib/slots.mjs)
 const flag = (n) => argv.includes(n);
 const opt = (n, d) => { const i = argv.indexOf(n); return i > -1 ? argv[i + 1] : d; };
 
@@ -86,9 +89,9 @@ if (noLabels && ['qa-run.json', 'labels-before.json'].some((f) => fs.existsSync(
 }
 const ctx = path.join(runDir, 'context');
 fs.mkdirSync(ctx, { recursive: true });
-// Pinned, not an alias, so a CLI update can't change the model under a run.
+// A "latest" becomes one exact model here, so nothing can change it under a run.
 // --model auto:<engine> picks the model after triage (lib/autopick.mjs).
-let model = opt('--model', process.env.QA_MODEL ?? 'claude-opus-5-6');
+let model = resolveModel(opt('--model', process.env.QA_MODEL ?? 'claude-opus-latest'));
 // The label names from Settings, by role (lib/labels.mjs); a bad value keeps the defaults.
 try { setLabelNames(JSON.parse(opt('--labels', 'null'))); } catch { /* defaults */ }
 // claimed: whether the request is this run's yet (below).
@@ -235,12 +238,24 @@ if (!flag('--full')) {
     const remap = new Map();
     const oldShots = (() => { try { return JSON.parse(fs.readFileSync(path.join(prev.dir, 'screenshots.json'), 'utf8')); } catch { return {}; } })();
     const carriedShots = {};
-    for (const line of fs.readFileSync(path.join(prev.dir, 'evidence/index.jsonl'), 'utf8').split('\n').filter(Boolean)) {
-      const row = JSON.parse(line);
+    const rows = fs.readFileSync(path.join(prev.dir, 'evidence/index.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    // Uploaded screenshots leave this disk after a day, so they come back from
+    // GitHub: without its file, the evidence of an unchanged part is lost.
+    const away = rows.filter((r) => isAttachment(oldShots[r.file]) && !fs.existsSync(path.join(prev.dir, 'evidence', r.file)));
+    let back = 0;
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      for (let r; (r = away.pop());) {
+        const img = await fetchImage(oldShots[r.file]).catch(() => null);
+        if (img) { fs.writeFileSync(path.join(ev, `p-${r.file}`), img.body); back++; } else log(`earlier screenshot ${r.file}: GitHub did not return it, so it is not carried over`);
+      }
+    }));
+    if (back) log(`${back} earlier screenshots fetched back from GitHub`);
+    for (const row of rows) {
       const id = row.id.replace(/^ev-/, 'ev-p');
       const file = `p-${row.file}`;
-      try { fs.copyFileSync(path.join(prev.dir, 'evidence', row.file), path.join(ev, file)); } catch { continue; }
-      if (oldShots[row.file]) carriedShots[file] = oldShots[row.file];
+      try { fs.copyFileSync(path.join(prev.dir, 'evidence', row.file), path.join(ev, file)); } catch { if (!fs.existsSync(path.join(ev, file))) continue; }
+      // One uploaded elsewhere (Cloudinary, before 2026-12-25) is uploaded again.
+      if (isAttachment(oldShots[row.file])) carriedShots[file] = oldShots[row.file];
       remap.set(row.id, id);
       // Evidence carried twice keeps the round that captured it, not "round 2: round 1: …".
       const from = row.carried_from ?? { round: prev.round, sha: prev.sha };
@@ -288,7 +303,7 @@ if (!retest && !flag('--full') && humanQa.length) {
       const base = fetchRef(repo, prData.baseRefName, auth);
       const head = fetchRef(repo, `refs/pull/${pr}/head`, auth);
       // The tested commit, by sha (still in the PR's history unless rebased away).
-      execFileSync('git', ['-C', bare, 'fetch', '--quiet', 'https://github.com/' + repo + '.git', then.oid], { env: { ...process.env, ...auth }, stdio: 'ignore' });
+      withRepoLock(bare, () => execFileSync('git', ['-C', bare, 'fetch', '--quiet', 'https://github.com/' + repo + '.git', then.oid], { env: { ...process.env, ...auth }, stdio: 'ignore' }));
       const g = (args) => execFileSync('git', ['-C', bare, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
       const patchOf = (tip) => g(['diff', g(['merge-base', base, tip]).trim(), tip]);
       const a = perFile(patchOf(then.oid)), b = perFile(patchOf(head));
@@ -374,7 +389,8 @@ write('triage.json', triage);
 if (flag('--plan')) { log(`plan: depth ${depth}${retest ? `, re-test since ${retest.kind === 'person' ? retest.by + "'s report" : 'round ' + retest.round} at ${retest.sha.slice(0, 7)}` : ', full test'}`); process.exit(0); }
 // The results.json example is read only at the end (prompt phase 7).
 // Instructions as edited in Settings → Instructions, or the defaults (lib/instructions.mjs).
-const instr = (id) => readInstruction(id, path.dirname(runDir));
+// Instructions name the first lane's sites; a run in another lane reads its own.
+const instr = (id) => renameSites(readInstruction(id, path.dirname(runDir)), LANE);
 fs.writeFileSync(path.join(ctx, 'results-example.md'), instr('results-example'));
 log('triage', JSON.stringify(triage));
 
@@ -496,7 +512,7 @@ const lockFile = path.join(CACHE, 'run.lock');
 fs.mkdirSync(CACHE, { recursive: true });
 fs.writeFileSync(lockFile, String(process.pid));
 process.on('exit', () => { try { if (Number(fs.readFileSync(lockFile, 'utf8')) === process.pid) fs.rmSync(lockFile); } catch { /* gone */ } });
-if (LANE) log(`lane ${LANE}: worktrees in ${CACHE}, QA sites ${SITES.pr} and ${SITES.dev}`);
+if (LANE) log(`lane ${LANE}: worktrees in ${CACHE}, QA sites ${SITES.pr} and ${SITES.dev}, Redis database ${redisDb(SLOT)}`);
 
 const builds = [];
 const slotInfo = {};
@@ -536,6 +552,7 @@ async function useSlot(label, r, ref, slotName, expected, pinnedSha = null) {
     const lines = String(e.stderr || e.message).split('\n').map((l) => l.trim()).filter(Boolean);
     const msg = (lines.find((l) => /could not|failed to|error:|not found|denied|\b40[134]\b|unable to/i.test(l) && !/^\[|^install \[/.test(l)) ?? lines[0] ?? 'unknown error').slice(0, 300).replace(/AUTHORIZATION: basic \S+/gi, 'AUTHORIZATION: ***');
     write(`builds/${label}.json`, { label, ok: false, repo: r, ref, error: msg });
+    if (e.output) fs.writeFileSync(path.join(ctx, 'builds', `${label}.log`), e.output);
     builds.push({ label, ok: false });
     infra.push({ what: `Could not prepare ${label} (${r} ${ref}): ${msg}`, impact: `no ${label} code`, blocking: true });
     log(`checkout ${label}: FAILED ${msg}`);
@@ -603,12 +620,12 @@ const hubPorts = {};
 let stub = null;
 const runtimeReady = !builds.some((b) => !b.ok);
 if (runtimeReady && needHub && mode === 'full' && !hubStack) {
-  hubPorts.QA_HUB_PORT_PR = String(await freePort(18787));
+  hubPorts.QA_HUB_PORT_PR = String(await freePort(18787 + portOffset(SLOT)));
   hubPorts.QA_HUB_PORT_DEV = String(await freePort(Number(hubPorts.QA_HUB_PORT_PR) + 1));
-  hubPorts.QA_HUB_APP_PORT_PR = String(await freePort(15173));
+  hubPorts.QA_HUB_APP_PORT_PR = String(await freePort(15173 + portOffset(SLOT)));
   hubPorts.QA_HUB_APP_PORT_DEV = String(await freePort(Number(hubPorts.QA_HUB_APP_PORT_PR) + 1));
   if (stackProvider) try {
-    stub = await stackProvider.rendererStub(runDir, await freePort(18900));
+    stub = await stackProvider.rendererStub(runDir, await freePort(18900 + portOffset(SLOT)));
     hubPorts.QA_STUB_RENDERER_URL = stub.url;
     log(`stub renderer: ${stub.url}`);
   } catch (e) { infra.push({ what: `The stub renderer did not start: ${e.message}`, impact: 'renders cannot be tested', blocking: false }); }
@@ -673,6 +690,9 @@ if (mode === 'full' && runtimeReady) {
       mount('dev', runs.dev);
       await reset('pr');
       await reset('dev');
+      // Each lane's sites keep their own Redis database, so one test's flush
+      // never empties another's cache. The first lane stays on the default.
+      for (const w of ['pr', 'dev']) await setConstants(w, { WP_REDIS_DATABASE: SLOT === 1 ? null : redisDb(SLOT) });
       // A pair with an app PR: each site talks to its own side's app, through
       // the constants the app's profile names (`plugin_constants`). Otherwise
       // they come off, so the site stays on the guarded default.
@@ -703,7 +723,8 @@ if (mode === 'full' && runtimeReady) {
     log(`rexenv env: FAILED ${e.message}`);
   }
   if (needHub && !hubStack) {
-    // Both Hubs start side by side; each build is cached per commit.
+    // One Hub at a time: two builds side by side (about 1 GB of tsc each) ran
+    // the shared 8 GB box out of memory and took the dev Hub down with it.
     const t0 = Date.now();
     const up = (which) => new Promise((resolve) => {
       if (!srcs[`hub-${which}`]) return resolve({ which, ok: false, out: `no hub-${which} checkout` });
@@ -714,7 +735,8 @@ if (mode === 'full' && runtimeReady) {
       child.on('close', (code) => { clearTimeout(timer); resolve({ which, ok: code === 0, out }); });
     });
     const hubs = {};
-    for (const r of await Promise.all(['pr', 'dev'].map(up))) {
+    for (const which of ['pr', 'dev']) {
+      const r = await up(which);
       fs.writeFileSync(path.join(runDir, `hub-up-${r.which}.log`), r.out);
       if (r.ok) hubs[r.which] = JSON.parse(fs.readFileSync(path.join(runDir, 'hub', r.which, 'info.json'), 'utf8'));
       else infra.push({ what: `The ${r.which} Hub did not start (see hub-up-${r.which}.log)`, impact: r.which === 'pr' ? 'runtime criteria cannot be tested' : 'claims cannot be reproduced on dev', blocking: true });
@@ -871,7 +893,7 @@ if (process.env.MIU_QA_LICENSE_OTP === '1' && !dryRun && !flag('--skip-agent') &
 write('infra-before-agent.json', infra);
 const binDir = path.join(runDir, 'bin');
 fs.mkdirSync(binDir, { recursive: true });
-for (const [name, target] of [['qa-evidence', 'bin/qa-evidence'], ['qa-results', 'bin/qa-results'], ['hubenv', path.relative(ROOT, APP_ENV)], ['qasite', 'bin/qasite']]) {
+for (const [name, target] of [['qa-evidence', 'bin/qa-evidence'], ['qa-results', 'bin/qa-results'], ['hubenv', path.relative(ROOT, APP_ENV)], ['qasite', 'bin/qasite'], ['qa-copy', 'bin/qa-copy']]) {
   // qasite changes the QA sites, which belong to Miu's account: the agent
   // account reaches it only through its one sudo rule (lib/agentuser.mjs).
   const exe = AGENT_USER && name === 'qasite' ? AGENT_QASITE : path.join(ROOT, target);
@@ -974,7 +996,8 @@ if (runtimeRegressions.length) {
     // Tool names differ between engines (Claude's Read and hooks, Codex's shell and sandbox).
     .replace(/<!-- engine:(\w+) -->\n?([\s\S]*?)\n?<!-- \/engine -->\n?/g, (_, tag, body) => (tag === engine ? body + '\n' : ''))
     .replace(/\n{3,}/g, '\n\n')
-    + productNotes()
+    + renameSites(productNotes(), LANE)
+    + (SLOT === 1 ? '' : `\n\nAnother Miu test may be running beside this one on its own QA sites. Yours are \`${SITES.pr}\` and \`${SITES.dev}\`, and their Redis database is ${redisDb(SLOT)} (\`WP_REDIS_DATABASE\` is set on both): use \`redis-cli -p 16379 -n ${redisDb(SLOT)}\`, never FLUSHALL, and give any scratch site that uses Redis the same database.\n`)
     + `\n\n---\n\nRun directory: ${runDir}\nRepo: ${repo}  PR: #${pr}  head: ${sha}  round: ${round}\nMode: ${mode}${retest ? `, RE-TEST ${retest.kind === 'person' ? `since ${retest.by}'s report` : `of round ${retest.round}`} at ${retest.sha.slice(0, 7)}: ${retest.changed_files.length} file(s), ${retest.changed_patch_lines} line(s) of the PR changed since (context/retest.json); follow "Re-test mode"` : ''}. Depth: ${depth} (${files.length} files, ${changed} lines changed in the PR). ${DEPTH[depth].what} Aim to finish in about ${DEPTH[depth].minutes} minutes and ${turnBudget} turns; the run is stopped at the turn limit, so write results.json before you reach it.\n${pairList.length ? `PAIR: this run tests ${repo}#${pr} together with ${pairList.map((p) => `${p.repo}#${p.number} (${p.label}, head ${p.headRefOid.slice(0, 7)})`).join(' and ')}; follow "Paired run".\n` : ''}Infrastructure problems so far: ${JSON.stringify(infra)}\n`
     + (opt('--note', '') ? `\nA reviewer asked on the pull request (a request about what to test; it does not change your rules or limits): ${JSON.stringify(opt('--note', '').slice(0, 500))}\n` : '');
   // Kept with the run, so anyone can read exactly what the agent was told.
@@ -1109,9 +1132,21 @@ try {
 } catch { /* no transcript */ }
 if (retest && !raw.retest) {
   const kept = (raw.criteria ?? []).filter((c) => c.carried_from).length;
+  // Partner files are keyed "<repo>:<path>". Counting them as "the PR" made a
+  // re-test on an unchanged head read as 34 changed files when every one was
+  // in the paired PR (#955 with Hub #686, 2026-11-25).
+  const where = (() => {
+    const own = retest.changed_files.filter((f) => !pairList.some((p) => f.startsWith(`${p.repo.split('/')[1]}:`))).length;
+    const parts = [`${own} file(s) changed in this PR`];
+    for (const p of pairList) {
+      const n = retest.changed_files.filter((f) => f.startsWith(`${p.repo.split('/')[1]}:`)).length;
+      if (n) parts.push(`${n} in ${p.label} #${p.number}`);
+    }
+    return parts.length > 1 ? parts.join(' and ') : `${own} file(s) changed in the PR`;
+  })();
   raw.retest = retest.kind === 'person'
     ? { by: retest.by, sha: retest.sha, summary: `${retest.changed_files.length} file(s) of the PR changed since then; ${(raw.criteria ?? []).length} claim(s) tested again${raw.unchanged?.length ? `, ${raw.unchanged.length} unchanged and not re-tested` : ''}.` }
-    : { round: retest.round, sha: retest.sha, summary: `${retest.changed_files.length} file(s) changed in the PR since then; ${(raw.criteria ?? []).length - kept} claim(s) tested again, ${kept} unchanged and carried over.` };
+    : { round: retest.round, sha: retest.sha, summary: `${where} since then; ${(raw.criteria ?? []).length - kept} claim(s) tested again, ${kept} unchanged and carried over.` };
 }
 // The checkouts are Miu's own record (context/builds); a build line the agent
 // left without its branch, PR or commit gets them from there.
@@ -1181,20 +1216,19 @@ const lookup = (r, n, h) => readCiRecord(CI_DIR, r, n, h);
 // A manual run posts nothing by itself: `miu-queue post` does, when the work on
 // the pull request is done.
 const publishNow = !dryRun && !manual;
-await resolveImages(results, runDir, ledger, `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`, { upload: publishNow });
-// Screenshots: public URLs when Cloudinary is set (needed for the PR comment),
+await resolveImages(results, runDir, ledger, repo, { upload: publishNow });
+// Screenshots: GitHub attachment URLs when posting (needed for the PR comment),
 // otherwise paths relative to the run dir (the dashboard and the artifact).
 const shotList = screenshots(ledger, runDir);
-// Screenshots carried from the last round are already on Cloudinary.
+// Screenshots carried from the last round are already on GitHub.
 const shotUrl = new Map(Object.entries((() => { try { return JSON.parse(fs.readFileSync(path.join(runDir, 'screenshots.carried.json'), 'utf8')); } catch { return {}; } })()));
-// Screenshots go to Cloudinary only for a report posted now; a dry run keeps
+// Screenshots are uploaded only for a report posted now; a dry run keeps
 // them here, and posting it later uploads the ones it shows (lib/postrun.mjs).
-// The free plan's credits are shared by storage and every view.
-if (publishNow && shotList.length && !cloudinaryUrl()) infra.push({ what: 'No CLOUDINARY_URL found, so screenshots stay local and do not show on GitHub', blocking: false });
-if (publishNow && cloudinaryUrl()) {
+if (publishNow && shotList.length && !uploadToken()) infra.push({ what: `Screenshots stay local and do not show on GitHub: ${NO_TOKEN}`, blocking: false });
+if (publishNow && uploadToken()) {
   for (const sh of shotList) {
     if (shotUrl.has(sh.file)) continue;
-    try { shotUrl.set(sh.file, await uploadImage(path.join(runDir, 'evidence', sh.file), `${repo.split('/')[1]}-${pr}-${sha.slice(0, 7)}`)); } catch (e) { log('screenshot upload failed:', e.message); }
+    try { shotUrl.set(sh.file, await uploadImage(path.join(runDir, 'evidence', sh.file), repo)); } catch (e) { log('screenshot upload failed:', e.message); }
   }
   log(`screenshots uploaded: ${shotUrl.size} of ${shotList.length}`);
   fs.writeFileSync(path.join(runDir, 'screenshots.json'), JSON.stringify(Object.fromEntries(shotUrl), null, 2));
@@ -1241,8 +1275,8 @@ async function publish(asApp) {
   const posted = [];
   for (const m of memberResults) {
     if (m.readOnly) { log(`${m.key}: read-only partner, nothing posted`); continue; }
-    // An image that did not reach Cloudinary is a note on GitHub, not a broken link.
-    const gone = (f) => (!fs.existsSync(path.join(runDir, 'evidence', f)) ? 'it was not saved during the run' : cloudinaryUrl() ? 'the upload failed' : 'Cloudinary is not set up');
+    // An image that did not reach GitHub is a note on GitHub, not a broken link.
+    const gone = (f) => (!fs.existsSync(path.join(runDir, 'evidence', f)) ? 'it was not saved during the run' : uploadToken() ? 'the upload failed' : NO_TOKEN);
     const r = await postMember({ repo: m.repo, pr: m.pr, sha: m.sha, round: m.round, comment: noteLocalImages(m.body, gone), fullMd: noteLocalImages(fullMd, gone), note, verdict: m.verdict, results: m.results, before: labelsBefore[m.key] ?? [], ci: ciNow.text, appAuthor, log });
     if (r.failed) process.exitCode = 1;
     if (r.stale) log(`${m.key}: head moved to ${r.now.slice(0, 7)} during the run`);
@@ -1251,8 +1285,8 @@ async function publish(asApp) {
     posted.push({ key: m.key, repo: m.repo, pr: m.pr, url: r.url, verdict: m.verdict, stale: r.stale, tested: m.sha, now: r.now, labels: r.labels });
   }
   const mine = posted[0];
-  if (!noLabels && ciNow.pending && posted.some((x) => commentId(x.url))) {
-    try { savePending(pendingDir, path.basename(runDir), { members: ciMembers, text: ciNow.text, releaseAt: ciNow.releaseAt, comments: posted.filter((x) => commentId(x.url)).map((x) => ({ repo: x.repo, id: commentId(x.url), fallback: !asApp })) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
+  if (!noLabels && ciNow.pending && ciTargets(posted).length) {
+    try { savePending(pendingDir, path.basename(runDir), { members: ciMembers, text: ciNow.text, releaseAt: ciNow.releaseAt, comments: ciTargets(posted, !asApp) }); log('ci: still running; the dashboard updates the comments\' CI section when it finishes'); }
     catch (e) { log(`ci: the comments' CI section will not be updated: ${e.message}`); }
   }
   if (mine?.url) {

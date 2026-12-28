@@ -265,3 +265,14 @@ test('a paired PR\'s OK never reads as the run\'s while the full report says FAI
   const alone = base([{ id: 1, claim: 'c', results: { A: pass } }], [{ title: 'm', severity: 'major', evidence: ['ev-001', 'ev-002'] }]);
   assert.match(renderComment(validate(alone, loadLedger(dir), dir).results, 'ok', { problems: [] }), /^## ✅ FOUND OK\n\nNo release blockers found\. Passed with 1 major finding/);
 });
+
+test('a screenshot that is only on GitHub still proves a finished run, not one being judged', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-'));
+  fs.mkdirSync(path.join(dir, 'evidence'));
+  fs.writeFileSync(path.join(dir, 'evidence/index.jsonl'), ['a', 'b'].map((n) => JSON.stringify({ id: `ev-${n}`, file: `ev-${n}.png`, label: n })).join('\n') + '\n');
+  fs.writeFileSync(path.join(dir, 'screenshots.json'), JSON.stringify({ 'ev-a.png': 'https://github.com/user-attachments/assets/23457b38-f08a-4f4f-b2a4-7c10254b93cf' }));
+  const raw = { criteria: [], issues: [{ id: 'I1', severity: 'minor', title: 't', evidence: ['ev-a', 'ev-b'] }] };
+  const ids = (opts) => validate(raw, loadLedger(dir), dir, opts).results.issues[0].evidence;
+  assert.deepEqual(ids({ uploaded: true }), ['ev-a']);
+  assert.deepEqual(ids(), []);
+});

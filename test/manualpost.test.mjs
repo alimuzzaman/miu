@@ -45,7 +45,7 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
   const put = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof v === 'string' ? v : JSON.stringify(v)); };
   const heads = (h) => put(path.join(tmp, 'heads.json'), h);
   const writes = () => { try { return fs.readFileSync(path.join(tmp, 'writes.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
-  const comments = () => writes().filter((w) => w.method === 'POST' && w.path.endsWith('/comments'));
+  const comments = () => writes().filter((w) => w.method === 'POST' && w.path.endsWith('/reviews'));
   const makeRun = (name, started, pr, sha, verdict) => {
     const d = path.join(runs, name);
     put(path.join(d, 'qa-run.json'), { pid: 0, repo: 'acme/free', pr, started });
@@ -83,7 +83,7 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
 
     let r = await cli('post', 'acme/free#1');
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /^Posted: bugs \(\d.+Z\)\n  acme\/free#1  not_ok  https:\/\/github\.com\/acme\/free\/pull\/1#issuecomment-1\n$/);
+    assert.match(r.out, /^Posted: bugs \(\d.+Z\)\n  acme\/free#1  not_ok  https:\/\/github\.com\/acme\/free\/pull\/1#pullrequestreview-1\n$/);
     assert.equal(comments().length, 1);
     assert.match(comments()[0].body.body, /Result of bugs/);
     assert.doesNotMatch(comments()[0].body.body, /CI is still running/, 'nobody asked for CI');
@@ -105,7 +105,7 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
     const out = JSON.parse(r.out).result;
     assert.deepEqual([out.run, out.already, out.failed], ['pair', false, false]);
     assert.deepEqual(out.posted.map((p) => [p.key, p.verdict, !!p.url]), [['acme/free#2', 'ok', true], ['acme/pro#3', 'partial', true]]);
-    assert.deepEqual(comments().slice(1).map((w) => w.path), ['/repos/acme/free/issues/2/comments', '/repos/acme/pro/issues/3/comments']);
+    assert.deepEqual(comments().slice(1).map((w) => w.path), ['/repos/acme/free/pulls/2/reviews', '/repos/acme/pro/pulls/3/reviews']);
 
     // A push while the report is being prepared: checked again right before the first comment.
     makeRun('raced', '2026-12-01T02:00:00Z', 4, A, 'ok');
@@ -154,9 +154,9 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /^Posted: pair/);
     assert.equal(comments().length, n, 'the same commit: its comments are edited, not posted again');
-    assert.deepEqual(writes().filter((w) => w.method === 'PATCH').map((w) => w.path), ['/repos/acme/pro/issues/comments/' + (1 + writes().findIndex((w) => w.path === '/repos/acme/pro/issues/3/comments'))], 'only the one that was missing');
+    assert.deepEqual(writes().filter((w) => w.method === 'PUT').map((w) => w.path), ['/repos/acme/pro/pulls/3/reviews/' + (1 + writes().findIndex((w) => w.path === '/repos/acme/pro/pulls/3/reviews'))], 'only the one that was missing');
     // GitHub refuses the second comment: said so, and the exit code too.
-    fs.writeFileSync(path.join(tmp, 'refuse'), '/repos/acme/pro/issues/3/comments');
+    fs.writeFileSync(path.join(tmp, 'refuse'), '/repos/acme/pro/pulls/3/reviews');
     fs.rmSync(path.join(pair, 'posted.json')); fs.writeFileSync(path.join(tmp, 'writes.jsonl'), '');
     r = await cli('post', 'pair', '--json');
     assert.equal(r.code, 1, r.out);
@@ -187,7 +187,7 @@ test('miu-queue post: any verdict, every pull request of a pair, once, and not w
     // The dashboard dies between the two: what is on GitHub is on record.
     fs.rmSync(path.join(runs, 'free-again'), { recursive: true }); fs.rmSync(path.join(pair, 'posted.json'));
     heads({ 'acme/free#1': A, 'acme/free#2': A, 'acme/pro#3': B });
-    fs.writeFileSync(path.join(tmp, 'hang'), '/repos/acme/pro/issues/3/comments');
+    fs.writeFileSync(path.join(tmp, 'hang'), '/repos/acme/pro/pulls/3/reviews');
     cli('post', 'pair');
     for (let i = 0; i < 100 && !writes().some((w) => /free\/issues\/2\/labels/.test(w.path)); i++) await new Promise((r2) => setTimeout(r2, 100));
     await new Promise((r2) => setTimeout(r2, 500));

@@ -999,7 +999,7 @@ function rulesPanel(cfg) {
     '<span class="rh" title="Open pull requests this rule matches now">' + (dirty ? '' : (hits[i] ?? 0) + ' open') + '</span>' +
     '<span class="ra"><button class="iconbtn" data-rule-move="' + i + ':-1" aria-label="Move up"' + (i ? '' : ' disabled') + '>↑</button><button class="iconbtn" data-rule-move="' + i + ':1" aria-label="Move down"' + (i < ui.rulesDraft.length - 1 ? '' : ' disabled') + '>↓</button><button class="iconbtn" data-rule-del="' + i + '" aria-label="Remove rule">×</button></span></div>').join('');
   const off = !cfg.autoTest;
-  return '<h2 class="shead">Which pull requests to test</h2><p class="ssub">For automatic testing. Rules run top to bottom and the first one that matches decides. Drafts and the ' + esc(labelOf(cfg, 'skip')) + ' label always skip. The Test button' + (cfg.rulesForAll ? ' always asks for a test.' : ', <code>/miu retest</code>, and the ' + esc([...new Set([...(cfg.labels?.request || []), labelOf(cfg, 'retest')])].join(', ')) + ' labels on a pull request always ask for a test.') + '</p>' +
+  return '<h2 class="shead">Which pull requests to test</h2><p class="ssub">For automatic testing. Rules run top to bottom and the first one that matches decides, except a Skip rule on Author or Repo, which always wins. Drafts and the ' + esc(labelOf(cfg, 'skip')) + ' label always skip. The Test button always tests.' + (cfg.rulesForAll ? '' : ' <code>/miu retest</code> and the ' + esc([...new Set([...(cfg.labels?.request || []), labelOf(cfg, 'retest')])].join(', ')) + ' labels on a pull request ask for a test unless an Author or Repo rule skips it.') + '</p>' +
     (off ? '<p class="rulesoff">Automatic testing is off, so these rules are not used yet. Turn it on above.</p>' : '') +
     '<div class="instr rules' + (off ? ' dim' : '') + '">' + (rows || '<p class="h">No rules yet: every pull request is tested.</p>') +
     '<div class="rule last"><button class="btn" data-rule-add>Add rule</button><span class="sp"></span><span class="rw">Everything else</span>' + customSelect({ attrs: 'data-rk="default"', value: ui.ruleDefault, options: RULE_ACTIONS, label: 'Everything else' }) + '</div>' +
@@ -1148,15 +1148,13 @@ document.addEventListener('click', async (e) => {
   for (let k = 0; k < 120; k++) { await new Promise((res) => setTimeout(res, 5000)); const s = await loadGh(); if (!s?.pending) break; }
 });
 
-// Where report screenshots go, and how much of the Cloudinary plan is used.
+// Where report screenshots go, and whether Miu can put them there.
 function shotsRow() {
   const u = ui.shots;
-  let line;
-  if (u === undefined) line = 'Checking Cloudinary…';
-  else if (!u || u.error) line = u?.error && /not set up/.test(u.error) ? 'Cloudinary is not set up, so posted reports show no screenshots.' : 'Could not read Cloudinary usage' + (u?.error ? ': ' + u.error : '') + '.';
-  else line = 'Cloudinary: ' + (u.used ?? '?') + ' of ' + (u.limit ?? '?') + ' credits used this month (' + Math.round(u.percent ?? 0) + '%). Uploaded only for posted reports, stored small (WebP). A copy leaves this machine after 7 days; a closed pull request\'s screenshots leave Cloudinary after 30.';
-  const warn = u && !u.error && (u.percent ?? 0) >= 80;
-  return '<div class="srow"><span class="st"><b>Screenshots</b><small' + (warn ? ' class="warnline"' : '') + '>' + esc(line) + '</small></span></div>';
+  const line = u === undefined ? 'Checking…'
+    : u?.ready ? 'Uploaded to GitHub with the report, so only people who can read the repo see them. The copy on this machine goes after a day.'
+    : 'Posted reports show no screenshots: GitHub takes images only with a person\'s own token, not the App\'s. Save a personal GitHub token here.';
+  return '<div class="srow"><span class="st"><b>Screenshots</b><small' + (u && !u.ready ? ' class="warnline"' : '') + '>' + esc(line) + '</small></span></div>';
 }
 
 // Where pasted tokens and keys are kept, from the server's own answer.
@@ -1320,14 +1318,15 @@ function renderSettings(force) {
       const tab = aiTab();
       const pane = {
         model: () =>
-    '<p class="ssub">Which model runs a test, and how hard it thinks.</p><div class="settings one"><div class="sgroup">' +
+    '<p class="ssub">Which model runs a test, how hard it thinks, and how many run at once.</p><div class="settings one"><div class="sgroup">' +
     '<div class="srow"><span class="st"><b>Model</b><small>' + (cfg.model === 'auto' ? 'Auto: picked per pull request after triage, the fast model for a small one and the strongest for a large or risky one. The run log says which and why.' : 'For new runs. A live run can switch from its own page.') + '</small></span>' + customSelect({ attrs: 'data-cfg="model"', value: cfg.model, options: ui.models, label: 'Model for new runs' }) + '</div>' +
     '<div class="srow"><span class="st"><b>Effort</b><small>' + (cfg.effort === 'auto' ? 'Auto: low for a small pull request, high for a large one, extra high when it touches security; the passes after the main one run a level lower.' : 'How hard the model thinks on each step. Higher finds more, and takes longer and more of the plan.') + '</small></span>' + customSelect({ attrs: 'data-cfg="effort"', value: cfg.effort || 'default', options: ui.efforts, label: 'Effort for new runs' }) + '</div>' +
+    '<div class="srow"><span class="st"><b>Tests at once</b><small>' + ((cfg.parallel || 1) === 1 ? 'One pull request at a time. More test side by side, each on its own pair of QA sites, and use the plan that much faster.' : (cfg.parallel) + ' pull requests side by side, each on its own pair of QA sites (qa-pr-2.rex and up). Each uses the plan, and the server waits for free memory before starting the next.') + '</small></span>' + customSelect({ attrs: 'data-cfg="parallel"', value: String(cfg.parallel || 1), options: Array.from({ length: ui.prs?.maxSlots || 3 }, (_, i) => ({ id: String(i + 1), label: i ? (i + 1) + ' at once' : '1 at a time' })), label: 'Tests at once' }) + '</div>' +
     '</div></div>',
         fixes: () => fixesPanel(cfg),
         rules: () =>
     '<p class="ssub">Whether Miu picks up pull requests on its own.</p><div class="settings one"><div class="sgroup">' +
-    srow({ cfg: 'autoTest', on: cfg.autoTest, title: 'Test new pull requests automatically', help: cfg.autoTest ? 'New pull requests and new commits, one at a time.' + (backlog ? ' The ' + backlog + ' open before only when you press Test.' : '') : 'Manual mode: Miu lines up new pull requests and commits, and tests only those a person starts (Test, or tick them and Start now). The Auto/Manual switch is also on the Pull requests page.' }) +
+    srow({ cfg: 'autoTest', on: cfg.autoTest, title: 'Test new pull requests automatically', help: cfg.autoTest ? 'New pull requests and new commits, ' + ((cfg.parallel || 1) === 1 ? 'one at a time.' : 'up to ' + cfg.parallel + ' at once.') + (backlog ? ' The ' + backlog + ' open before only when you press Test.' : '') : 'Manual mode: Miu lines up new pull requests and commits, and tests only those a person starts (Test, or tick them and Start now). The Auto/Manual switch is also on the Pull requests page.' }) +
     srow({ cfg: 'testConflicts', on: cfg.testConflicts, title: 'Test pull requests with merge conflicts', help: cfg.testConflicts ? 'Miu tests the branch as it is. The result may change once the conflicts are resolved.' : 'Miu asks the author to resolve the conflicts and tests the next commit.' }) +
     srow({ cfg: 'preflight', on: cfg.preflight, title: 'Check that a test can finish before it starts', help: cfg.preflight ? 'A pull request whose test stack is not ready waits in the line and the others go on. At the usage limit of an AI plan, what runs on that plan waits.' : 'Tests start without these checks.' }) +
     srow({ cfg: 'rulesForAll', on: cfg.rulesForAll, title: 'Use the rules below for every request', help: cfg.rulesForAll ? 'Labels, /miu comments and what is already in the line follow the rules too. What they leave out waits until a person starts it or the rules change. A pull request brings one of them along only when it lists it under "Test together".' : 'Labels and /miu comments ask for a test whatever the rules say.' }) +
@@ -2328,6 +2327,8 @@ function sanitize(html) {
   doc.querySelectorAll('*').forEach((n) => [...n.attributes].forEach((a) => {
     if (/^on/i.test(a.name) || (/^(href|src|xlink:href)$/i.test(a.name) && /^\s*javascript:/i.test(a.value))) n.removeAttribute(a.name);
   }));
+  // A private repo's image opens only inside GitHub, so Miu's server fetches it.
+  doc.querySelectorAll('img[src]').forEach((n) => { const m = n.getAttribute('src').match(/^https:\/\/github\.com\/user-attachments\/assets\/([0-9a-f-]{36})$/); if (m) n.setAttribute('src', '/attachment/' + m[1]); });
   doc.querySelectorAll('a[href]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener'; });
   return doc.body.firstChild.innerHTML;
 }

@@ -19,18 +19,19 @@ import { qaSignals, prHistory, setLabelNames as setSignalLabels } from '../lib/p
 import { partnersOf as openPartners, roleOf } from '../lib/pairs.mjs';
 import { project, profiles, roles, profileOf } from '../lib/project.mjs';
 import { addProfile, saveProfile, profileText } from '../lib/newprofile.mjs';
-import { MODELS, ENGINES, EFFORTS, engineOf } from '../lib/engines.mjs';
+import { MODELS, ENGINES, EFFORTS, engineOf, resolveModel, reloadModels } from '../lib/engines.mjs';
+import { refreshCatalog, parseModel } from '../lib/models.mjs';
 import * as conn from '../lib/connections.mjs';
 import { codexBinary } from '../lib/codex.mjs';
 import { rmAny, asAgent, AGENT_USER } from '../lib/agentuser.mjs';
 import { listInstructions, saveInstruction } from '../lib/instructions.mjs';
-import * as cloud from '../lib/cloudinary.mjs';
+import { uploadToken, isAttachment, fetchImage } from '../lib/attachments.mjs';
 import * as ghuser from '../lib/ghuser.mjs';
 import * as prRules from '../lib/prrules.mjs';
 import { refusal } from '../lib/authrefused.mjs';
 import { adminHold, checked, clearLimits, limitOn, lastError, mayAsk, preflightOn, pushed, requeueNotReady, runsOn, stackWhy, waitMark } from '../lib/preflight.mjs';
 import * as users from '../lib/users.mjs';
-import { cloudinaryUrl, headMoved, manualStart, setLabelNames as setPublishLabels } from '../lib/publish.mjs';
+import { headMoved, manualStart, setLabelNames as setPublishLabels, reportRef, readReport, writeReport } from '../lib/publish.mjs';
 import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../lib/labels.mjs';
 import * as gh from '../lib/github.mjs';
 import * as fixLib from '../lib/fix.mjs';
@@ -50,6 +51,7 @@ import { ensureRepo, CACHE } from '../lib/worktrees.mjs';
 import { heldBy, allClaims, claimOf, standing, leftovers, named, drop, untilText, HOLD_MS, EVERYTHING } from '../lib/claims.mjs';
 import { BOOT, isStill } from '../lib/procs.mjs';
 import { laneCache } from '../lib/lane.mjs';
+import { MIN_FREE_MB, freeMemMB } from '../lib/slots.mjs';
 import { saveFile, readOwn } from '../lib/savefile.mjs';
 import { resultsDir } from '../lib/nextresult.mjs';
 import { deleteRexScratch } from '../lib/rex-scratch.mjs';
@@ -123,10 +125,18 @@ function liveRuns({ waiting = false } = {}) {
   if (waiting) for (const c of allClaims(CLAIMS)) if (!named.includes(c.run) && standing(c)?.why) named.push(c.run);
   if (named.length) return named;
   // A run started from a terminal, or before qa-run.json existed.
-  const ps = spawnSync('pgrep', ['-f', 'bin/qa-run '], { encoding: 'utf8' });
+  // Anchored on the node binary, so a shell whose command text mentions
+  // qa-run is not counted as a run.
+  const ps = spawnSync('pgrep', ['-f', '^[^ ]*node [^ ]*bin/qa-run '], { encoding: 'utf8' });
   return ps.status === 0 && ps.stdout.trim() ? [UNNAMED] : [];
 }
 const liveRun = () => liveRuns()[0] ?? null;
+const isRunning = (repo, pr) => liveRuns().some((n) => n.startsWith(`${repo.split('/')[1]}-${pr}-`));
+// An app test (a Hub PR, or a pair with one) starts two app servers with their
+// own databases and builds: two of those at once filled the 7.7 GB server and
+// its swap, and a Vitest check timed out from the load (2026-11-25, Hub #682
+// beside Hub #684). So at most one at a time; it may run beside a plugin test.
+const isApp = (repo) => ['hub', 'app'].includes(profileOf(repo)?.kind);
 // The pull requests a run tests: its own, its pair as read by the run, and the
 // pair the queue knew when it started it.
 function runKeys(name) {
@@ -362,7 +372,7 @@ function buildSummary(dir) {
   // The same checks the report applies, so the dashboard never shows a pass
   // the report downgraded.
   let r = raw;
-  try { r = validate(raw, loadLedger(dir), dir).results; } catch { /* show it as written */ }
+  try { r = validate(raw, loadLedger(dir), dir, { uploaded: true }).results; } catch { /* show it as written */ }
   const cells = (c) => Object.values(c.results ?? {});
   const passed = (c) => cells(c).some((x) => x.status === 'pass') && cells(c).every((x) => ['pass', 'not_run', 'skipped', 'untestable'].includes(x.status));
   const setAside = (c) => cells(c).some((x) => x.status === 'untestable') && cells(c).every((x) => ['untestable', 'skipped'].includes(x.status));
@@ -386,6 +396,17 @@ function buildSummary(dir) {
   };
 }
 
+// The page loads a screenshot from this server (/evidence/) while the file is
+// here or GitHub has it: a browser cannot open a private repo's attachment.
+const shotUrl = (dir, file, url) => (!url || isAttachment(url) || fs.existsSync(path.join(dir, 'evidence', file)) ? null : url);
+
+async function sendAttachment(res, url) {
+  const img = await fetchImage(url).catch(() => null);
+  if (!img) { res.writeHead(404); return res.end(); }
+  res.writeHead(200, { 'Content-Type': img.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
+  res.end(img.body);
+}
+
 function detail(name) {
   const dir = path.join(RUNS, name);
   if (!fs.existsSync(dir)) return null;
@@ -396,6 +417,11 @@ function detail(name) {
     : [];
   // Image paths in the reports are relative to the run dir.
   const rewire = (md) => md?.replace(/\]\(evidence\//g, `](/evidence/${encodeURIComponent(name)}/`) ?? null;
+  // The report shown here loads its uploaded images from /evidence/ too: a
+  // browser gets a 404 for a private repo's attachment, and Cloudinary's
+  // copies are gone. The comment keeps GitHub's URLs, because it is copied.
+  const fileOf = new Map(Object.entries({ ...(readJson(path.join(dir, 'screenshots.carried.json')) ?? {}), ...cloud }).filter(([f, u]) => shotUrl(dir, f, u) === null).map(([f, u]) => [u, f]));
+  const localImages = (md) => md?.replace(/\]\((https:\/\/[^)\s]+)\)/g, (all, u) => (fileOf.has(u) ? `](/evidence/${encodeURIComponent(name)}/${encodeURIComponent(fileOf.get(u))})` : all)) ?? null;
   return {
     name,
     fixes: listFixes().filter((f) => f.run === name),
@@ -421,17 +447,17 @@ function detail(name) {
     notes: read(path.join(dir, 'notes.md')),
     prompt: read(path.join(dir, 'prompt.md')),
     comment: rewire(read(path.join(dir, 'comment.md'))),
-    report: rewire(read(path.join(dir, 'report.md'))),
+    report: localImages(rewire(read(path.join(dir, 'report.md')))),
     summary: summary(dir),
     reviews: readJson(path.join(dir, 'reviews.json')) ?? {},
     retest: (({ round, sha, changed_files, changed_by_file } = {}) => (round ? { round, sha, changed_files, changed_by_file } : null))(readJson(path.join(dir, 'context/retest.json')) ?? undefined),
     posted: readJson(path.join(dir, 'posted.json')),
-    shots: screenshots(new Map(ledger.map((e) => [e.id, e])), dir).map((s) => ({ ...s, cloud: cloud[s.file] ?? null, marks: (ledger.find((e) => e.id === s.id)?.marks ?? []).filter((m) => m.note) })),
+    shots: screenshots(new Map(ledger.map((e) => [e.id, e])), dir).map((s) => ({ ...s, cloud: shotUrl(dir, s.file, cloud[s.file]), marks: (ledger.find((e) => e.id === s.id)?.marks ?? []).filter((m) => m.note) })),
     evidence: ledger.filter((e) => !/\.(png|jpe?g|webp|gif)$/i.test(e.file ?? '')),
     activity: activity(dir),
     usage: usage(dir),
     // The models this run could switch to: its own engine's.
-    models: MODELS.filter((m) => m.engine === engineOf(lines(path.join(dir, 'models.jsonl')).at(-1)?.model)),
+    models: MODELS.filter((m) => !m.of && m.engine === engineOf(lines(path.join(dir, 'models.jsonl')).at(-1)?.model)),
   };
 }
 
@@ -443,8 +469,9 @@ const CONFIG_FILE = path.join(RUNS, '.config.json');
 // PR whose head moves past it (a new PR or a new push) is tested on its own;
 // the backlog that was already open is tested only when someone asks.
 // connections: how each engine is reached, plan | api | off (lib/connections.mjs).
-const DEFAULTS = { autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, preflight: true, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', rulesForAll: false, fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
-const getConfig = () => { const c = { ...DEFAULTS, ...(readJson(CONFIG_FILE) ?? {}) }; c.connections = { ...conn.DEFAULT_MODES, ...c.connections }; c.fix = { ...DEFAULTS.fix, ...c.fix }; c.labels = labelNames(c.labels); return c; };
+// parallel: how many tests run at once, each in its own lane (lib/lane.mjs).
+const DEFAULTS = { parallel: 1, autoTest: true, model: MODELS[0].id, post: false, slack: false, commands: true, testConflicts: false, preflight: true, baseline: null, repos: null, connections: conn.DEFAULT_MODES, effort: 'default', credit: '', rules: [], ruleDefault: 'test', rulesForAll: false, fix: { on: false, authors: [], model: 'same', effort: 'same' }, labels: {} };
+const getConfig = () => { const saved = readJson(CONFIG_FILE) ?? {}; const c = { ...DEFAULTS, ...saved, parallel: parallelOf(saved) }; c.connections = { ...conn.DEFAULT_MODES, ...c.connections }; c.fix = { ...DEFAULTS.fix, ...c.fix }; c.labels = labelNames(c.labels); return c; };
 // The label names by role (Settings → GitHub and notices), in this process and
 // in the GitHub signal reader. A run gets them with --labels.
 let labelsNow = null;
@@ -455,8 +482,15 @@ useLabels(readJson(CONFIG_FILE)?.labels);
 // "Auto": the model and effort are picked per pull request after triage
 // (lib/autopick.mjs), on the engine that is connected (Claude first).
 const AUTO = { id: 'auto', engine: 'auto', label: 'Auto', note: 'Picked per pull request: the fast model for a small one, the strongest for a large or risky one.' };
-const isModel = (id) => id === 'auto' || MODELS.some((m) => m.id === id);
-const offered = () => { const on = getConfig().connections; return [AUTO, ...MODELS.filter((m) => on[m.engine] !== 'off')]; };
+// A pinned model that newer ones pushed off the list still runs.
+const isModel = (id) => id === 'auto' || MODELS.some((m) => m.id === id) || !!parseModel(String(id));
+const offered = () => {
+  const c = getConfig();
+  const list = [AUTO, ...MODELS.filter((m) => c.connections[m.engine] !== 'off')];
+  // Keep a chosen model visible in the menus after newer ones pushed it off.
+  for (const id of [c.model, c.fix.model]) if (id !== 'same' && !list.some((m) => m.id === id)) list.push({ id, engine: engineOf(id), label: id, note: 'An older model.' });
+  return list;
+};
 let lastReady = null; // engines last seen connected, from conn.statusAll
 let notReadyWhy = {}; // and why each of the others is not
 function seeReady(all) {
@@ -477,6 +511,20 @@ function accountHold(model, cfg = getConfig()) {
 }
 setTimeout(refreshReady, 3000);
 setInterval(refreshReady, 5 * 60 * 1000);
+// Each engine's current models (lib/models.mjs), so a new release is offered,
+// and used where "latest" is chosen, without a change to Miu.
+const refreshModels = async () => {
+  const on = getConfig().connections;
+  reloadModels(await refreshCatalog({
+    engines: Object.keys(ENGINES).filter((e) => on[e] !== 'off'),
+    list: (e) => conn.listModels(e, on[e]),
+    check: (id) => conn.test('claude', on.claude, id),
+    log: (m) => console.log(m),
+  }));
+};
+const tryModels = () => refreshModels().catch((e) => console.error('models:', e.message));
+setTimeout(tryModels, 5000);
+setInterval(tryModels, 6 * 3600 * 1000);
 const snapshotHeads = async () => Object.fromEntries((await refreshPrs()).list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
 async function setConfig(patch) {
   // The slow part first: what is read after it is the latest, so a change
@@ -500,7 +548,7 @@ async function setConfig(patch) {
     const f = { ...next.fix };
     if (typeof patch.fix.on === 'boolean') f.on = patch.fix.on;
     // The model a fix runs on: the testing model ("same"), or one of its own.
-    if (patch.fix.model === 'same' || MODELS.some((m) => m.id === patch.fix.model)) f.model = patch.fix.model;
+    if (patch.fix.model === 'same' || (patch.fix.model !== 'auto' && isModel(patch.fix.model))) f.model = patch.fix.model;
     if (patch.fix.effort === 'same' || EFFORTS.some((x) => x.id === patch.fix.effort && x.id !== 'auto')) f.effort = patch.fix.effort;
     if (Array.isArray(patch.fix.authors)) {
       const logins = patch.fix.authors.map((a) => String(a).trim().replace(/^@/, '')).filter(Boolean);
@@ -514,6 +562,13 @@ async function setConfig(patch) {
   if (patch.rules !== undefined) next.rules = prRules.cleanRules(patch.rules);
   if (['test', 'skip'].includes(patch.ruleDefault)) next.ruleDefault = patch.ruleDefault;
   if (EFFORTS.some((x) => x.id === patch.effort)) next.effort = patch.effort;
+  if (patch.parallel !== undefined) {
+    const n = Number(patch.parallel);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_PARALLEL) throw new Error(`Tests at once must be 1 to ${MAX_PARALLEL}.`);
+    next.parallel = n;
+    delete next.testParallel;
+    setImmediate(pump);
+  }
   // The person credited with Miu on every report (a GitHub login, or empty).
   if (typeof patch.credit === 'string') {
     const login = patch.credit.trim().replace(/^@/, '');
@@ -661,7 +716,7 @@ const waitsOf = (q, st = queueState()) => {
 async function setQueueState({ mode, paused, parallel }, by) {
   if (mode !== undefined && !['auto', 'manual'].includes(mode)) throw new Error('The mode is auto or manual.');
   if (paused !== undefined && typeof paused !== 'boolean') throw new Error('paused is true or false.');
-  if (parallel !== undefined && !(Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL)) throw new Error('Tests at once: 1 or 2.');
+  if (parallel !== undefined && !(Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL)) throw new Error(`Tests at once: 1 to ${MAX_PARALLEL}.`);
   if (mode !== undefined && mode !== queueState().mode) await setConfig({ autoTest: mode === 'auto' });
   if (paused !== undefined && paused !== queueState().paused) {
     const next = { ...(readJson(CONFIG_FILE) ?? {}), paused, pausedBy: paused ? by : null, pausedAt: paused ? new Date().toISOString() : null };
@@ -670,7 +725,7 @@ async function setQueueState({ mode, paused, parallel }, by) {
   }
   if (parallel !== undefined && parallel !== parallelOf(getConfig())) {
     fs.mkdirSync(RUNS, { recursive: true });
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ ...(readJson(CONFIG_FILE) ?? {}), testParallel: parallel }, null, 2));
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ ...(({ testParallel, ...c }) => c)(readJson(CONFIG_FILE) ?? {}), parallel }, null, 2));
     console.log(`queue: up to ${parallel} test${parallel > 1 ? 's' : ''} at once, set by ${by}`);
     pump();
   }
@@ -903,14 +958,14 @@ const skipReason = (p) => {
 function prView() {
   const { list, error, at } = fetchPrs();
   const runs = runsByPr();
-  const live = new Set(liveRuns());
+  const lives = new Set(liveRuns());
   const fixes = listFixes();
   const heads = new Map(list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
   return {
     // How many open PRs each rule matches now, for the Settings page.
     ruleHits: (getConfig().rules ?? []).map((r) => list.filter((p) => prRules.matches(r, p)).length),
     labelRoles: LABEL_ROLES,
-    error, fetchedAt: at, config: (({ baseline, ...c }) => c)(getConfig()), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld: adminHold() ?? queueHeld, control: queueStatus(), disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
+    error, fetchedAt: at, config: (({ baseline, ...c }) => c)(getConfig()), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld: adminHold() ?? queueHeld, control: queueStatus(), running: lives.size, maxSlots: MAX_PARALLEL, disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
     prs: list.map((p) => {
       const all = runs.get(`${p.repo}#${p.number}`) ?? [];
       const atHead = all.find((r) => r.sha === p.headRefOid);
@@ -967,7 +1022,7 @@ function prView() {
         repo: p.repo, number: p.number, title: p.title, author: p.author?.login, sha: p.headRefOid, branch: p.headRefName, url: p.url,
         updatedAt: p.updatedAt, createdAt: p.createdAt, labels: p.labels, isDraft: p.isDraft, skip: skipReason(p), state,
         backlog: getConfig().baseline?.[`${p.repo}#${p.number}`] === p.headRefOid,
-        run: atHead ?? latest, runs: all.length, live: !!atHead && live.has(atHead.name),
+        run: atHead ?? latest, runs: all.length, live: !!atHead && lives.has(atHead.name),
         fix: fixes.find((f) => f.repo === p.repo && f.pr === p.number) ?? null,
         why, pair: ((atHead ?? latest)?.pairOthers ?? []).map((o) => o.label),
         qa: qa && { last: qa.last, lastPerson: lastSignal ?? qa.lastPerson, newCommitsSince: qa.newCommitsSince, ongoingBy: p.labels.includes(L().ongoing) ? qa.ongoingBy : null },
@@ -1144,11 +1199,6 @@ async function coveredByPair(q) {
 }
 
 // A second test starts only while this much memory is free: one takes up to about 4 GB with its sites.
-const SECOND_FREE_GB = 5;
-function memFreeGB() {
-  const kb = Number((read('/proc/meminfo') ?? '').match(/^MemAvailable:\s+(\d+)/m)?.[1]);
-  return kb ? kb / 1024 / 1024 : Infinity;
-}
 const hubOnStacks = () => profileOf(roles().hub?.repo)?.stack?.kind === 'full';
 async function besideLive(q, all) {
   if (!all.length && parallelOf(getConfig()) < 2) return null;
@@ -1159,7 +1209,7 @@ async function besideLive(q, all) {
   // A run whose pair nobody knows yet: what may run beside it is not known either.
   const unread = lives.find((name) => heldBy(CLAIMS, name)?.includes(EVERYTHING) || (!startedFrom.get(name)?.keys && !fs.existsSync(path.join(RUNS, name, 'context/pair.json'))));
   if (unread) return `${unread} has not read its pair yet`;
-  const why = besideReason(keys, lives.map((name) => ({ name, keys: runKeys(name) })), (k) => hubOnStacks() && roleOf(k.split('#')[0]) === 'hub');
+  const why = besideReason(keys, lives.map((name) => ({ name, keys: runKeys(name) })), (k) => isApp(k.split('#')[0]));
   if (!why && keys) q.keys = keys;
   return why;
 }
@@ -1214,7 +1264,7 @@ async function pump() {
   if (full() || lives.includes(UNNAMED)) return;
   // The lanes in use; a run without one has the main worktrees and sites.
   const lane = freeLane(lives.map((name) => (runMeta(path.join(RUNS, name)) ?? starting.get(name))?.lane ?? heldBy(CLAIMS, name)?.find((n) => n.startsWith('lane:'))?.slice(5) ?? ''));
-  if (lane === null || (lives.length && memFreeGB() < SECOND_FREE_GB)) return;
+  if (lane === null) return;
   if (!reclaimWaited()) return;
   const checks = preflightOn(getConfig());
   // A push starts the count again. With the checks off nothing waits for them, and one that waits for a person asks for no stack.
@@ -1245,8 +1295,27 @@ async function pump() {
       queueHeld = why;
       return;
     }
+    // A run beside another needs memory for two more sites, Chromium and the
+    // agent; without it both would slow down or be killed. The first always starts.
+    const free = freeMemMB();
+    if (liveRuns().length && free !== null && free < MIN_FREE_MB) {
+      const why = `Waiting for memory to start another test beside the one running: ${free} MB free, a test needs about ${MIN_FREE_MB} MB`;
+      if (queueHeld !== why) console.error(`queue held: ${why}`);
+      queueHeld = why;
+      return;
+    }
     queueHeld = null;
   } catch (e) { console.error('queue check:', e.message); } finally { pumping = false; }
+  // A skip label put on after the PR was queued still wins: it is how a
+  // person stops a PR that keeps overloading the server. What a person picked
+  // on the dashboard or in the terminal still starts.
+  const skipped = new Set(prCache.list.filter((p) => p.labels.includes(L().skip) || p.labels.includes('qa:skip')).map((p) => `${p.repo}#${p.number}`));
+  const before = queue.length;
+  for (let j = queue.length - 1; j >= 0; j--) {
+    const key = `${queue[j].repo}#${queue[j].pr}`;
+    if (queue[j].by !== 'person' && skipped.has(key)) { queue.splice(j, 1); console.log(`dropped ${key} from the queue: labelled ${L().skip}`); }
+  }
+  if (queue.length !== before) saveQueue();
   // An entry a request label queued starts only while the PR still asks: the
   // label may have come off, or the PR closed, while it waited (takeNext).
   let next = null;
@@ -1268,6 +1337,8 @@ async function pump() {
   } });
   if (r.unsaved || r.busy) { queue.unshift(next); return; }
   if (r.error) { saveQueue(); console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`); }
+  // Room for one more: fill it now rather than at the next tick.
+  else if (queue.length && liveRuns().length < parallelOf(cfg)) setTimeout(pump, 5000);
 }
 
 // A person's result label replaced Miu's (lib/prsignals.mjs supersededMiu):
@@ -1428,9 +1499,10 @@ async function autoScan() {
       // last 30 minutes means the label did not come off, so no loop.
       const asks = [...L().request, L().retest];
       if (p.isDraft || p.labels.includes(L().skip) || p.labels.includes('qa:skip')) continue;
+      if (prRules.hardSkip(cfg.rules ?? [], p)) continue;
       if (p.labels.some((l) => asks.includes(l))) {
         const recent = (runs.get(`${p.repo}#${p.number}`) ?? []).some((r) => Date.now() - (Date.parse(r.startedAt ?? 0) || r.mtime) < 30 * 60 * 1000);
-        const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || liveRuns().some((x) => x.startsWith(`${p.repo.split('/')[1]}-${p.number}-`));
+        const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || isRunning(p.repo, p.number);
         // The label comes back when a run ends with no result. Two of those on
         // this commit is enough: a new commit, or a person, asks again.
         const empty = (runs.get(`${p.repo}#${p.number}`) ?? []).filter((r) => r.sha === p.headRefOid && ['no_result', 'inconclusive'].includes(r.verdict)).length;
@@ -1445,7 +1517,7 @@ async function autoScan() {
       if (cfg.baseline[`${p.repo}#${p.number}`] === p.headRefOid) continue;
       // A person is on it, or already tested this commit: do not test twice.
       const qa = signals.get(`${p.repo}#${p.number}`);
-      if (p.labels.includes(L().ongoing) && !liveRuns().some((x) => x.startsWith(`${p.repo.split('/')[1]}-${p.number}-`))) continue;
+      if (p.labels.includes(L().ongoing) && !isRunning(p.repo, p.number)) continue;
       if (qa?.lastPerson && !qa.newCommitsSincePerson) continue;
       if (qa?.labelReport && !qa.newCommitsSinceLabel) continue;
       // A run stopped by a person does not count as tested. One that died on
@@ -1543,10 +1615,9 @@ setTimeout(stackScan, 20 * 1000);
 // The report, verdict, results and evidence stay for good. The transcript and
 // the raw Codex events go after TRANSCRIPT_DAYS; their numbers stay in
 // usage.json, so stats keep the run.
-const WORK_DIRS = ['scratch', 'tmp', 'work', 'src', 'builds', 'stage'];
 // The agent names its build copies as it likes (qa-build, build-verify,
-// asset-check, ...), so WORK_DIRS misses them. Their installed dependencies
-// are found by name at any depth instead: 48 runs had kept 8.8 GB of them.
+// asset-check, ...). Their installed dependencies are found by name at any
+// depth, also inside a folder that stays: 48 runs had kept 8.8 GB of them.
 const DEP_DIRS = ['node_modules', 'qa-npm-cache', '.npm', 'ms-playwright'];
 function depDirs(dir) {
   const name = DEP_DIRS.flatMap((d, i) => (i ? ['-o', '-name', d] : ['-name', d]));
@@ -1560,30 +1631,9 @@ function depDirs(dir) {
 }
 const TRANSCRIPT_DAYS = Number(process.env.MIU_TRANSCRIPT_DAYS || 30);
 const SHOT_DAYS = Number(process.env.MIU_SHOT_DAYS || 7);
-// Cloudinary keeps a closed pull request's screenshots for CLOSED_DAYS, then
-// they go: its comment loses the images, which matters little once closed.
+// A screenshot that is on GitHub too needs its local copy only briefly.
+const UPLOADED_SHOT_DAYS = Number(process.env.MIU_UPLOADED_SHOT_DAYS || 1);
 const CLOSED_DAYS = Number(process.env.MIU_CLOSED_SHOT_DAYS || 30);
-let shotsUsageCache = null;
-async function shotsUsage() {
-  if (shotsUsageCache && Date.now() - shotsUsageCache.at < 10 * 60 * 1000) return shotsUsageCache.value;
-  const value = await cloud.usage().catch((e) => ({ error: e.message }));
-  shotsUsageCache = { at: Date.now(), value };
-  return value;
-}
-// <folder>/<repo>-<pr>-...: the longer repo name first ("plugin-pro" starts with "plugin").
-const esRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const shotId = () => new RegExp(`^${esRe(project().cloudinary_folder)}/(${profiles().map((p) => esRe(p.repo.split('/')[1])).sort((a, b) => b.length - a.length).join('|') || '(?!)'})-(\\d+)-`);
-async function cleanCloudinary() {
-  if (!cloudinaryUrl() || !prCache.list.length) return;
-  const open = new Set(prCache.list.map((p) => `${p.repo.split('/')[1]}-${p.number}`));
-  const old = (await cloud.listShots()).filter((s) => {
-    const m = s.public_id.match(shotId());
-    return m && !open.has(`${m[1]}-${m[2]}`) && Date.now() - Date.parse(s.created_at) > CLOSED_DAYS * 86400000;
-  });
-  if (old.length) console.log(`cloudinary: removed ${await cloud.deleteShots(old.map((s) => s.public_id))} screenshots of pull requests closed over ${CLOSED_DAYS} days ago`);
-}
-setTimeout(() => cleanCloudinary().catch((e) => console.error('cloudinary clean-up:', e.message)), 5 * 60 * 1000);
-setInterval(() => cleanCloudinary().catch((e) => console.error('cloudinary clean-up:', e.message)), 24 * 3600 * 1000);
 // Only a recent crash, and only the newest run of its PR: putting back the
 // labels of an older run would undo what a later run or a person set since.
 function sweepCrashed() {
@@ -1596,36 +1646,109 @@ function sweepCrashed() {
     const newer = runs.some((x) => x.repo === r.repo && x.number === r.number && x.mtime > r.mtime && x.name !== r.name);
     const old = Date.now() - Date.parse(r.startedAt ?? 0) > 12 * 3600 * 1000;
     if (newer || old) { try { fs.writeFileSync(path.join(dir, 'cleanup.json'), JSON.stringify({ at: new Date().toISOString(), why: newer ? 'a newer run of this pull request exists' : 'older than 12 hours', skipped: true })); } catch { /* disk full */ } continue; }
-    cleanupRun(dir, 'the run ended without finishing; cleaned up after it');
+    cleanupRun(dir, 'the run ended without finishing; cleaned up after it, without asking for another test', { crashed: true });
   }
 }
 setInterval(() => { try { sweepCrashed(); } catch (e) { console.error('crash sweep:', e.message); } }, 5 * 60 * 1000);
+
+// A run that is still going after 4 hours is stuck (the longest real ones take
+// about 80 minutes). It holds the run lock, so every queued PR waits behind it:
+// Hub #850 did so for five days in December 2026. Stop it like a crash, so it
+// is not queued again into the same hang, and give the PR its labels back.
+const STUCK_MS = 4 * 3600 * 1000;
+function sweepStuck() {
+  for (const name of liveRuns()) {
+    const dir = path.join(RUNS, name);
+    const m = runMeta(dir);
+    const started = Date.parse(m?.started ?? 0);
+    if (!m?.pid || !started || Date.now() - started < STUCK_MS) continue;
+    // Only a process that is surely this run (stopRun checks the same).
+    if (m.boot !== BOOT || !isStill({ pid: m.pid, started: m.start, uid: process.getuid() })) continue;
+    forgetStart(name);
+    console.error(`run ${name}: still going after ${Math.round((Date.now() - started) / 60000)} minutes; stopping it`);
+    try { fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] stopped: still going after 4 hours, so it was treated as stuck\n`); } catch { /* disk full */ }
+    try { process.kill(-m.pid, 'SIGTERM'); } catch { try { process.kill(m.pid, 'SIGTERM'); } catch { /* gone */ } }
+    setTimeout(() => { if (isStill({ pid: m.pid, started: m.start, uid: process.getuid() })) { try { process.kill(-m.pid, 'SIGKILL'); } catch { /* gone */ } } }, 15000).unref();
+    cleanupRun(dir, 'still going after 4 hours; stopped as stuck, without asking for another test', { crashed: true });
+  }
+}
+setInterval(() => { try { sweepStuck(); } catch (e) { console.error('stuck sweep:', e.message); } }, 5 * 60 * 1000);
 setTimeout(() => { try { sweepCrashed(); } catch (e) { console.error('crash sweep:', e.message); } }, 30 * 1000);
+
+// The agent makes its own folders in a run (copied plugins with node_modules,
+// downloaded ffmpeg, npm caches, probes), under names no list here can
+// predict: a named list let 6 GB through. So a finished run keeps only what
+// the dashboard and a re-test read: its top-level reports and logs, context/
+// and evidence/. Every other folder goes, and any big top-level file.
+const KEEP_DIRS = new Set(['evidence', 'context']);
+const KEEP_BIG_FILES = new Set(['agent-transcript.jsonl', 'agent-codex.jsonl']);
+const BIG_FILE = 5 * 1024 * 1024;
+// Hub teardown after a stop runs detached and reads hub/ from the run folder.
+const PRUNE_AFTER_MS = 60 * 60 * 1000;
+
+// A Codex run removes its own sign-in folder when it ends (lib/codex.mjs); one
+// that was killed leaves it, over 100 MB each. No run lasts a day.
+function staleCodexHomes() {
+  const base = process.env.MIU_AGENT_CODEX_DIR;
+  if (!base) return [];
+  let names = []; try { names = fs.readdirSync(base); } catch { return []; }
+  return names.filter((n) => /^codex-\w{6}$/.test(n)).map((n) => path.join(base, n))
+    .filter((p) => { try { const s = fs.lstatSync(p); return s.isDirectory() && Date.now() - s.mtimeMs > 86400000; } catch { return false; } });
+}
 
 function pruneRuns() {
   let freed = 0;
   const size = (p) => { try { return Number(spawnSync('du', ['-sk', p], { encoding: 'utf8' }).stdout.split('\t')[0]) * 1024 || 0; } catch { return 0; } };
-  for (const r of listRuns()) {
+  for (const p of staleCodexHomes()) { freed += size(p); rmAny(p); }
+  const runs = listRuns();
+  // A re-test copies the evidence of the newest finished run of its PR.
+  const newest = new Map();
+  for (const r of runs) {
+    const key = `${r.repo}#${r.number}`;
+    if (r.repo && fs.existsSync(path.join(RUNS, r.name, 'results.json')) && !(newest.get(key)?.mtime >= r.mtime)) newest.set(key, r);
+  }
+  const open = prCache.list.length ? new Set(prCache.list.map((p) => `${p.repo}#${p.number}`)) : null;
+  for (const r of runs) {
     if (r.state === 'running') continue;
     const dir = path.join(RUNS, r.name);
     if (runAlive(dir)) continue;
-    for (const d of WORK_DIRS) {
-      const p = path.join(dir, d);
-      if (!fs.existsSync(p)) continue;
-      freed += size(p);
-      rmAny(p);
+    const age = Date.now() - r.mtime;
+    if (age > PRUNE_AFTER_MS && !(r.crashed && !fs.existsSync(path.join(dir, 'cleanup.json')))) {
+      let entries = []; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { /* gone */ }
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory() && !KEEP_DIRS.has(e.name)) { freed += size(p); rmAny(p); continue; }
+        if (e.isFile() && !KEEP_BIG_FILES.has(e.name)) {
+          try { const s = fs.statSync(p).size; if (s > BIG_FILE) { freed += s; rmAny(p); } } catch { /* gone */ }
+        }
+      }
     }
     for (const p of depDirs(dir)) { freed += size(p); rmAny(p); }
-    // A screenshot already on Cloudinary leaves this disk after SHOT_DAYS;
-    // /evidence/ then redirects to the uploaded copy.
+    // A screenshot already on GitHub leaves this disk after UPLOADED_SHOT_DAYS;
+    // /evidence/ then serves the uploaded copy.
     const up = readJson(path.join(dir, 'screenshots.json')) ?? {};
     for (const [file, url] of Object.entries(up)) {
       const p = path.join(dir, 'evidence', file);
-      try { if (typeof url === 'string' && url.startsWith('https://') && Date.now() - fs.statSync(p).mtimeMs > SHOT_DAYS * 86400000) { freed += fs.statSync(p).size; fs.rmSync(p); } } catch { /* already gone */ }
+      try { if (isAttachment(url) && Date.now() - fs.statSync(p).mtimeMs > UPLOADED_SHOT_DAYS * 86400000) { freed += fs.statSync(p).size; fs.rmSync(p); } } catch { /* already gone */ }
+    }
+    // Everything else in evidence/ (clips, probe output, a dry run's shots)
+    // goes once nothing reads it: an older run of a PR after SHOT_DAYS, the
+    // newest one after its PR has been closed for CLOSED_DAYS.
+    const key = `${r.repo}#${r.number}`;
+    const superseded = newest.get(key) && newest.get(key).name !== r.name;
+    const closed = open && r.repo && !open.has(key);
+    if ((superseded && age > SHOT_DAYS * 86400000) || (closed && age > CLOSED_DAYS * 86400000)) {
+      let files = []; try { files = fs.readdirSync(path.join(dir, 'evidence'), { withFileTypes: true }); } catch { /* none */ }
+      for (const f of files) {
+        if (f.name === 'index.jsonl') continue;
+        const p = path.join(dir, 'evidence', f.name);
+        freed += f.isDirectory() ? size(p) : (() => { try { return fs.statSync(p).size; } catch { return 0; } })();
+        rmAny(p);
+      }
     }
     const t = path.join(dir, 'agent-transcript.jsonl');
-    let age; try { age = Date.now() - fs.statSync(t).mtimeMs; } catch { continue; }
-    if (age < TRANSCRIPT_DAYS * 86400000) continue;
+    let tAge; try { tAge = Date.now() - fs.statSync(t).mtimeMs; } catch { continue; }
+    if (tAge < TRANSCRIPT_DAYS * 86400000) continue;
     const u = readUsage(dir);
     if (u) fs.writeFileSync(path.join(dir, 'usage.json'), JSON.stringify(u));
     for (const f of ['agent-transcript.jsonl', 'agent-codex.jsonl']) { const fp = path.join(dir, f); if (fs.existsSync(fp)) { freed += fs.statSync(fp).size; fs.rmSync(fp); } }
@@ -1640,6 +1763,7 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack, manual, a
   if (!repos().includes(repo)) return { error: 'Unknown repo' };
   if (!Number.isInteger(pr) || pr < 1) return { error: 'The PR number must be a whole number' };
   if (!isModel(model)) return { error: 'Unknown model' };
+  model = resolveModel(model);
   const on = runsOn(model, getConfig().connections, lastReady), { engine, mode } = on;
   if (!engine) return { error: 'No AI engine is connected under AI connections' };
   if (mode === 'off') return { error: `${ENGINES[engine].label} is turned off under AI connections` };
@@ -1733,7 +1857,7 @@ function startFix({ run, by = null }) {
   if (limit) return { error: limit.why };
   if (lastReady && !lastReady.has(engine)) return { error: `${ENGINES[engine].label} is not connected: sign in under Settings, AI & agents` };
   if (refusal(RUNS, engine, cfg.connections[engine])) return { error: `${ENGINES[engine].label} refused Miu's sign-in; sign in again under Settings, AI & agents` };
-  const model = want === 'auto' ? MODELS.find((m) => m.engine === engine)?.id : want;
+  const model = resolveModel(want === 'auto' ? MODELS.find((m) => m.engine === engine)?.id : want);
   const meta = readJson(path.join(runDir, 'context/pr.json'));
   const name = `${meta.url.split('/')[4]}-${meta.number}-${String(meta.headRefOid).slice(0, 7)}-${new Date().toISOString().slice(5, 19).replace(/[-:T]/g, '')}`;
   const dir = path.join(FIXES, name);
@@ -1810,9 +1934,10 @@ async function fixScan() {
 }
 setInterval(() => fixScan().catch((e) => console.error('fix scan:', e.message)), 60 * 1000);
 
-function switchModel(name, model) {
+function switchModel(name, want) {
+  const model = resolveModel(want);
   const dir = path.join(RUNS, name);
-  if (!MODELS.some((m) => m.id === model)) return { error: 'Unknown model' };
+  if (model === 'auto' || !isModel(model)) return { error: 'Unknown model' };
   if (!isLive(dir)) return { error: 'That run is not going' };
   const now = lines(path.join(dir, 'models.jsonl')).at(-1)?.model;
   if (!ENGINES[engineOf(now)]?.switchable || engineOf(now) !== engineOf(model)) return { error: `A ${ENGINES[engineOf(now)].label} run cannot change to ${model}` };
@@ -1884,7 +2009,7 @@ function settleClaims() {
     const waits = `${s.why}; ${s.until ? `${c.names.join(', ')} stay reserved until then, ${untilText(s.until)} at the latest` : `only ${s.names.join(', ')} stays reserved, for as long as that goes on`}`;
     if (waitsFor.get(c.run) !== waits) console.error(`queue: ${c.run} ended, but ${waits}`);
     waitsFor.set(c.run, waits);
-    if (c.cleanup && fs.existsSync(path.join(RUNS, c.run))) cleanupRun(path.join(RUNS, c.run), 'the run ended without finishing; cleaned up after it');
+    if (c.cleanup && fs.existsSync(path.join(RUNS, c.run))) cleanupRun(path.join(RUNS, c.run), 'the run ended without finishing; cleaned up after it, without asking for another test', { crashed: true });
   }
 }
 
@@ -1893,14 +2018,14 @@ function settleClaims() {
 // per run (cleanup.json), and again when a restart cut it short: then the
 // run's claim is still there.
 const cleaning = new Set();
-function cleanupRun(dir, why, { stopped = false } = {}) {
+function cleanupRun(dir, why, { stopped = false, crashed = false } = {}) {
   const name = path.basename(dir);
   if (cleaning.has(name) || (fs.existsSync(path.join(dir, 'cleanup.json')) && !claimOf(CLAIMS, name))) return;
   try { fs.writeFileSync(path.join(dir, 'cleanup.json'), JSON.stringify({ at: new Date().toISOString(), why })); } catch { /* disk full: try anyway */ }
   const note = (m) => { try { fs.appendFileSync(path.join(dir, 'run.log'), `[qa ${new Date().toISOString().slice(11, 19)}] ${m}\n`); } catch { /* disk full */ } };
   note(why);
   cleaning.add(name);
-  cleanUp(dir, name, note, stopped).catch((e) => console.error(`run clean-up of ${name}:`, e.message)).finally(() => {
+  cleanUp(dir, name, note, { stopped, crashed }).catch((e) => console.error(`run clean-up of ${name}:`, e.message)).finally(() => {
     cleaning.delete(name);
     waitsFor.delete(name);
     const c = claimOf(CLAIMS, name);
@@ -1908,7 +2033,7 @@ function cleanupRun(dir, why, { stopped = false } = {}) {
     pump();
   });
 }
-async function cleanUp(dir, name, note, stopped) {
+async function cleanUp(dir, name, note, { stopped, crashed }) {
   const m = runMeta(dir) ?? {}, before = claimOf(CLAIMS, name);
   await endLeftovers(dir, name, before?.pid ?? m.pid, note);
   try {
@@ -1929,7 +2054,10 @@ async function cleanUp(dir, name, note, stopped) {
       for (const b of back) {
         // One that has it now may have put its own labels on.
         if (!holds() && testedSince(name, m, `${b.repo}#${b.pr}`)) { note(`labels ${b.repo}#${b.pr}: left alone, a newer run has it`); continue; }
-        try { await setLabels(b.repo, b.pr, { add: b.labels.filter((l) => l !== LABELS.ongoing), remove: [LABELS.ongoing] }); note(`labels ${b.repo}#${b.pr}: put back ${b.labels.join(', ') || 'none'}`); } catch (e) { console.error('labels after stop:', e.message); }
+        // A crash gets no request label back: the same run would start again,
+        // and a run that ran the box out of memory crashed again, in a loop.
+        const add = b.labels.filter((l) => l !== LABELS.ongoing && !(crashed && LABELS.request.includes(l)));
+        try { await setLabels(b.repo, b.pr, { add, remove: [LABELS.ongoing] }); note(`labels ${b.repo}#${b.pr}: put back ${add.join(', ') || 'none'}`); } catch (e) { console.error('labels after stop:', e.message); }
       }
     });
   }
@@ -2076,6 +2204,14 @@ async function scanCommands() {
         else await gh.rest('POST', `repos/${repo}/issues/comments/${c.id}/reactions`, { body: { content: '+1' } }).catch(() => {});
         continue;
       }
+      // An Author or Repo skip rule holds here too; a thumbs-down says so.
+      const open = prCache.list.find((p) => p.repo === repo && p.number === pr);
+      const hard = open && prRules.hardSkip(getConfig().rules ?? [], open);
+      if (hard) {
+        await gh.rest('POST', `repos/${repo}/issues/comments/${c.id}/reactions`, { body: { content: '-1' } }).catch(() => {});
+        console.log(`not queued ${repo}#${pr} from /miu by ${c.user.login}: rule ${hard.index + 1}, ${prRules.describe(hard.rule)}`);
+        continue;
+      }
       const rest = m[2].trim();
       if (m[1].toLowerCase() === 'ci') {
         if (rest) continue;
@@ -2129,19 +2265,24 @@ async function setReview(name, { key, state, title }, reviewer = localName) {
   const posted = readJson(path.join(dir, 'posted.json'));
   let pr = null;
   if (posted?.url && !posted.github_app) {
-    const repo = posted.url.split('/').slice(3, 5).join('/');
-    const id = posted.url.match(/issuecomment-(\d+)/)?.[1];
-    if (id) {
-      // The comment can only be edited by whoever wrote it: the App, or the
-      // account that posted before the App was installed.
+    const ref = reportRef(posted.url);
+    if (ref) {
+      // A report can only be edited by whoever wrote it: the collaborator
+      // when one is connected (new reports go out as them), else the App, or
+      // the account that posted before the App was installed.
       const fallback = posted.as !== 'Miu App';
+      const collab = ghuser.collaborator();
+      const writer = async (fn) => {
+        if (collab) { try { return await fn({ token: collab.token }); } catch { /* written by the App */ } }
+        return fn({ fallback });
+      };
       const edit = async () => {
-        const r = { stdout: (await gh.rest('GET', `repos/${repo}/issues/comments/${id}`, { fallback })).body ?? '' };
+        const r = { stdout: await writer((as) => readReport(ref, as)) };
         const lines = Object.values(reviews).map((v) => `- ${v.state === 'confirmed' ? 'Confirmed' : 'Not a bug'} by ${v.by}: ${v.title}`);
         const block = lines.length ? `<!-- miu-reviews -->\n**Checked by people**\n${lines.join('\n')}\n<!-- /miu-reviews -->` : '';
         const old = r.stdout.replace(/\n$/, '');
         const body = /<!-- miu-reviews -->[\s\S]*?<!-- \/miu-reviews -->/.test(old) ? old.replace(/<!-- miu-reviews -->[\s\S]*?<!-- \/miu-reviews -->/, block) : old.replace(/(\n<sub>Tested by Miu)/, `\n${block}\n$1`);
-        await gh.rest('PATCH', `repos/${repo}/issues/comments/${id}`, { body: { body }, fallback });
+        await writer((as) => writeReport(ref, body, as));
       };
       try { await edit(); pr = 'updated'; } catch (e) { pr = `not updated: ${e.message.split('\n')[0]}`; }
     }
@@ -2466,7 +2607,7 @@ const server = http.createServer((req, res) => {
   if (cfg.required && !me && !PUBLIC_PATHS.test(url.pathname)) {
     const setup = /^\/(github-app(\/callback)?|api\/app-secret)$/.test(url.pathname) && isLocal(req) && !cfg.ready;
     if (!setup) {
-      if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/evidence/')) return users.hasUsers() ? loginPage(res, '', url.pathname + url.search) : setupPage(res);
+      if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !/^\/(evidence|attachment)\//.test(url.pathname)) return users.hasUsers() ? loginPage(res, '', url.pathname + url.search) : setupPage(res);
       res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end('{"error":"Sign in first"}');
     }
   }
@@ -2495,11 +2636,11 @@ const server = http.createServer((req, res) => {
     }
     if (url.pathname === '/api/runs') return json(listRuns());
     if (url.pathname === '/api/fixes') return json(listFixes());
-    if (url.pathname === '/api/options') return json({ models: offered(), efforts: EFFORTS, repos: repos(), live: liveRun() });
+    if (url.pathname === '/api/options') return json({ models: offered(), efforts: EFFORTS, repos: repos(), live: liveRun(), lives: liveRuns(), maxSlots: MAX_PARALLEL });
     if (url.pathname === '/api/instructions') return json(listInstructions(RUNS));
     if (url.pathname === '/api/github-user') return json(ghuser.loginState());
     if (url.pathname === '/api/suggest') { ruleSuggestions().then(json, (e) => json({ error: e.message })); return; }
-    if (url.pathname === '/api/screenshots') { shotsUsage().then(json, (e) => json({ error: e.message })); return; }
+    if (url.pathname === '/api/screenshots') { json({ ready: !!uploadToken() }); return; }
     if (url.pathname === '/api/connections') {
       // A sign-in the service refused in a run shows as not connected, whatever the CLI says.
       const modes = getConfig().connections ?? {};
@@ -2539,6 +2680,9 @@ const server = http.createServer((req, res) => {
     if (url.pathname === '/brand' || url.pathname === '/brand/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(fs.readFileSync(path.join(ROOT, 'assets/brand/preview.html'), 'utf8').replace('<meta charset="utf-8">', '<meta charset="utf-8"><base href="/brand/">')); }
     m = url.pathname.match(/^\/brand\/([\w.-]+\.(svg|png))$/);
     if (m) return sendFile(res, path.join(ROOT, 'assets/brand', m[1]));
+    // An image in a GitHub comment (the History tab), for people signed in here.
+    m = url.pathname.match(/^\/attachment\/([0-9a-f-]{36})$/);
+    if (m) return void sendAttachment(res, `https://github.com/user-attachments/assets/${m[1]}`);
     m = url.pathname.match(/^\/evidence\/([^/]+)\/([^/]+)$/);
     if (m && safeName(decodeURIComponent(m[1])) && safeName(decodeURIComponent(m[2]))) {
       const runName = decodeURIComponent(m[1]), file = decodeURIComponent(m[2]);
@@ -2546,6 +2690,10 @@ const server = http.createServer((req, res) => {
       // A screenshot pruned from this disk is served from where it was uploaded.
       if (!fs.existsSync(local)) {
         const up = readJson(path.join(RUNS, runName, 'screenshots.json'))?.[file] ?? readJson(path.join(RUNS, runName, 'screenshots.carried.json'))?.[file];
+        if (isAttachment(up)) {
+          return void sendAttachment(res, up);
+        }
+        // Reports from before 2026-12-25.
         if (typeof up === 'string' && /^https:\/\/res\.cloudinary\.com\//.test(up)) { res.writeHead(302, { Location: up, 'Cache-Control': 'max-age=86400' }); return res.end(); }
       }
       return sendFile(res, local);

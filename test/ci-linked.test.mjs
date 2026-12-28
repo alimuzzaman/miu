@@ -285,6 +285,27 @@ test('a comment posted while CI runs is edited in place when CI finishes, never 
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
+test('a report posted as a review gets its CI section through the review, beside a comment with the same number', async () => {
+  const { ciBlock, putCiBlock, savePending, sweepCiComments } = await cicomment();
+  const { ciTargets } = await import('../lib/publish.mjs');
+  const dir = fs.mkdtempSync(path.join(tmp, 'pending-'));
+  const members = [{ label: 'Free', repo: 'o/free', pr: 1, sha: SHA }];
+  const now = rec({ repo: 'o/free', pr: 1, sha: SHA, jobs: [{ label: 'js', status: 'running' }] });
+  const first = ciBlock([{ ...members[0], rec: now }]);
+  const body = putCiBlock('## Verdict\n\n<sub>Tested by Miu</sub>', first.text);
+  const calls = [];
+  const rest = async (method, p) => { calls.push(`${method} ${p}`); return { body, user: { login: 'miu[bot]' } }; };
+  const comments = ciTargets([{ repo: 'o/free', url: 'https://github.com/o/free/pull/1#pullrequestreview-11' }, { repo: 'o/free', url: 'https://github.com/o/free/pull/1#issuecomment-11' }, { repo: 'o/free', url: null }], true);
+  assert.deepEqual(comments, [{ repo: 'o/free', id: 11, fallback: true, kind: 'review', pr: 1 }, { repo: 'o/free', id: 11, fallback: true }]);
+  savePending(dir, 'free-1-1', { members, text: first.text, comments: [comments[0]], now: 1000 });
+  savePending(dir, 'free-1-2', { members, text: first.text, comments: [comments[1]], now: 1000 });
+  assert.equal(fs.readdirSync(dir).length, 2, 'a review and a comment with one number are not the same report');
+  now.jobs[0] = { label: 'js', status: 'passed' };
+  assert.equal(await sweepCiComments({ dir, lookup: () => now, rest, collaborator: () => null, now: 2000 }), 2);
+  assert.deepEqual(calls, ['GET repos/o/free/pulls/1/reviews/11', 'PUT repos/o/free/pulls/1/reviews/11', 'GET repos/o/free/issues/comments/11', 'PATCH repos/o/free/issues/comments/11']);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
 // ---- the worker: never a deploy, node for container jobs, the job's test reports
 
 const script = (file, body) => fs.writeFileSync(file, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });

@@ -58,12 +58,12 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     assert.match(s.out, /Mode: manual, PAUSED/);
     assert.match(s.out, /CI: 0 running, 0 queued, up to 2 at once/);
 
-    // One test at a time until a person sets two.
+    // One test at a time until a person sets more.
     assert.equal((await (await api('/api/queue')).json()).parallel, 1);
     const two = await cli('parallel', '2');
     assert.equal(two.code, 0, two.out);
     assert.match(two.out, /^Running: .*\(up to 2 at once\)$/m);
-    assert.equal((await cli('parallel', '3')).code, 2, 'usage');
+    assert.equal((await cli('parallel', '4')).code, 2, 'usage');
 
     // Only repos Miu tests can be started, from either place.
     assert.match((await (await api('/api/queue/start', { prs: [{ repo: 'evil/repo', pr: 1 }] })).json()).error, /not a pull request Miu tests/);
@@ -87,6 +87,10 @@ test('auto/manual and pause through the API and the CLI survive a restart', { ti
     assert.equal(q.paused, true);
     assert.ok(q.pausedBy);
     assert.equal(q.parallel, 2);
+    // Settings and the terminal change the same number.
+    assert.equal((await (await api('/api/config', { parallel: 3 })).json()).parallel, 3);
+    assert.equal((await (await api('/api/queue')).json()).parallel, 3);
+    assert.match((await (await api('/api/config', { parallel: 4 })).json()).error, /1 to 3/);
     const r = await cli('resume', '--json');
     assert.equal(JSON.parse(r.out).result.paused, false);
     const a = await (await api('/api/queue/control', { mode: 'auto' })).json();

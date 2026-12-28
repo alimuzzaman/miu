@@ -4,7 +4,7 @@
 //   miu-queue status                       mode, paused, the line, CI
 //   miu-queue auto | manual                start tests on their own, or only when asked
 //   miu-queue pause | resume               hold the whole queue (tests and CI), or go on
-//   miu-queue parallel 1 | 2               how many tests may run at once
+//   miu-queue parallel 1 | 2 | 3           how many tests may run at once
 //   miu-queue start owner/repo#12 [...]    test these now (--full: every claim)
 //   miu-queue hold | release owner/repo#12 set one queued pull request aside, or let it go
 //   miu-queue unqueue owner/repo#12        take it out of the line
@@ -36,7 +36,7 @@ const usage = () => { console.error(fs.readFileSync(fileURLToPath(import.meta.ur
 const one = ['hold', 'release', 'unqueue', 'ci'];
 let req;
 if (['status', 'auto', 'manual', 'pause', 'resume'].includes(action) && !rest.length) req = { action };
-else if (action === 'parallel' && /^[12]$/.test(rest[0] ?? '') && rest.length === 1) req = { action, parallel: Number(rest[0]) };
+else if (action === 'parallel' && /^[123]$/.test(rest[0] ?? '') && rest.length === 1) req = { action, parallel: Number(rest[0]) };
 else if (action === 'start' && rest.length) req = { action, prs: rest, full };
 else if (one.includes(action) && rest.length === 1) req = { action, pr: rest[0], again };
 else if (action === 'stop' && rest.length === 1) req = { action, run: rest[0] };

@@ -66,7 +66,7 @@ function server({ config = {}, hubs = [] } = {}) {
     put(path.join(tmp, 'files.json'), Object.fromEntries(hubs.map((n) => [`acme/hub#${n}`, ['src/x.js']])));
   }
   put(path.join(tmp, 'codex'), `#!/usr/bin/env bash
-case "$*" in *--version*) echo 'codex-cli 1'; exit;; 'login status') echo 'Logged in using ChatGPT'; exit;; esac
+case "$*" in *--version*) echo 'codex-cli 1'; exit;; 'login status') echo 'Logged in using ChatGPT'; exit;; 'debug models'*) exit;; esac
 echo "$$" >> ${tmp}/agents
 [ -e ${tmp}/agent-ends ] && { cat > /dev/null; exit; }
 trap '' TERM

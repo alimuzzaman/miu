@@ -66,10 +66,14 @@ globalThis.fetch = async (url, opts = {}) => {
     }
     const list = u.pathname.match(/^\/repos\/(.+)\/issues\/(\d+)\/comments$/);
     if (list) return Response.json(writes().map((w, i) => ({ ...w, id: i + 1 })).filter((w) => w.method === 'POST' && w.path === u.pathname).map((w) => ({ id: w.id, body: w.body.body, user: { login: 'miu' }, html_url: `https://github.com/${list[1]}/pull/${list[2]}#issuecomment-${w.id}` })));
+    const reviews = u.pathname.match(/^\/repos\/(.+)\/pulls\/(\d+)\/reviews$/);
+    if (reviews) return Response.json(writes().map((w, i) => ({ ...w, id: i + 1 })).filter((w) => w.method === 'POST' && w.path === u.pathname).map((w) => ({ id: w.id, body: w.body.body, user: { login: 'miu' }, html_url: `https://github.com/${reviews[1]}/pull/${reviews[2]}#pullrequestreview-${w.id}` })));
     return Response.json([]);
   }
   if (fs.existsSync(path.join(dir, 'refuse')) && fs.readFileSync(path.join(dir, 'refuse'), 'utf8') === u.pathname) return Response.json({ message: 'no' }, { status: 403 });
   fs.appendFileSync(path.join(dir, 'writes.jsonl'), `${JSON.stringify({ at: Date.now(), method, path: u.pathname, body: body ? JSON.parse(body) : null })}\n`);
   const comment = u.pathname.match(/^\/repos\/(.+)\/issues\/(\d+)\/comments$/);
+  const review = u.pathname.match(/^\/repos\/(.+)\/pulls\/(\d+)\/reviews$/);
+  if (review) return Response.json({ html_url: `https://github.com/${review[1]}/pull/${review[2]}#pullrequestreview-${writes().length}` });
   return Response.json(comment ? { html_url: `https://github.com/${comment[1]}/pull/${comment[2]}#issuecomment-${writes().length}` } : {}, { status: method === 'POST' ? 201 : 200 });
 };

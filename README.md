@@ -50,6 +50,7 @@ Everything is in the dashboard; there are no files to edit.
 - **Your product's rules** ("Pro features fail closed without a licence"): Settings → Instructions → Product notes.
 - **How a repository is tested** (branch, test commands): the GitHub page → Edit.
 - **Which pull requests to test**: Settings → AI & agents → Agent rules.
+- **How many test at once**: Settings → AI & agents → Model → Tests at once, 1 to 3. Each test gets its own pair of WordPress sites (`qa-pr-2.rex` and `qa-dev-2.rex` for the second), its own code checkouts, ports and Redis database. Every extra test needs about 1.5 GB of free memory, and the queue waits until there is that much. Each one also uses your AI plan, so two at once use it twice as fast.
 
 ## Where your data lives
 

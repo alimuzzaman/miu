@@ -142,7 +142,6 @@ These files sit beside the profiles and hold what the repositories share.
 {
   "name": "Shop",
   "marker": "miu",
-  "cloudinary_folder": "miu",
   "slack_channel": null,
   "live_hosts": ["api.shop.example", "license.shop.example"],
   "reset_dirs": ["shop-cache"],
@@ -153,7 +152,6 @@ These files sit beside the profiles and hold what the repositories share.
 | Field | Meaning |
 |---|---|
 | `marker` | Written into every comment Miu posts, so it can find its own comments later. Keep it the same once Miu has posted. |
-| `cloudinary_folder` | The Cloudinary folder for screenshots. |
 | `slack_channel` | Optional. A one-line notice goes here when a report is posted. It also needs `SLACK_USER_TOKEN`. |
 | `live_hosts` | Your production services. The test sites refuse to reach them and log each attempt as evidence, and the agent is told never to contact them. A licence server belongs here. |
 | `reset_dirs`, `reset_upload_prefix` | What your plugin writes under `wp-content` and `wp-content/uploads`. A site reset removes them. |

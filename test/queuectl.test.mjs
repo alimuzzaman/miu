@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modeOf, holdReason, leftOut, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS, parallelOf, freeLane, besideReason, requeueBeside } from '../lib/queuectl.mjs';
+import { modeOf, holdReason, leftOut, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS, parallelOf, MAX_PARALLEL, freeLane, besideReason, requeueBeside } from '../lib/queuectl.mjs';
 
 const auto = { mode: 'auto', paused: false };
 const manual = { mode: 'manual', paused: false };
@@ -311,17 +311,23 @@ test('a failing pair check starts the entry, as an unreadable label does', async
   assert.equal(took.next.pr, 896);
 });
 
-test('two at once: off unless set to two, and the second run gets the free lane', () => {
+test('tests at once: one unless a person set more, and each run gets a free lane', () => {
   assert.equal(parallelOf({}), 1);
-  assert.equal(parallelOf({ testParallel: 9 }), 1);
-  assert.equal(parallelOf({ testParallel: 2 }), 2);
+  assert.equal(parallelOf({ parallel: 2 }), 2);
+  assert.equal(parallelOf({ parallel: 9 }), MAX_PARALLEL);
+  assert.equal(parallelOf({ parallel: 0 }), 1);
+  assert.equal(parallelOf({ parallel: '2' }), 1);
+  assert.equal(parallelOf({ testParallel: 2 }), 2, 'the setting\'s earlier name');
+  assert.equal(parallelOf({ testParallel: 2, parallel: 1 }), 1);
   assert.equal(freeLane([]), '');
   assert.equal(freeLane(['']), '2');
   assert.equal(freeLane(['2']), '', 'the first run ended: the main lane is free again');
-  assert.equal(freeLane(['', '2']), null);
+  assert.equal(freeLane(['', '2'], 3), '3');
+  assert.equal(freeLane(['', '2'], 2), null, 'an isolated RexEnv has two lanes');
+  assert.equal(freeLane(['', '2', '3'], 3), null);
 });
 
-test('what cannot run beside a run: its own pull requests, or a second one on the Hub base stack', () => {
+test('what cannot run beside a run: its own pull requests, or a second app test', () => {
   const isHub = (k) => k.startsWith('o/hub#');
   const free = [{ name: 'r1', keys: ['o/free#1', 'o/pro#2'] }], hub = [{ name: 'r2', keys: ['o/free#3', 'o/hub#4'] }];
   assert.equal(besideReason(['o/free#9'], [], isHub), null);
@@ -329,8 +335,8 @@ test('what cannot run beside a run: its own pull requests, or a second one on th
   assert.equal(besideReason(['o/hub#9'], free, isHub), null, 'one Hub test beside a plugin test');
   assert.match(besideReason(['O/Pro#2'], free, isHub), /r1 is testing O\/Pro#2/);
   assert.match(besideReason(['o/free#9', 'o/pro#2'], free, isHub), /r1 is testing/, 'a partner counts');
-  assert.match(besideReason(['o/hub#9'], hub, isHub), /Hub base stack/);
-  assert.match(besideReason(['o/pro#8', 'o/hub#9'], hub, isHub), /Hub base stack/, 'a plugin PR paired with a Hub PR too');
+  assert.match(besideReason(['o/hub#9'], hub, isHub), /only one app test/);
+  assert.match(besideReason(['o/pro#8', 'o/hub#9'], hub, isHub), /only one app test/, 'a plugin PR paired with a Hub PR too');
   assert.match(besideReason(null, free, isHub), /could not be read/);
   assert.equal(besideReason(null, [], isHub), null, 'alone, an unread pair does not matter');
 });

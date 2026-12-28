@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { validate, loadLedger, forMember } from '../lib/report.mjs';
 import { loadRunWaivers, memberMatcher } from '../lib/waivers.mjs';
 import { runAgent } from '../lib/agent.mjs';
-import { engineOf, ENGINES } from '../lib/engines.mjs';
+import { engineOf, ENGINES, resolveModel } from '../lib/engines.mjs';
 import { authFor, applyAuth, scrub, secrets, readSecret } from '../lib/connections.mjs';
 import { AGENT_USER, shareRunDir, agentBasePath } from '../lib/agentuser.mjs';
 import { readInstruction } from '../lib/instructions.mjs';
@@ -49,7 +49,7 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i > -1 ? argv[i + 1] :
 
 const runDir = path.resolve(opt('--run', ''));
 const fixDir = path.resolve(opt('--fix-dir', ''));
-let model = opt('--model', 'claude-opus-5-6');
+let model = resolveModel(opt('--model', 'claude-opus-latest'));
 if (!fs.existsSync(path.join(runDir, 'verdict.json')) || !opt('--fix-dir')) { console.error('usage: qa-fix --run DIR --fix-dir DIR --model M'); process.exit(2); }
 fs.mkdirSync(fixDir, { recursive: true });
 const log = (...a) => {
@@ -88,7 +88,7 @@ if (now.headRefOid !== sha) log(`the pull request moved to ${now.headRefOid.slic
 const blocked = branchProblem(now, repo);
 if (blocked) await finish('refused', { reason: blocked });
 // A paired run's findings for this pull request: its own and the shared ones.
-const all = validate(readJson(path.join(runDir, 'results.json')) ?? { criteria: [], issues: [] }, loadLedger(runDir), runDir).results;
+const all = validate(readJson(path.join(runDir, 'results.json')) ?? { criteria: [], issues: [] }, loadLedger(runDir), runDir, { uploaded: true }).results;
 const own = repo.split('/')[1];
 const members = loadRunWaivers(runDir).members;
 const key = members?.find((m) => m.repo.toLowerCase() === repo.toLowerCase() && Number(m.pr) === Number(pr))?.key ?? `${repo}#${pr}`;

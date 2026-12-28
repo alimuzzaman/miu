@@ -35,10 +35,9 @@ test('a PR body names a partner by link, full name or the profile word, never in
 });
 
 test('project.json values that could break a regex or a path are ignored', () => {
-  put('project.json', { marker: 'x"><script>', cloudinary_folder: '../up', reset_dirs: ['ok-dir', '../etc'], live_hosts: ['api.acme.com', 5] });
+  put('project.json', { marker: 'x"><script>', reset_dirs: ['ok-dir', '../etc'], live_hosts: ['api.acme.com', 5] });
   const p = project();
   assert.equal(p.marker, 'miu');
-  assert.equal(p.cloudinary_folder, 'miu');
   assert.deepEqual(p.reset_dirs, ['ok-dir']);
   assert.deepEqual(p.live_hosts, ['api.acme.com']);
 });
